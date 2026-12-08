@@ -1,4 +1,5 @@
 const express = require('express');
+const { isUpstreamUnavailable } = require('../middleware/errorHandler');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
 const { canAccess } = require('../services/permissions');
@@ -320,6 +321,11 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
         // this response. A raw Postgres/PostgREST error always carries a
         // `.code` — forwarding ITS message would hand the caller a constraint
         // or column name from the schema instead of something they can act on.
+        // A database outage or timeout has no `.code` either, so without
+        // this check it was returned as a 400 carrying the raw driver text
+        // ("AbortError: This operation was aborted"). It is the server's
+        // problem, not the request's: hand it to errorHandler for a 503.
+        if (isUpstreamUnavailable(err)) return next(err);
         return res.status(400).json({
           error: err.code ? 'Could not build the installment schedule' : err.message,
         });

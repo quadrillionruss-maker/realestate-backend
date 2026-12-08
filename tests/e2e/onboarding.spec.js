@@ -5,7 +5,9 @@
 // exactly where the two bugs fixed alongside this spec were hiding (a
 // pending invite not counting toward "Invite a team member", and a progress
 // bar CSS class missing its "onboarding-bar-" prefix on the admin side).
-const { test, expect } = require('@playwright/test');
+// From ./fixtures, not @playwright/test: same API, plus the guard that keeps
+// the browser on the staging server (see that file).
+const { test, expect } = require('./fixtures');
 
 const PASSWORD = 'Correct-Horse-Battery-Staple-1';
 
@@ -18,7 +20,7 @@ test('a brand new solo workspace shows the onboarding card at 0/8, and its first
   // company_name at registration would make this workspace start at 1/8,
   // not 0/8, before anything else in the test ever runs.
   const registerRes = await request.post(`${baseURL}/api/auth/register`, {
-    data: { email, password: PASSWORD, full_name: 'E2E Owner' },
+    data: { email, password: PASSWORD, full_name: 'E2E Owner', accepted_terms: true },
   });
   if (!registerRes.ok()) {
     throw new Error(`register failed: ${registerRes.status()} ${await registerRes.text()}`);

@@ -47,7 +47,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -95,7 +95,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -3221,6 +3221,85 @@ function check(name, cond, detail) {
     `select has_table_privilege('service_role', 'public.schema_migrations', 'select')
         and has_table_privilege('service_role', 'public.schema_migrations', 'insert') as ok`);
   check('service_role can read and write schema_migrations', migrationsGrant);
+
+  // ── re_units.block (migrations/095) — written by POST /units/import. ──
+  const unitCols095 = await colsOf('re_units');
+  check('re_units has block (095, the import wizard writes it)', unitCols095.includes('block'), unitCols095.join(', '));
+
+  // ── re_record_manual_payment (migrations/094) — the balance check and the
+  // insert in one transaction, under a per-reservation advisory lock. The
+  // lock itself needs two concurrent connections, which PGlite does not
+  // have; `npm run e2e:race` exercises it against real Postgres. Here: the
+  // balance rule, the overpayment, the error contract and the grant. ──────
+  {
+    const [{ id: lockProject }] = await q(
+      `insert into re_projects (organization_id, name) values ($1,'Lock Estate') returning id`, [userId]);
+    const [{ id: lockUnit }] = await q(
+      `insert into re_units (organization_id, project_id, unit_number, list_price)
+       values ($1,$2,'LOCK-1',3000000) returning id`, [userId, lockProject]);
+    const [{ id: lockCustomer }] = await q(
+      `insert into re_customers (organization_id, full_name) values ($1,'Lock Buyer') returning id`, [userId]);
+    const [{ id: lockRes }] = await q(
+      `insert into re_reservations (organization_id, unit_id, customer_id) values ($1,$2,$3) returning id`,
+      [userId, lockUnit, lockCustomer]);
+    const [{ id: lockPlan }] = await q(
+      `insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date)
+       values ($1,$2,3000000,3,'2026-01-01') returning id`, [userId, lockRes]);
+    const rows = await q(
+      `insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due, status)
+       values ($1,$2,1,'2026-01-01',1000000,'pending'), ($1,$2,2,'2026-02-01',1000000,'pending'),
+              ($1,$2,3,'2026-03-01',1000000,'waived')
+       returning id, installment_number`, [userId, lockPlan]);
+    const s1 = rows.find((r) => r.installment_number === 1).id;
+    const s2 = rows.find((r) => r.installment_number === 2).id;
+    // A voided ₦900,000 on #1 must not reduce the balance.
+    await q(`insert into re_payments (organization_id, schedule_id, amount, method, voided_at)
+             values ($1,$2,900000,'bank_transfer', now())`, [userId, s1]);
+
+    const record = (sched, amount) => q(
+      `select * from re_record_manual_payment($1,$2,$3,'bank_transfer',null,null,null,null,null,null)`,
+      [userId, sched, amount]);
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+
+    const [part] = await record(s1, 400000);
+    check('094: a payment within the balance is inserted', part && Number(part.amount) === 400000 && Number(part.overpayment) === 0,
+      JSON.stringify(part));
+
+    // Balance now ₦600,000 (#1) + ₦1,000,000 (#2); waived #3 and the voided row excluded.
+    const over = await errorOf(() => record(s2, 1600000.01));
+    check('094: one kobo over the balance raises BALANCE_EXCEEDED with the balance in kobo as DETAIL',
+      over && /BALANCE_EXCEEDED/.test(over.message) && String(over.detail) === '160000000',
+      over ? `${over.message} / ${over.detail}` : 'no error');
+    const [{ n: afterOver }] = await q(`select count(*)::int as n from re_payments where schedule_id = any($1)`, [[s1, s2]]);
+    check('094: a refused payment writes nothing', afterOver === 2, String(afterOver));
+
+    const [full] = await record(s2, 1600000);
+    check('094: exactly the balance is accepted, the excess over the installment recorded as overpayment',
+      full && Number(full.overpayment) === 600000, JSON.stringify(full));
+
+    // Balance is floored per installment — the panel's "Remaining" — so #2's
+    // ₦600,000 overpayment does not pay down #1 until it is reallocated.
+    // #1 still owes ₦600,000; settle it, then nothing more is owed.
+    const [rest] = await record(s1, 600000);
+    check('094: an overpayment credit does not reduce another installment’s balance', rest && Number(rest.overpayment) === 0,
+      JSON.stringify(rest));
+    const none = await errorOf(() => record(s1, 0.01));
+    check('094: once fully paid, any further amount is refused', none && /BALANCE_EXCEEDED/.test(none.message) && String(none.detail) === '0',
+      none ? `${none.message} / ${none.detail}` : 'no error');
+
+    const zero = await errorOf(() => record(s1, 0));
+    check('094: a zero amount raises AMOUNT_NOT_POSITIVE', zero && /AMOUNT_NOT_POSITIVE/.test(zero.message), zero?.message);
+    const missing = await errorOf(() => record('00000000-0000-0000-0000-000000000000', 1));
+    check('094: an unknown installment raises INSTALLMENT_NOT_FOUND', missing && /INSTALLMENT_NOT_FOUND/.test(missing.message), missing?.message);
+
+    const sig = 'public.re_record_manual_payment(uuid, uuid, numeric, text, text, text, numeric, numeric, boolean, text)';
+    const [grants] = await q(
+      `select has_function_privilege('service_role', $1, 'execute') as svc,
+              has_function_privilege('anon', $1, 'execute') as anon,
+              has_function_privilege('authenticated', $1, 'execute') as auth`, [sig]);
+    check('094: service_role can execute re_record_manual_payment; anon and authenticated cannot',
+      grants.svc && !grants.anon && !grants.auth, JSON.stringify(grants));
+  }
 
   console.log(`\n${passed} passed, ${failures.length} failed`);
   process.exit(failures.length ? 1 : 0);

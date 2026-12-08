@@ -15,6 +15,10 @@ const outcomes = require('../services/outcomeService');
 const behavioralFingerprint = require('../services/behavioralFingerprintService');
 const decisionLedger = require('../services/decisionLedgerService');
 const { lagosToday } = require('../services/overdueService');
+const { toKobo, toNaira } = require('../utils/money');
+const rateLimit = require('express-rate-limit');
+const simpleImport = require('../services/simpleImportService');
+const featureUsage = require('../services/featureUsageService');
 const router = express.Router();
 
 // AUDIT FIX — every route below keys off :id, and a request built from a
@@ -227,6 +231,12 @@ router.get('/:id', requirePermission('customers.read'), async (req, res, next) =
     }
 
     if (canAccess(req.orgRole, 'financial.view')) {
+      // Paid-so-far per installment, so the buyer panel can show a part
+      // payment and pre-fill Record with what is actually still owed —
+      // the same figures GET /payments/schedule gives the Payments panel:
+      // live, non-voided payments, summed in kobo. Only inside this branch:
+      // Documentation never sees a naira figure.
+      await attachInstallmentPaidAmounts(req.orgId, data);
       data.unallocated_credit = await findUnallocatedCredit(req.orgId, data);
       // SECTION 2 (feature expansion) — behavioral fingerprint. One
       // server-formatted sentence rather than the frontend re-deriving the
@@ -334,6 +344,42 @@ function stripFinancials(customer) {
 // it from the database rather than the per-device reminder the UI used to
 // keep in localStorage, so any staff member on any device sees the same
 // unresolved credit — not just whoever's browser recorded the payment.
+// Sets amount_paid and amount_outstanding on every installment nested in a
+// customer's reservations (mutates in place). Same rule as GET
+// /payments/schedule: non-voided payments only, summed in kobo so a part
+// payment never comes back as 499999.99999999994. Chunked like that route,
+// so a long restructured history cannot overflow one request's id list.
+async function attachInstallmentPaidAmounts(orgId, customer) {
+  const rows = [];
+  for (const reservation of customer.re_reservations || []) {
+    for (const plan of reservation.re_installment_plans || []) {
+      for (const row of plan.re_installment_schedule || []) rows.push(row);
+    }
+  }
+  if (!rows.length) return;
+
+  const paidKobo = new Map();
+  const ids = rows.map((r) => r.id);
+  for (let i = 0; i < ids.length; i += 100) {
+    const { data: payments, error } = await supabaseAdmin
+      .from('re_payments')
+      .select('schedule_id, amount')
+      .eq('organization_id', orgId)
+      .in('schedule_id', ids.slice(i, i + 100))
+      .is('voided_at', null);
+    if (error) throw error;
+    for (const p of payments || []) {
+      paidKobo.set(p.schedule_id, (paidKobo.get(p.schedule_id) || 0) + toKobo(p.amount || 0));
+    }
+  }
+
+  for (const row of rows) {
+    const paid = paidKobo.get(row.id) || 0;
+    row.amount_paid = toNaira(paid);
+    row.amount_outstanding = toNaira(Math.max(0, toKobo(row.amount_due || 0) - paid));
+  }
+}
+
 async function findUnallocatedCredit(orgId, customer) {
   const scheduleIds = [];
   for (const reservation of customer.re_reservations || []) {
@@ -373,6 +419,63 @@ async function findUnallocatedCredit(orgId, customer) {
 
   return { payment_id: live.id, amount: Number(live.overpayment) };
 }
+
+// MW-1 — the CSV import wizard's buyers import. Body: { rows: [{ full_name,
+// phone, email }] }, already column-mapped by the wizard. Every row is
+// validated again here (simpleImportService); invalid ones and duplicates
+// (same phone as an existing buyer, or an earlier row) are skipped with a
+// reason. The valid rows go in as ONE insert — a single statement, so one
+// transaction: all of them land or none do. Like routes/imports.js, this
+// never calls paymentEvents or messages anyone.
+const importLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.userId || req.ip,
+  message: { error: 'Too many imports. Wait a few minutes and try again.' },
+});
+
+router.post('/import', importLimiter, requirePermission('imports.write'), async (req, res, next) => {
+  try {
+    const rows = req.body?.rows;
+    if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'rows must be a non-empty array' });
+    if (rows.length > simpleImport.MAX_ROWS) {
+      return res.status(400).json({ error: `Too many rows (${rows.length}). Split the file into batches of ${simpleImport.MAX_ROWS}.` });
+    }
+
+    const existing = await simpleImport.fetchAllPages((from, to) => supabaseAdmin
+      .from('re_customers').select('id, phone').eq('organization_id', req.orgId).not('phone', 'is', null)
+      .order('id').range(from, to));
+    const existingPhones = new Set(existing.map((c) => simpleImport.normalizePhone(c.phone)).filter(Boolean));
+
+    const { valid, errors } = simpleImport.validateRows('customers', rows, existingPhones);
+    let imported = 0;
+    if (valid.length) {
+      const { data, error } = await supabaseAdmin.from('re_customers').insert(valid.map((v) => ({
+        organization_id: req.orgId,
+        full_name: v.full_name,
+        phone: v.phone,
+        email: v.email,
+        created_by_user_id: req.userId,
+      }))).select('id');
+      if (error) throw error;
+      imported = data.length;
+    }
+
+    if (imported) {
+      audit(req, {
+        action: 'import.customers',
+        entityType: 're_customers',
+        entityId: null,
+        summary: `Imported ${imported} buyers (${errors.length} skipped)`,
+        metadata: { imported, skipped: errors.length, wizard: true },
+      });
+      featureUsage.track(req.orgId, 'import_used');
+    }
+    res.status(imported ? 201 : 200).json({ imported, skipped: errors.length, errors });
+  } catch (e) { next(e); }
+});
 
 router.post('/', requirePermission('customers.create'), async (req, res, next) => {
   try {

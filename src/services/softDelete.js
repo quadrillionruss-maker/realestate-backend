@@ -109,7 +109,7 @@ async function softDelete(req, table, id, { reason = null } = {}) {
   // being deleted.
   const { data: row, error: findError } = await supabaseAdmin
     .from(table)
-    .select(table === 're_reservations' ? 'id, unit_id' : 'id')
+    .select(table === 're_reservations' ? 'id, unit_id, status' : 'id')
     .eq('id', id)
     .eq('organization_id', req.orgId)
     .is('deleted_at', null)
@@ -117,16 +117,41 @@ async function softDelete(req, table, id, { reason = null } = {}) {
   if (findError) throw findError;
   if (!row) return { notFound: true };
 
+  // Deleting a buyer cascades through reservations, but the unit belongs to
+  // inventory rather than to the buyer. Collect those unit ids before the
+  // child rows are stamped so a deleted reservation cannot hold a unit in
+  // `reserved` forever.
+  //
+  // A CANCELLED reservation is skipped: it no longer holds its unit (the
+  // one-live-reservation index in migrations/005 excludes it), so that unit
+  // may since have been reserved by a different buyer. Releasing it here
+  // would mark someone else's unit `available` under their live reservation.
+  let releasedUnitIds = [];
+  if (table === 're_customers') {
+    const { data: reservations, error: reservationError } = await supabaseAdmin
+      .from('re_reservations')
+      .select('unit_id')
+      .eq('customer_id', id)
+      .eq('organization_id', req.orgId)
+      .is('deleted_at', null)
+      .neq('status', 'cancelled')
+      .not('unit_id', 'is', null);
+    if (reservationError) throw reservationError;
+    releasedUnitIds = [...new Set((reservations || []).map((r) => r.unit_id))];
+  } else if (table === 're_reservations' && row.unit_id && row.status !== 'cancelled') {
+    releasedUnitIds = [row.unit_id];
+  }
+
   const stamp = { deleted_at: new Date().toISOString(), deleted_by: req.userId || null };
   const deleted = {};
 
   await cascade(table, [id], req.orgId, stamp, deleted);
 
-  if (table === 're_reservations' && row.unit_id) {
+  if (releasedUnitIds.length) {
     await supabaseAdmin
       .from('re_units')
       .update({ status: 'available' })
-      .eq('id', row.unit_id)
+      .in('id', releasedUnitIds)
       .eq('organization_id', req.orgId);
   }
 
@@ -234,21 +259,140 @@ async function restore(req, table, id) {
 
   if (!row) return { notFound: true };
 
+  // Deleting a buyer or reservation releases its unit (softDelete above), so
+  // by restore time the unit may have been reserved for somebody else.
+  // Restoring the old reservation regardless used to fail part-way through
+  // on uniq_re_active_reservation_per_unit — after the buyer row itself was
+  // already restored. So the conflict is checked BEFORE anything is written:
+  // a reservation whose unit is no longer free stays in the bin with its
+  // whole subtree (plan, schedule, payments, documents …), the buyer and
+  // everything else comes back, and the caller gets a warning naming the
+  // unit. The payment history is not lost — it is restorable later, from
+  // the bin, once the unit is free again.
+  const blocked = await findBlockedReservations(table, id, req.orgId, row.deleted_at);
+
+  if (table === 're_reservations' && blocked.length) {
+    // Restoring a reservation is restoring its claim on the unit; without
+    // the unit there is nothing to restore.
+    throw Object.assign(new Error(blocked[0].warning.replace(/^Buyer restored, but their/, 'Cannot restore this reservation:')), { statusCode: 409 });
+  }
+
+  const exclude = {};
+  if (blocked.length) {
+    exclude.re_reservations = new Set(blocked.map((b) => b.id));
+    await collectSubtree('re_reservations', blocked.map((b) => b.id), req.orgId, row.deleted_at, exclude);
+  }
+
   const restored = {};
-  await uncascade(table, [id], req.orgId, row.deleted_at, restored);
+  await uncascade(table, [id], req.orgId, row.deleted_at, restored, exclude);
+
+  const warnings = blocked.map((b) => b.warning);
 
   audit(req, {
     action: `${table.replace(/^re_/, '')}.restored`,
     entityType: table,
     entityId: id,
-    summary: `Restored from deletion, with ${Object.values(restored).reduce((s, n) => s + n, 0) - 1} related record(s)`,
-    metadata: { restored, deleted_at: row.deleted_at },
+    summary: `Restored from deletion, with ${Object.values(restored).reduce((s, n) => s + n, 0) - 1} related record(s)`
+      + (blocked.length ? `; ${blocked.length} reservation(s) left in the bin because the unit is no longer free` : ''),
+    metadata: {
+      restored,
+      deleted_at: row.deleted_at,
+      ...(blocked.length ? { reservations_left_deleted: blocked.map((b) => ({ id: b.id, unit_id: b.unit_id })) } : {}),
+    },
   });
 
-  return { restored };
+  return { restored, warnings };
 }
 
-async function uncascade(table, ids, orgId, deletedAt, tally) {
+// Reservations that came down with this delete and still claim a unit
+// (anything but cancelled — a cancelled reservation holds nothing), whose
+// unit is no longer free for them.
+//
+// "Free" means no OTHER live reservation claims the unit and the unit itself
+// still exists. Deliberately not `re_units.status === 'available'`: data
+// deleted before the release-on-delete fix left units stuck at 'reserved'
+// with nobody holding them (the audit's unit A-001), and requiring
+// 'available' would strand exactly those restores forever.
+async function findBlockedReservations(table, id, orgId, deletedAt) {
+  if (table !== 're_customers' && table !== 're_reservations') return [];
+
+  const { data: reservations, error } = await supabaseAdmin
+    .from('re_reservations')
+    .select('id, unit_id, status')
+    .eq(table === 're_customers' ? 'customer_id' : 'id', id)
+    .eq('organization_id', orgId)
+    .eq('deleted_at', deletedAt)
+    .neq('status', 'cancelled')
+    .not('unit_id', 'is', null);
+  if (error) throw error;
+
+  const blocked = [];
+  for (const reservation of reservations || []) {
+    const { data: unit, error: unitErr } = await supabaseAdmin
+      .from('re_units')
+      .select('id, unit_number, deleted_at')
+      .eq('id', reservation.unit_id)
+      .eq('organization_id', orgId)
+      .maybeSingle();
+    if (unitErr) throw unitErr;
+    const label = unit?.unit_number || 'unit';
+
+    if (!unit || unit.deleted_at) {
+      blocked.push({
+        ...reservation,
+        warning: `Buyer restored, but their previous unit ${label} has been removed from inventory.`,
+      });
+      continue;
+    }
+
+    const { data: holders, error: holderErr } = await supabaseAdmin
+      .from('re_reservations')
+      .select('id')
+      .eq('unit_id', reservation.unit_id)
+      .eq('organization_id', orgId)
+      .is('deleted_at', null)
+      .in('status', ['reserved', 'confirmed', 'completed'])
+      .neq('id', reservation.id)
+      .limit(1);
+    if (holderErr) throw holderErr;
+
+    if (holders?.length) {
+      blocked.push({
+        ...reservation,
+        warning: `Buyer restored, but their previous unit ${label} is now reserved by someone else.`,
+      });
+    }
+  }
+  return blocked;
+}
+
+// Every row under `ids` that went down in the same delete, gathered into
+// `acc` (table → Set of ids) so uncascade can leave the whole subtree
+// deleted. Rows reachable by two parents — a payment promise is a child of
+// both the buyer and the schedule, a legal case of both the buyer and the
+// reservation — are caught here through their reservation-side parent, so
+// restoring the buyer cannot bring back a promise against a schedule that is
+// still in the bin.
+async function collectSubtree(table, ids, orgId, deletedAt, acc) {
+  if (!ids.length) return;
+  for (const [childTable, foreignKey] of CHILDREN[table] || []) {
+    const { data: children, error } = await supabaseAdmin
+      .from(childTable)
+      .select('id')
+      .in(foreignKey, ids)
+      .eq('organization_id', orgId)
+      .eq('deleted_at', deletedAt);
+    if (error) throw error;
+    const childIds = (children || []).map((c) => c.id);
+    if (!childIds.length) continue;
+    acc[childTable] = acc[childTable] || new Set();
+    childIds.forEach((cid) => acc[childTable].add(cid));
+    await collectSubtree(childTable, childIds, orgId, deletedAt, acc);
+  }
+}
+
+async function uncascade(table, ids, orgId, deletedAt, tally, exclude = {}) {
+  if (exclude[table]) ids = ids.filter((rowId) => !exclude[table].has(rowId));
   if (!ids.length) return;
 
   const { data, error } = await supabaseAdmin
@@ -270,7 +414,32 @@ async function uncascade(table, ids, orgId, deletedAt, tally) {
       .eq('organization_id', orgId)
       .eq('deleted_at', deletedAt);
 
-    await uncascade(childTable, (children || []).map((c) => c.id), orgId, deletedAt, tally);
+    await uncascade(childTable, (children || []).map((c) => c.id), orgId, deletedAt, tally, exclude);
+  }
+
+  // Re-claim the unit for each reservation that came back. Every restored
+  // reservation passed findBlockedReservations, so no one else holds its
+  // unit; the status is set outright (not only from 'available'), which
+  // also repairs a unit left stale at 'reserved' by a pre-fix delete.
+  if (table === 're_reservations') {
+    const { data: reservations, error: resErr } = await supabaseAdmin
+      .from('re_reservations')
+      .select('unit_id, status')
+      .eq('organization_id', orgId)
+      .in('id', ids)
+      .is('deleted_at', null)
+      .in('status', ['reserved', 'confirmed', 'completed'])
+      .not('unit_id', 'is', null);
+    if (resErr) throw resErr;
+    for (const reservation of reservations || []) {
+      const { error: unitErr } = await supabaseAdmin
+        .from('re_units')
+        .update({ status: reservation.status === 'completed' ? 'sold' : 'reserved' })
+        .eq('id', reservation.unit_id)
+        .eq('organization_id', orgId)
+        .is('deleted_at', null);
+      if (unitErr) throw unitErr;
+    }
   }
 }
 

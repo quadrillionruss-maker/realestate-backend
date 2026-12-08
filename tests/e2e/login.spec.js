@@ -1,17 +1,19 @@
 // login.spec.js — the real sign-in FORM, in a real browser, against a live
 // server. See playwright.config.js's header for what this needs to run.
-const { test, expect } = require('@playwright/test');
+// From ./fixtures, not @playwright/test: same API, plus the guard that keeps
+// the browser on the staging server (see that file).
+const { test, expect } = require('./fixtures');
 
 function uniqueEmail(tag) {
   return `e2e-${tag}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`;
 }
 
-// authService.MIN_PASSWORD_LENGTH is 12 — anything shorter 400s at register.
+// authService.MIN_PASSWORD_LENGTH is 9 — anything shorter 400s at register.
 const PASSWORD = 'Correct-Horse-Battery-Staple-1';
 
 async function registerAccount(request, baseURL, email) {
   const res = await request.post(`${baseURL}/api/auth/register`, {
-    data: { email, password: PASSWORD, full_name: 'E2E Test', company_name: 'E2E Co' },
+    data: { email, password: PASSWORD, full_name: 'E2E Test', company_name: 'E2E Co', accepted_terms: true },
   });
   if (!res.ok()) {
     throw new Error(`register failed: ${res.status()} ${await res.text()}`);

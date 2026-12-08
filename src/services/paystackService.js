@@ -161,8 +161,7 @@ function parseInstallmentReference(reference) {
   return match ? { scheduleId: match[1], issuedAt: Number(match[2]) } : null;
 }
 
-const toKobo = (naira) => Math.round(Number(naira) * 100);
-const toNaira = (kobo) => Number(kobo) / 100;
+const { toKobo, toNaira } = require('../utils/money');
 
 // ── Recompute one installment's status from the payments recorded against it ──
 // Single source of truth for "is this installment settled", shared by the
@@ -431,6 +430,91 @@ async function handleRealEstateCharge(event, verification = null) {
 // trigger in Nigerian property sales — the buyer expects the excess carried
 // forward and will say so months later. So the excess is computed, returned,
 // and written to the audit trail, and the UI warns before the record is made.
+// PostgREST PGRST202 ("could not find the function") / Postgres 42883
+// (undefined_function): migrations/094 has not been applied to this database.
+function isMissingFunction(err) {
+  return err?.code === 'PGRST202' || err?.code === '42883';
+}
+
+function balanceExceededError(balanceKobo) {
+  // Nothing left to pay: "exceeds outstanding balance of ₦0.00" is true but
+  // reads like a typo in the amount; say what is actually the case.
+  if (balanceKobo === 0) {
+    return Object.assign(new Error('This installment is already fully paid.'), {
+      statusCode: 400,
+      code: 'BALANCE_EXCEEDED',
+    });
+  }
+  const formatted = toNaira(Number.isFinite(balanceKobo) ? balanceKobo : 0)
+    .toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return Object.assign(new Error(`Amount exceeds outstanding balance of ₦${formatted}`), {
+    statusCode: 400,
+    code: 'BALANCE_EXCEEDED',
+  });
+}
+
+// What the buyer still owes on the plan this installment belongs to: every
+// non-waived installment's amount_due minus its live, non-voided payments,
+// floored at zero per installment — the "Remaining" figure the Payments
+// panel shows. Kobo throughout. Only the fallback below uses it; the locked
+// path computes the same figure inside re_record_manual_payment.
+async function reservationBalanceKobo(orgId, planId) {
+  const { data: rows, error } = await supabaseAdmin
+    .from('re_installment_schedule')
+    .select('id, amount_due, status')
+    .eq('organization_id', orgId)
+    .eq('plan_id', planId)
+    .neq('status', 'waived');
+  if (error) throw error;
+  if (!rows?.length) return 0;
+
+  const { data: payments, error: payErr } = await supabaseAdmin
+    .from('re_payments')
+    .select('schedule_id, amount')
+    .eq('organization_id', orgId)
+    .in('schedule_id', rows.map((r) => r.id))
+    .is('voided_at', null);
+  if (payErr) throw payErr;
+
+  const paid = new Map();
+  for (const p of payments || []) paid.set(p.schedule_id, (paid.get(p.schedule_id) || 0) + toKobo(p.amount || 0));
+  return rows.reduce((sum, r) => sum + Math.max(0, toKobo(r.amount_due || 0) - (paid.get(r.id) || 0)), 0);
+}
+
+// The pre-094 path: balance check and insert as separate calls, no lock.
+async function recordManualPaymentUnlocked(orgId, scheduleId, schedule, {
+  numericAmount, method, reference, payerName, idempotencyKey, vat,
+}) {
+  const balanceKobo = await reservationBalanceKobo(orgId, schedule.plan_id);
+  if (toKobo(numericAmount) > balanceKobo) throw balanceExceededError(balanceKobo);
+
+  const { data: priorPayments } = await supabaseAdmin
+    .from('re_payments').select('amount').eq('schedule_id', scheduleId).is('voided_at', null);
+  const priorKobo = (priorPayments || []).reduce((sum, p) => sum + toKobo(p.amount), 0);
+  const excessKobo = priorKobo + toKobo(numericAmount) - toKobo(schedule.amount_due);
+
+  const { data: payment, error: payErr } = await supabaseAdmin
+    .from('re_payments')
+    .insert({
+      organization_id: orgId,
+      schedule_id: scheduleId,
+      amount: numericAmount,
+      method: method || 'bank_transfer',
+      // Trimmed, and blank stored as NULL: the unique index treats every
+      // NULL as distinct, but two empty strings would collide.
+      paystack_reference: String(reference || '').trim() || null,
+      overpayment: excessKobo > 0 ? toNaira(excessKobo) : 0,
+      payer_name: String(payerName || '').trim() || null,
+      vat_rate: vat.vat_rate,
+      vat_amount: vat.vat_amount,
+      vat_inclusive: vat.vat_inclusive,
+      idempotency_key: idempotencyKey || null,
+    })
+    .select()
+    .single();
+  return { payment, payErr };
+}
+
 async function recordManualPayment(orgId, scheduleId, {
   amount,
   method = 'bank_transfer',
@@ -453,19 +537,6 @@ async function recordManualPayment(orgId, scheduleId, {
     throw Object.assign(new Error('Installment not found'), { statusCode: 404 });
   }
 
-  // What was already on this installment before today's money.
-  const { data: priorPayments } = await supabaseAdmin
-    .from('re_payments').select('amount').eq('schedule_id', scheduleId).is('voided_at', null);
-  const priorKobo = (priorPayments || []).reduce((sum, p) => sum + toKobo(p.amount), 0);
-
-  // Computed BEFORE the insert, and written onto the row itself — not just
-  // returned to the caller. Commission accrual reads this to cap its base at
-  // what was actually due rather than the full transferred amount, and the
-  // buyer's record reads it to surface unresolved credit to whoever opens it
-  // next, on any device — not just the one that recorded the payment.
-  const excessKobo = priorKobo + toKobo(numericAmount) - toKobo(schedule.amount_due);
-  const overpayment = excessKobo > 0 ? toNaira(excessKobo) : 0;
-
   // Two staff members recording the SAME real transfer independently — one
   // off a WhatsApp confirmation, one off the bank statement — is a plausible
   // everyday duplicate, and unlike a Paystack reference there is nothing to
@@ -486,23 +557,46 @@ async function recordManualPayment(orgId, scheduleId, {
   // the Paystack path above.
   const vat = await applyVatToPayment(orgId, numericAmount);
 
-  const { data: payment, error: payErr } = await supabaseAdmin
-    .from('re_payments')
-    .insert({
-      organization_id: orgId,
-      schedule_id: scheduleId,
-      amount: numericAmount,
-      method,
-      paystack_reference: reference,
-      overpayment,
-      payer_name: String(payerName || '').trim() || null,
-      vat_rate: vat.vat_rate,
-      vat_amount: vat.vat_amount,
-      vat_inclusive: vat.vat_inclusive,
-      idempotency_key: idempotencyKey || null,
-    })
-    .select()
-    .single();
+  // PAYMENT-RACE — the balance check, the overpayment calculation and the
+  // insert run as ONE database call (migrations/094), under
+  // pg_advisory_xact_lock keyed on the reservation. Checked here in Node,
+  // two concurrent requests both read the same balance and both inserted.
+  // The lock lives in Postgres, so it holds across every API process.
+  let { data: payment, error: payErr } = await supabaseAdmin.rpc('re_record_manual_payment', {
+    p_org_id: orgId,
+    p_schedule_id: scheduleId,
+    p_amount: numericAmount,
+    p_method: method || 'bank_transfer',
+    p_reference: reference == null ? null : String(reference),
+    p_payer_name: payerName == null ? null : String(payerName),
+    p_vat_rate: vat.vat_rate,
+    p_vat_amount: vat.vat_amount,
+    p_vat_inclusive: vat.vat_inclusive,
+    p_idempotency_key: idempotencyKey || null,
+  });
+
+  if (payErr && isMissingFunction(payErr)) {
+    // A database that has not run 094 yet. Same checks as before the
+    // function existed, so payments keep working through a deploy — but
+    // NOT race-safe until the migration is applied.
+    console.warn('[payments] re_record_manual_payment missing — apply migrations/094; recording without the reservation lock');
+    ({ payment, payErr } = await recordManualPaymentUnlocked(orgId, scheduleId, schedule, {
+      numericAmount, method, reference, payerName, idempotencyKey, vat,
+    }));
+  }
+
+  if (payErr) {
+    const msg = `${payErr.message || ''}`;
+    if (/BALANCE_EXCEEDED/.test(msg)) throw balanceExceededError(Number(payErr.details));
+    if (/INSTALLMENT_NOT_FOUND/.test(msg)) {
+      throw Object.assign(new Error('Installment not found'), { statusCode: 404 });
+    }
+    if (/AMOUNT_NOT_POSITIVE/.test(msg)) {
+      throw Object.assign(new Error('Amount must be greater than zero.'), { statusCode: 400 });
+    }
+  }
+  if (Array.isArray(payment)) payment = payment[0];
+
   // AUDIT FIX (FE4) — idempotencyKey identifies THIS submission ATTEMPT,
   // not this transfer (that's what possibleDuplicate above already covers,
   // deliberately as a warning, not a block). A retry carrying the same key
@@ -510,6 +604,19 @@ async function recordManualPayment(orgId, scheduleId, {
   // landed but the client never saw the response, or a double-tap — hits
   // uniq_re_payments_idempotency_key (migrations/087) and is rejected
   // outright rather than creating a second row.
+  //
+  // The manual reference is stored in paystack_reference, which carries
+  // uniq_re_payments_paystack_reference. A bank or teller reference that is
+  // already on another payment used to escape as a raw 23505 → a generic
+  // 500, which the operator could not act on (F-011). Checked FIRST: which
+  // index fired is named in the error, and a reused reference is not a
+  // duplicate submission even when an idempotency key was also sent.
+  if (payErr?.code === '23505' && /paystack_reference/.test(`${payErr.message} ${payErr.details || ''}`)) {
+    throw Object.assign(
+      new Error(`Reference "${reference}" is already recorded on another payment. Check the reference, or leave it blank.`),
+      { statusCode: 409 }
+    );
+  }
   if (payErr?.code === '23505' && idempotencyKey) {
     throw Object.assign(
       new Error('This payment has already been recorded — duplicate submission ignored.'),

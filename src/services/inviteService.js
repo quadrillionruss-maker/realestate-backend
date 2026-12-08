@@ -135,25 +135,56 @@ async function createInvite({ orgId, inviterRole, inviterUserId, inviterEmail, e
   // that grants exactly nothing until they register or accept: auth.js counts
   // only 'active' membership.
   //
-  // Two different conflict targets because a NULL user_id is never equal to
-  // another NULL under a plain unique constraint — see migrations/012.
-  const { data, error } = await supabaseAdmin
-    .from('team_members')
-    .upsert({
-      team_id: orgId,
-      user_id: existing?.id || null,
-      invited_email: email,
-      role,
-      invited_role: role,
-      status: existing ? 'active' : 'invited',
-      // The token is kept on a directly-joined member too, so the link in
-      // their email still resolves to something that can say "you are already
-      // in" rather than "this invite does not exist".
-      invite_token: token,
-      invite_expires_at: expiresAt,
-    }, { onConflict: existing ? 'team_id,user_id' : 'team_id,invited_email' })
-    .select()
-    .single();
+  const memberPayload = {
+    team_id: orgId,
+    user_id: existing?.id || null,
+    invited_email: email,
+    role,
+    invited_role: role,
+    status: existing ? 'active' : 'invited',
+    // The token is kept on a directly-joined member too, so the link in
+    // their email still resolves to something that can say "you are already
+    // in" rather than "this invite does not exist".
+    invite_token: token,
+    invite_expires_at: expiresAt,
+  };
+
+  // The pending-invite uniqueness rule is a partial index (user_id IS NULL).
+  // PostgREST cannot infer that index from `onConflict`, so an upsert with
+  // `team_id,invited_email` fails with “no unique or exclusion constraint”.
+  // Resolve the existing row explicitly, then update or insert it. The
+  // accepted-account path can continue using the ordinary team/user key.
+  let data;
+  let error;
+  if (existing) {
+    const result = await supabaseAdmin
+      .from('team_members')
+      .upsert(memberPayload, { onConflict: 'team_id,user_id' })
+      .select()
+      .single();
+    data = result.data;
+    error = result.error;
+  } else {
+    const pending = await supabaseAdmin
+      .from('team_members')
+      .select('id')
+      .eq('team_id', orgId)
+      .eq('invited_email', email)
+      .is('user_id', null)
+      // No status filter, on purpose: the partial unique index covers every
+      // user_id-null row for this (team, email), including an invite that
+      // was withdrawn (status 'removed'). Filtering to 'invited' would miss
+      // that row, fall through to insert, and hit a duplicate-key error on
+      // re-invite. Updating it re-opens it with a fresh token and status.
+      .maybeSingle();
+    if (pending.error) throw pending.error;
+
+    const result = pending.data
+      ? await supabaseAdmin.from('team_members').update(memberPayload).eq('id', pending.data.id).select().single()
+      : await supabaseAdmin.from('team_members').insert(memberPayload).select().single();
+    data = result.data;
+    error = result.error;
+  }
   if (error) throw error;
 
   const emailed = await sendInviteEmail({

@@ -159,6 +159,28 @@ app.use('/api/webhooks', express.raw({ type: '*/*', limit: '1mb' }), webhookRout
 
 // ── Body parsing ───────────────────────────────────────────────────────────
 // Must come before the routes, or req.body is undefined in every handler.
+//
+// Uploads arrive as base64 inside JSON, which inflates a file by about a
+// third. The routes below promise larger files than the 2mb default can
+// carry (unit media and milestone photos: 6MB each; logo and avatar: 2MB),
+// so each gets its own larger parser, mounted first. body-parser marks the
+// request as parsed, so the global parser below skips it. Every other
+// endpoint — including the unauthenticated /api/auth ones — keeps the tight
+// 2mb ceiling rather than accepting 10mb bodies from anyone. The routes'
+// own byte checks (MAX_MEDIA_BYTES, MAX_LOGO_BYTES) remain the business rule.
+const UPLOAD_JSON_ROUTES = [
+  ['/api/re/units/:id/media', '10mb'],
+  ['/api/re/projects/:id/milestones/:milestoneId/photos', '10mb'],
+  ['/api/re/settings/logo', '4mb'],
+  ['/api/auth/me/avatar', '4mb'],
+  // MW-1 — the import wizard accepts a CSV up to 5MB; mapped to JSON rows
+  // it can exceed the 2mb default.
+  ['/api/re/customers/import', '6mb'],
+  ['/api/re/units/import', '6mb'],
+];
+for (const [path, limit] of UPLOAD_JSON_ROUTES) {
+  app.use(path, express.json({ limit }));
+}
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
 

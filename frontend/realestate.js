@@ -189,9 +189,12 @@
   // arrive unauthenticated and download a 401. Fetch it, then hand the bytes to
   // the same anchor-click path.
   async function downloadCsv(path, filename) {
-    var res = await fetch(API_BASE + '/re' + path, {
-      headers: { Authorization: 'Bearer ' + token },
-    });
+    // X-Workspace-Id as well, same as request(): without it the API falls
+    // back to the caller's OLDEST membership, so someone in two workspaces
+    // exported the other workspace's data from this one's screen.
+    var headers = { Authorization: 'Bearer ' + token };
+    if (workspaceId) headers['X-Workspace-Id'] = workspaceId;
+    var res = await fetch(API_BASE + '/re' + path, { headers: headers });
 
     if (!res.ok) {
       var body = await res.json().catch(function () { return {}; });
@@ -484,11 +487,31 @@
         notice.style.marginTop = '14px';
         notice.textContent = err.message;
         form.appendChild(notice);
+        // Appended at the end of the form, which on a long form is below
+        // the fold of the modal body — bring it into view, or the error is
+        // as good as silent.
+        if (notice.scrollIntoView) notice.scrollIntoView({ block: 'nearest' });
       } finally {
         delete form.dataset.submitting;
         if (submit) { submit.classList.remove('is-working'); submit.disabled = false; }
       }
     });
+
+    // The browser's own validation (required, min, step) blocks the submit
+    // event entirely, so onSubmit never runs and nothing above can report
+    // it. Its tooltip is easy to miss and does not appear at all for
+    // scripted or assistive clicks — F-011's "nothing happens" was a field
+    // failing step validation. Say which field, once per attempt.
+    var invalidShown = false;
+    form.addEventListener('invalid', function (e) {
+      if (invalidShown) return;
+      invalidShown = true;
+      setTimeout(function () { invalidShown = false; }, 0);
+      var field = e.target;
+      var label = field.id ? form.querySelector('label[for="' + field.id + '"]') : null;
+      var name = label ? label.textContent.replace(/\s+/g, ' ').trim() : 'A field';
+      toast(name + ': ' + (field.validationMessage || 'check this value.'), 'err');
+    }, true);
 
     // Focus the first real input, so a keyboard user can start typing.
     var first = form.querySelector('input:not([type=hidden]), select, textarea');
@@ -909,6 +932,7 @@
   // Hash routing: no server rewrite rules, so the app is a static file that
   // can be dropped on any host — which is exactly how it is deployed.
   var currentScreen = null;
+  var renderSeq = 0;
 
   function parseHash() {
     var raw = (window.location.hash || '#/dashboard').replace(/^#\/?/, '');
@@ -937,7 +961,25 @@
     var signature = route.name + '|' + route.params.join('/') + '|' +
       Object.keys(route.query).sort().map(function (k) { return k + '=' + route.query[k]; }).join('&');
 
+    // ── Stale renders must not paint over a newer screen (F-006) ──────────
+    // Each screen's render() awaits its own API calls and only then writes
+    // into the view it was given. Navigating while one is still loading —
+    // the dashboard makes the most calls, so it is the usual culprit — let
+    // the OLD screen finish last and overwrite the new one: the hash and the
+    // sidebar highlight said Reservations while the dashboard stayed on
+    // screen. A route change therefore gets a fresh #view element; a render
+    // still in flight keeps writing into the detached old one, where nobody
+    // sees it. renderSeq also stops a stale render from running the
+    // post-render steps below against the current page.
+    var seq = ++renderSeq;
+    if (currentScreen !== signature) {
+      var stale = el('view');
+      var fresh = stale.cloneNode(false);
+      stale.parentNode.replaceChild(fresh, stale);
+    }
+
     if (!screen) {
+      currentScreen = signature;
       el('view').innerHTML =
         '<div class="page-head"><div><div class="page-title">Not found</div>' +
         '<div class="page-sub">No screen at #/' + esc(route.name) + '</div></div></div>' +
@@ -981,6 +1023,7 @@
 
     try {
       await screen.render(view, route.params, route.query);
+      if (seq !== renderSeq) return; // a newer navigation owns the page now
       applyDynamicStyles(view);
       if (isSameScreen) {
         // After the DOM is replaced the document may briefly be shorter than it
@@ -989,13 +1032,46 @@
         window.requestAnimationFrame(function () { window.scrollTo(0, keptScroll); });
       }
     } catch (err) {
+      if (seq !== renderSeq) return;
       if (err.status === 401) return; // signOut already handled it
       renderFailure(view, err, route.name);
     }
 
     // Closing the mobile sidebar on navigation: leaving it open over the
     // screen you just asked for is the classic mobile-nav bug.
+    closeSidebar();
+  }
+
+  // MOBILE-3 — the bottom nav is app navigation: it shows only while the
+  // signed-in app shell is showing (enterApp), never on the gate's sign-in /
+  // create-account / reset / invite screens, and never on an auth route.
+  var AUTH_ROUTES = ['login', 'register', 'reset', 'forgot', 'accept-invite', 'onboarding'];
+  function syncBottomNav() {
+    var nav = el('bottom-nav');
+    if (!nav) return;
+    var signedIn = Boolean(token) && Boolean(RE.state.user) && !el('app').hidden;
+    nav.hidden = !signedIn || AUTH_ROUTES.indexOf(parseHash().name) !== -1;
+  }
+
+  // MOBILE-1 — the sidebar as a slide-in drawer (realestate.css, ≤820px).
+  // Closed by the scrim (tap outside), the × in the drawer, Escape, or
+  // navigating anywhere (renderRoute above).
+  function openSidebar() {
+    var sidebar = el('sidebar');
+    sidebar.classList.add('is-open');
+    el('btn-menu').setAttribute('aria-expanded', 'true');
+    if (!qs('.sidebar-scrim')) {
+      var scrim = document.createElement('div');
+      scrim.className = 'sidebar-scrim';
+      scrim.addEventListener('click', closeSidebar);
+      document.body.appendChild(scrim);
+    }
+  }
+
+  function closeSidebar() {
     el('sidebar').classList.remove('is-open');
+    var menu = el('btn-menu');
+    if (menu) menu.setAttribute('aria-expanded', 'false');
     var scrim = qs('.sidebar-scrim');
     if (scrim) scrim.remove();
   }
@@ -1690,6 +1766,7 @@
 
     el('gate').hidden = true;
     el('app').hidden = false;
+    syncBottomNav();
 
     if (pendingReturnHash) {
       // showGate() blanked this out of the address bar when the session
@@ -1740,6 +1817,7 @@
 
     el('app').hidden = true;
     el('gate').hidden = false;
+    syncBottomNav();
 
     // A reset link lands on #/reset?token=… before anyone is signed in.
     if (priorHash.indexOf('#/reset') === 0) showGateForm('form-reset');
@@ -1811,7 +1889,7 @@
           '<input class="input" id="acc-current" type="password" autocomplete="current-password"' +
             (me.has_password ? '' : ' disabled placeholder="You sign in with Google"') + '></div>' +
         '<div class="field"><label for="acc-new">' + (me.has_password ? 'New password' : 'Set a password') + '</label>' +
-          '<input class="input" id="acc-new" type="password" autocomplete="new-password" placeholder="At least 12 characters"></div>' +
+          '<input class="input" id="acc-new" type="password" autocomplete="new-password" placeholder="At least 9 characters"></div>' +
         '<button class="btn" type="button" id="btn-change-password">Change password</button>' +
 
         // SECTION 2 — owner role only, same gate routes/auth.js's own
@@ -1993,19 +2071,14 @@
     el('btn-signout-icon').addEventListener('click', function () { signOut(); });
     el('btn-account').addEventListener('click', openAccountModal);
 
-    el('btn-menu').addEventListener('click', function () {
-      var sidebar = el('sidebar');
-      sidebar.classList.add('is-open');
-      var scrim = document.createElement('div');
-      scrim.className = 'sidebar-scrim';
-      scrim.addEventListener('click', function () {
-        sidebar.classList.remove('is-open');
-        scrim.remove();
-      });
-      document.body.appendChild(scrim);
+    el('btn-menu').addEventListener('click', openSidebar);
+    el('btn-sidebar-close').addEventListener('click', closeSidebar);
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && el('sidebar').classList.contains('is-open')) closeSidebar();
     });
 
     window.addEventListener('hashchange', renderRoute);
+    window.addEventListener('hashchange', syncBottomNav);
 
     // Which sign-in options exist is the server's call, not the page's.
     try {
@@ -2297,6 +2370,7 @@
       : emptyState('Nothing yet', 'Notifications about payments, briefs and buyer activity will show up here.');
     dropdown.classList.remove('hidden');
     notifDropdownOpen = true;
+    markAllNotificationsRead(items);
 
     qsa('[data-notif-id]', dropdown).forEach(function (row) {
       row.addEventListener('click', async function () {
@@ -2308,6 +2382,24 @@
     });
 
     setTimeout(function () { document.addEventListener('mousedown', onNotifDocClick); }, 0);
+  }
+
+  // MOBILE-4 — opening the panel IS reading it: the badge clears to 0 at
+  // once, and the server marks every unread notification read so the next
+  // refreshNotifBell doesn't bring the count back. The rows just rendered
+  // keep their unread styling for this one viewing, so it is still visible
+  // which ones were new.
+  function markAllNotificationsRead(items) {
+    var badge = el('notif-count');
+    var hadUnread = items.some(function (n) { return !n.read_at; }) ||
+      (badge && !badge.classList.contains('hidden'));
+    if (badge) { badge.textContent = '0'; badge.classList.add('hidden'); }
+    if (!hadUnread) return;
+    var now = new Date().toISOString();
+    items.forEach(function (n) { if (!n.read_at) n.read_at = now; });
+    api.post('/push/notifications/read-all').catch(function () {
+      // Not worth an error toast; the next refresh shows the true count.
+    });
   }
 
   function wireNotifBell() {
@@ -2804,8 +2896,17 @@
         // rather than a stale cached bundle replaying an already-fixed bug
         // (see migrations/054's own history of exactly that) until the tab is
         // manually closed and reopened. Guarded so it only ever fires once.
+        //
+        // Only when a worker was ALREADY in control, i.e. this is an update
+        // replacing a stale shell. On a first-ever visit there is no old
+        // worker: the new one claims the page a moment after load, and
+        // reloading then served nobody — it just wiped whatever the person
+        // had started typing (an email typed into sign-in came back empty,
+        // and the form then submitted "Email and password are required").
+        var hadController = Boolean(navigator.serviceWorker.controller);
         var reloadedForNewWorker = false;
         navigator.serviceWorker.addEventListener('controllerchange', function () {
+          if (!hadController) return;
           if (reloadedForNewWorker) return;
           reloadedForNewWorker = true;
           window.location.reload();

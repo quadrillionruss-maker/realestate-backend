@@ -5,6 +5,8 @@ const { requirePermission } = require('../middleware/rbac');
 const { canAccess } = require('../services/permissions');
 const { uploadMedia, MEDIA_TYPES, MAX_MEDIA_BYTES } = require('../services/documentStorage');
 const { audit } = require('../services/auditService');
+const simpleImport = require('../services/simpleImportService');
+const featureUsage = require('../services/featureUsageService');
 const router = express.Router();
 
 const UNIT_STATUSES = ['available', 'reserved', 'sold'];
@@ -172,6 +174,73 @@ router.post('/', requirePermission('inventory.write'), async (req, res, next) =>
 
 // Bulk create — how a project's inventory actually gets entered: one paste of
 // 40 units, not 40 form submissions.
+// MW-1 — the CSV import wizard's units import. Body: { project_id, rows:
+// [{ unit_number, block, list_price }] }. project_id is required: every unit
+// belongs to a project, and the wizard asks for it in step 1. Rows are
+// validated again here (simpleImportService); invalid ones and duplicates
+// (a unit number already in the project, or repeated in the file) are
+// skipped with a reason. The valid rows go in as ONE insert — one
+// transaction. If a concurrent change makes it collide anyway, the whole
+// insert is refused (409) and nothing is written.
+const importLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.userId || req.ip,
+  message: { error: 'Too many imports. Wait a few minutes and try again.' },
+});
+
+router.post('/import', importLimiter, requirePermission('imports.write'), async (req, res, next) => {
+  try {
+    const { project_id: projectId, rows } = req.body || {};
+    if (!projectId) return res.status(400).json({ error: 'project_id is required' });
+    if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'rows must be a non-empty array' });
+    if (rows.length > simpleImport.MAX_ROWS) {
+      return res.status(400).json({ error: `Too many rows (${rows.length}). Split the file into batches of ${simpleImport.MAX_ROWS}.` });
+    }
+
+    const { data: project, error: projectErr } = await supabaseAdmin
+      .from('re_projects').select('id, name').eq('id', projectId).eq('organization_id', req.orgId).maybeSingle();
+    if (projectErr) throw projectErr;
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+
+    const existing = await simpleImport.fetchAllPages((from, to) => supabaseAdmin
+      .from('re_units').select('id, unit_number').eq('organization_id', req.orgId).eq('project_id', projectId)
+      .order('id').range(from, to));
+    const existingNumbers = new Set(existing.map((u) => String(u.unit_number || '').trim().toLowerCase()));
+
+    const { valid, errors } = simpleImport.validateRows('units', rows, existingNumbers);
+    let imported = 0;
+    if (valid.length) {
+      const { data, error } = await supabaseAdmin.from('re_units').insert(valid.map((v) => ({
+        organization_id: req.orgId,
+        project_id: projectId,
+        unit_number: v.unit_number,
+        block: v.block,
+        list_price: v.list_price,
+      }))).select('id');
+      if (error?.code === '23505') {
+        return res.status(409).json({ error: 'A unit number in this file was added to the project while importing. Nothing was imported — try again.' });
+      }
+      if (error) throw error;
+      imported = data.length;
+    }
+
+    if (imported) {
+      audit(req, {
+        action: 'import.units',
+        entityType: 're_units',
+        entityId: projectId,
+        summary: `Imported ${imported} units into ${project.name} (${errors.length} skipped)`,
+        metadata: { project_id: projectId, imported, skipped: errors.length, wizard: true },
+      });
+      featureUsage.track(req.orgId, 'import_used');
+    }
+    res.status(imported ? 201 : 200).json({ imported, skipped: errors.length, errors });
+  } catch (e) { next(e); }
+});
+
 router.post('/bulk', requirePermission('inventory.write'), async (req, res, next) => {
   try {
     const { project_id, units } = req.body || {};

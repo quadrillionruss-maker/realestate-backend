@@ -14,7 +14,9 @@
     "smoke": "node src/test/smoke.js",
     "test:e2e": "playwright test",
     "token": "node scripts/make-token.js",
-    "backfill:credit-scores": "node scripts/backfill-credit-scores.js"
+    "backfill:credit-scores": "node scripts/backfill-credit-scores.js",
+    "e2e": "node tests/e2e/payment-flow.js",
+    "e2e:race": "node tests/e2e/payment-race.js"
   },
   "dependencies": {
     "@sparticuz/chromium": "^133.0.0",

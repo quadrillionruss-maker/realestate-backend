@@ -50,6 +50,16 @@ const naira = (amount) => {
 const formatDate = (value) =>
   new Date(value).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 
+const RECEIPT_TIMEOUT_MS = 15_000;
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 // `source` is 'paystack' | 'manual' | 'portal' — it decides how the audit
 // entry is attributed, which is the whole point of having one.
 async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = null, overpayment = 0 }) {
@@ -70,7 +80,11 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
   // everything the later steps need.
   if (env.features.autoReceipts) {
     try {
-      const result = await receipts.generateReceipt(orgId, paymentId);
+      const result = await withTimeout(
+        receipts.generateReceipt(orgId, paymentId),
+        RECEIPT_TIMEOUT_MS,
+        'Receipt generation timed out; the payment was recorded without a receipt.'
+      );
       if (result.notFound) {
         outcome.receipt = 'failed: payment context not found';
       } else {

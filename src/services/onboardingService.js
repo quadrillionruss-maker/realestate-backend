@@ -27,7 +27,7 @@ async function checklist(orgId) {
     supabaseAdmin.from('re_customers').select('id', { count: 'exact', head: true }).eq('organization_id', orgId),
     supabaseAdmin.from('re_reservations').select('id', { count: 'exact', head: true }).eq('organization_id', orgId),
     supabaseAdmin.from('re_payments').select('id', { count: 'exact', head: true }).eq('organization_id', orgId).is('voided_at', null),
-    supabaseAdmin.from('re_org_settings').select('company_name').eq('organization_id', orgId).maybeSingle(),
+    supabaseAdmin.from('re_org_settings').select('company_name, logo_url').eq('organization_id', orgId).maybeSingle(),
     // An invitation is the action this step asks the owner to take. A pending
     // invite must count here; otherwise the checklist appears broken until a
     // recipient creates an account and accepts it. The owner's membership is
@@ -38,6 +38,16 @@ async function checklist(orgId) {
 
   const failed = results.find((result) => result.error);
   if (failed) throw failed.error;
+
+  // A team's logo upload (routes/settings.js POST /logo) writes
+  // teams.logo_url, not re_org_settings — the same fallback GET /settings
+  // applies. Only asked when the settings row has none; a solo workspace has
+  // no teams row, and a lookup error here just means "no team logo".
+  let teamLogoUrl = null;
+  if (!results[5].data?.logo_url) {
+    const { data: team } = await supabaseAdmin.from('teams').select('logo_url').eq('id', orgId).maybeSingle();
+    teamLogoUrl = team?.logo_url || null;
+  }
 
   const [
     { count: projectCount },
@@ -52,21 +62,26 @@ async function checklist(orgId) {
 
   return buildChecklist({
     projectCount, unitCount, buyerCount, reservationCount, paymentCount,
-    settings, memberOrInviteCount, briefCount,
+    settings, memberOrInviteCount, briefCount, teamLogoUrl,
   });
 }
 
 function buildChecklist({
   projectCount, unitCount, buyerCount, reservationCount, paymentCount,
-  settings, memberOrInviteCount, briefCount,
+  settings, memberOrInviteCount, briefCount, teamLogoUrl = null,
 }) {
+  // OB-1 — registration already fills company_name from the sign-up form's
+  // "Company" field, so a name alone ticked this step on every brand-new
+  // workspace before anyone had touched branding. Done means a non-empty
+  // company name AND a saved logo.
+  const filled = (v) => Boolean(v && String(v).trim());
   const done = {
     project_created: Boolean(projectCount),
     units_added: Boolean(unitCount),
     buyer_added: Boolean(buyerCount),
     reservation_created: Boolean(reservationCount),
     payment_recorded: Boolean(paymentCount),
-    branding_configured: Boolean(settings?.company_name && String(settings.company_name).trim()),
+    branding_configured: filled(settings?.company_name) && filled(settings?.logo_url || teamLogoUrl),
     team_invited: Number(memberOrInviteCount || 0) > 1,
     brief_generated: Boolean(briefCount),
   };

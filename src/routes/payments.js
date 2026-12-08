@@ -1,4 +1,5 @@
 const express = require('express');
+const { toKobo, toNaira } = require('../utils/money');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
 const { initInstallmentPayment, recordManualPayment, reallocateOverpayment, voidPayment } = require('../services/paystackService');
@@ -158,21 +159,27 @@ router.get('/schedule', requirePermission('payments.schedule'), async (req, res,
         // rendered as fully outstanding (amount_paid: 0) — exactly the
         // condition that invites double-billing a buyer who already paid.
         if (paymentsErr) throw paymentsErr;
+        // Summed in kobo (integers), not naira floats. A float difference
+        // such as 2083333.33 - 1000000.1 = 1083333.2300000002 is pre-filled
+        // into the Record payment form, fails the amount field's
+        // step="0.01" check, and the browser then refuses to submit without
+        // the handler ever running (F-011).
         for (const payment of payments || []) {
           paidBySchedule.set(
             payment.schedule_id,
-            (paidBySchedule.get(payment.schedule_id) || 0) + Number(payment.amount || 0)
+            (paidBySchedule.get(payment.schedule_id) || 0) + toKobo(payment.amount || 0)
           );
         }
       }
     }
 
     res.json((data || []).map((row) => {
-      const paid = paidBySchedule.get(row.id) || 0;
+      const paidKobo = paidBySchedule.get(row.id) || 0;
+      const dueKobo = toKobo(row.amount_due || 0);
       return {
         ...row,
-        amount_paid: paid,
-        amount_outstanding: Math.max(0, Number(row.amount_due) - paid),
+        amount_paid: toNaira(paidKobo),
+        amount_outstanding: toNaira(Math.max(0, dueKobo - paidKobo)),
       };
     }));
   } catch (e) { next(e); }
@@ -214,6 +221,10 @@ router.post('/:scheduleId/record', requirePermission('payments.record'), async (
   try {
     const { amount, method, reference, payer_name } = req.body || {};
     if (amount == null) return res.status(400).json({ error: 'amount is required' });
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({ error: 'Amount must be greater than zero.' });
+    }
     if (method && !PAYMENT_METHODS.includes(method)) {
       return res.status(400).json({ error: `method must be one of: ${PAYMENT_METHODS.join(', ')}` });
     }
@@ -224,7 +235,7 @@ router.post('/:scheduleId/record', requirePermission('payments.record'), async (
     // the schedule_id is still a valid row in this org either way.
     const { data: target, error: targetErr } = await supabaseAdmin
       .from('re_installment_schedule')
-      .select('id, status, re_installment_plans(status)')
+      .select('id, status, plan_id, re_installment_plans(status)')
       .eq('id', req.params.scheduleId)
       .eq('organization_id', req.orgId)
       .maybeSingle();
@@ -241,15 +252,27 @@ router.post('/:scheduleId/record', requirePermission('payments.record'), async (
       });
     }
 
+    // Upper limit: never more than the buyer still owes on this reservation.
+    // re_payments.amount is an unbounded numeric, so nothing else stops a
+    // mistyped ₦5,000,000,000 (or the 5e+27 seen in BROWSER-TEST-1). The
+    // check itself runs inside recordManualPayment, in the same transaction
+    // as the insert and under a per-reservation advisory lock
+    // (migrations/094) — checked here, two concurrent requests both passed.
     // AUDIT FIX (FE4) — set by the frontend (offline-queue.js's buildEntry,
     // and every direct submitter of this form) at the moment the buyer's
     // payment form is submitted, and replayed verbatim on any retry —
     // recordManualPayment rejects a second insert carrying the same key.
     const idempotencyKey = String(req.headers['x-idempotency-key'] || '').trim().slice(0, 100) || null;
 
-    const payment = await recordManualPayment(req.orgId, req.params.scheduleId, {
-      amount, method, reference, payerName: payer_name, idempotencyKey,
-    });
+    let payment;
+    try {
+      payment = await recordManualPayment(req.orgId, req.params.scheduleId, {
+        amount, method, reference, payerName: payer_name, idempotencyKey,
+      });
+    } catch (err) {
+      if (err.code === 'BALANCE_EXCEEDED') return res.status(400).json({ error: err.message });
+      throw err;
+    }
 
     // Receipt, commission, buyer notification, promise resolution and the
     // audit entry — the same work a Paystack payment triggers, because which

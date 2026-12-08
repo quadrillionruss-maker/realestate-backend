@@ -115,7 +115,10 @@ router.post('/:resource/:id/restore', requirePermission('recycle.restore'), asyn
       return res.status(404).json({ error: 'Nothing deleted with that id to restore.' });
     }
 
-    res.json({ restored: result.restored });
+    // warnings: anything that could not come back with it — currently a
+    // reservation whose unit has since gone to another buyer. Each is a
+    // complete sentence, shown to the operator as-is.
+    res.json({ restored: result.restored, warnings: result.warnings || [] });
   } catch (e) { next(e); }
 });
 

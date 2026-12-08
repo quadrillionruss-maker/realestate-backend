@@ -180,6 +180,131 @@ test('a pending team invitation completes the invite step, while the owner alone
   assert.strictEqual(invited.total_count, 8);
 });
 
+test('branding is done only with a company name AND a logo — a name from sign-up alone is not enough (OB-1)', () => {
+  const base = {
+    projectCount: 0, unitCount: 0, buyerCount: 0, reservationCount: 0,
+    paymentCount: 0, briefCount: 0, memberOrInviteCount: 1,
+  };
+  const branding = (extra) => buildChecklist({ ...base, ...extra }).steps.find((s) => s.key === 'branding_configured').done;
+  assert.strictEqual(branding({ settings: null }), false, 'no settings row');
+  assert.strictEqual(branding({ settings: { company_name: 'Adron Homes', logo_url: null } }), false, 'name only — the new-workspace case');
+  assert.strictEqual(branding({ settings: { company_name: '   ', logo_url: 'https://x/logo.png' } }), false, 'logo but blank name');
+  assert.strictEqual(branding({ settings: { company_name: 'Adron Homes', logo_url: 'https://x/logo.png' } }), true, 'name + logo');
+  assert.strictEqual(branding({ settings: { company_name: 'Adron Homes', logo_url: null }, teamLogoUrl: 'https://x/team.png' }), true,
+    'name + a team logo uploaded through Settings (stored on teams.logo_url)');
+});
+
+section('CSV import wizard — server-side row validation (MW-1)');
+{
+  const imp = require('../services/simpleImportService');
+
+  test('Nigerian phone numbers normalize to 234XXXXXXXXXX in every common written form', () => {
+    for (const raw of ['08031234567', '8031234567', '2348031234567', '+234 803 123 4567', '002348031234567', '0803-123-4567']) {
+      assert.strictEqual(imp.normalizePhone(raw), '2348031234567', raw);
+    }
+    for (const bad of ['', '12345', '0603123456', '080312345678', 'abc', '+44 20 7946 0958']) {
+      assert.strictEqual(imp.normalizePhone(bad), null, bad);
+    }
+  });
+
+  test('customers: name and phone required, phone format checked, email optional but checked', () => {
+    assert.match(imp.validateCustomerRow({ phone: '08031234567' }).error, /missing required field: name/);
+    assert.match(imp.validateCustomerRow({ full_name: 'Ada' }).error, /missing required field: phone/);
+    assert.match(imp.validateCustomerRow({ full_name: 'Ada', phone: '12345' }).error, /invalid phone format/);
+    assert.match(imp.validateCustomerRow({ full_name: 'Ada', phone: '08031234567', email: 'nope' }).error, /invalid email/);
+    const ok = imp.validateCustomerRow({ full_name: '  Ada Obi ', phone: '0803 123 4567', email: '' });
+    assert.deepStrictEqual(ok.value, { full_name: 'Ada Obi', phone: '0803 123 4567', phone_normalized: '2348031234567', email: null });
+  });
+
+  test('units: unit_number and price required, ₦/comma prices parse, block optional', () => {
+    assert.match(imp.validateUnitRow({ list_price: '1000' }).error, /unit_number/);
+    assert.match(imp.validateUnitRow({ unit_number: 'A1' }).error, /missing required field: price/);
+    assert.match(imp.validateUnitRow({ unit_number: 'A1', list_price: 'call us' }).error, /invalid price/);
+    assert.match(imp.validateUnitRow({ unit_number: 'A1', list_price: '-5' }).error, /invalid price/);
+    assert.deepStrictEqual(imp.validateUnitRow({ unit_number: 'A1', block: ' C ', list_price: '₦45,000,000' }).value,
+      { unit_number: 'A1', block: 'C', list_price: 45000000 });
+    assert.strictEqual(imp.validateUnitRow({ unit_number: 'A1', list_price: '100' }).value.block, null);
+  });
+
+  test('validateRows skips invalid rows and duplicates (in the file and already existing), keeping 1-based row numbers', () => {
+    const { valid, errors } = imp.validateRows('customers', [
+      { full_name: 'Ada', phone: '08031234567' },
+      { full_name: 'Bayo', phone: '+2348031234567' },   // same number as row 1
+      { full_name: '', phone: '08039999999' },           // missing name
+      { full_name: 'Chi', phone: '08051112222' },        // already a buyer
+      { full_name: 'Dayo', phone: '08061234567' },
+    ], new Set(['2348051112222']));
+    assert.deepStrictEqual(valid.map((v) => v.full_name), ['Ada', 'Dayo']);
+    assert.deepStrictEqual(errors.map((e) => e.row), [2, 3, 4]);
+    assert.match(errors[0].error, /earlier row/);
+    assert.match(errors[2].error, /already exists/);
+
+    const units = imp.validateRows('units', [
+      { unit_number: 'A1', list_price: '1' }, { unit_number: 'a1', list_price: '2' }, { unit_number: 'B2', list_price: '3' },
+    ], new Set(['b2']));
+    assert.strictEqual(units.valid.length, 1);
+    assert.deepStrictEqual(units.errors.map((e) => e.row), [2, 3]);
+  });
+
+}
+
+section('Error handler — dependency outages and oversized bodies');
+
+{
+  const { errorHandler, isUpstreamUnavailable } = require('../middleware/errorHandler');
+  const fakeRes = () => {
+    const res = { headersSent: false, headers: {} };
+    res.status = (code) => { res.statusCode = code; return res; };
+    res.json = (body) => { res.body = body; return res; };
+    res.set = (k, v) => { res.headers[k] = v; return res; };
+    return res;
+  };
+  const fakeReq = { method: 'POST', originalUrl: '/api/auth/register' };
+  const quiet = (fn) => {
+    const { error, warn } = console;
+    console.error = () => {}; console.warn = () => {};
+    try { return fn(); } finally { console.error = error; console.warn = warn; }
+  };
+
+  test('a thrown undici "fetch failed" is an upstream outage', () => {
+    const err = new TypeError('fetch failed');
+    err.cause = { code: 'ECONNREFUSED' };
+    assert.strictEqual(isUpstreamUnavailable(err), true);
+  });
+
+  test("supabase-js's flattened 'TypeError: fetch failed' error object is an upstream outage", () => {
+    assert.strictEqual(isUpstreamUnavailable({ message: 'TypeError: fetch failed', details: 'stack', hint: '', code: '' }), true);
+  });
+
+  test('a Supabase request timeout (AbortError), thrown or flattened, is an upstream outage', () => {
+    const thrown = new Error('This operation was aborted'); thrown.name = 'AbortError';
+    assert.strictEqual(isUpstreamUnavailable(thrown), true);
+    assert.strictEqual(isUpstreamUnavailable({ message: 'AbortError: This operation was aborted', details: '', hint: '', code: '' }), true);
+  });
+
+  test('a real Postgres error, or one with a deliberate statusCode, is not', () => {
+    assert.strictEqual(isUpstreamUnavailable({ message: 'duplicate key', code: '23505' }), false);
+    assert.strictEqual(isUpstreamUnavailable(Object.assign(new Error('fetch failed'), { statusCode: 400 })), false);
+    assert.strictEqual(isUpstreamUnavailable(new Error('something else')), false);
+  });
+
+  test('an upstream outage answers 503 with a stable message and Retry-After', () => {
+    const res = fakeRes();
+    quiet(() => errorHandler(new TypeError('fetch failed'), fakeReq, res, () => {}));
+    assert.strictEqual(res.statusCode, 503);
+    assert.strictEqual(res.headers['Retry-After'], '30');
+    assert.ok(!/fetch failed/.test(res.body.error), 'raw driver text must not reach the user');
+  });
+
+  test("body-parser's entity.too.large answers 413 with actionable guidance", () => {
+    const res = fakeRes();
+    const err = Object.assign(new Error('request entity too large'), { type: 'entity.too.large', status: 413, limit: 2097152 });
+    quiet(() => errorHandler(err, fakeReq, res, () => {}));
+    assert.strictEqual(res.statusCode, 413);
+    assert.ok(/6MB/.test(res.body.error));
+  });
+}
+
 section('Upload content sniffing');
 
 test('detectSignature reads the real format from the bytes, not the filename', () => {
@@ -215,6 +340,475 @@ async function testAsync(name, fn) {
     failures.push({ name, err });
     console.log(`  FAIL ${name}\n       ${err.message}`);
   }
+}
+
+
+// ── Soft delete / restore — unit conflicts (RESTORE-BUYER, F-014) ────────
+// softDelete.js is multi-step, multi-table logic, so the fixed-result
+// fakeQuery above cannot exercise it. This is a tiny in-memory table store
+// whose query builder actually evaluates the filters softDelete.js uses
+// (eq/neq/is/not-is/in/limit, update, insert), installed on supabaseRaw.from
+// for the duration of one test. Any table not seeded is simply empty.
+//
+// `uniques` (optional) mirrors a partial unique index: { table: [[col, …]] },
+// enforced among live rows (deleted_at null) whose key columns are all
+// non-null — the shape of every unique index this schema uses. A violation
+// returns the same { code: '23505', message, details } PostgREST does.
+function fakeSupabaseStore(tables, uniques = {}) {
+  const rowsOf = (table) => (tables[table] = tables[table] || []);
+  const val = (row, col) => (row[col] === undefined ? null : row[col]);
+  let nextId = 1;
+  return function from(table) {
+    const filters = [];
+    let patch = null;
+    let insertRows = null;
+    let limitN = null;
+    const run = () => {
+      if (insertRows) {
+        const created = insertRows.map((r) => ({ id: r.id || `fake-${table}-${nextId++}`, deleted_at: null, ...r }));
+        for (const row of created) {
+          for (const cols of uniques[table] || []) {
+            if (cols.some((c) => val(row, c) === null)) continue;
+            const clash = rowsOf(table).find((other) => val(other, 'deleted_at') === null
+              && cols.every((c) => val(other, c) === val(row, c)));
+            if (clash) {
+              return {
+                data: null,
+                error: {
+                  code: '23505',
+                  message: `duplicate key value violates unique constraint "uniq_${table}_${cols.join('_')}"`,
+                  details: `Key (${cols.join(', ')})=(${cols.map((c) => row[c]).join(', ')}) already exists.`,
+                  hint: null,
+                },
+              };
+            }
+          }
+        }
+        rowsOf(table).push(...created);
+        return { data: created.map((r) => ({ ...r })), error: null };
+      }
+      let rows = rowsOf(table).filter((row) => filters.every((f) => f(row)));
+      if (patch) rows.forEach((row) => Object.assign(row, patch));
+      if (limitN != null) rows = rows.slice(0, limitN);
+      return { data: rows.map((row) => ({ ...row })), error: null };
+    };
+    const b = {
+      select: () => b,
+      update: (p) => { patch = p; return b; },
+      insert: (r) => { insertRows = Array.isArray(r) ? r : [r]; return b; },
+      eq: (c, v) => { filters.push((row) => val(row, c) === v); return b; },
+      neq: (c, v) => { filters.push((row) => val(row, c) !== v); return b; },
+      is: (c, v) => { filters.push((row) => val(row, c) === v); return b; },
+      not: (c, op, v) => { filters.push((row) => val(row, c) !== v); return b; },
+      in: (c, vs) => { filters.push((row) => vs.includes(val(row, c))); return b; },
+      gte: (c, v) => { filters.push((row) => val(row, c) !== null && val(row, c) >= v); return b; },
+      lte: (c, v) => { filters.push((row) => val(row, c) !== null && val(row, c) <= v); return b; },
+      limit: (n) => { limitN = n; return b; },
+      order: () => b,
+      maybeSingle: async () => { const r = run(); return r.error ? r : { data: r.data[0] || null, error: null }; },
+      single: async () => { const r = run(); return r.error ? r : { data: r.data[0] || null, error: null }; },
+      then: (resolve, reject) => Promise.resolve().then(run).then(resolve, reject),
+    };
+    return b;
+  };
+}
+
+async function withFakeStore(tables, fn, uniques) {
+  const { supabaseRaw } = require('../middleware/orgContext');
+  const original = supabaseRaw.from;
+  supabaseRaw.from = fakeSupabaseStore(tables, uniques);
+  try { return await fn(); } finally { supabaseRaw.from = original; }
+}
+
+
+async function runImportPagingTests() {
+  section('CSV import wizard — duplicate lookup reads every page (MW-1)');
+  const imp = require('../services/simpleImportService');
+  await testAsync('fetchAllPages reads past the 1,000-row page cap', async () => {
+    const all = Array.from({ length: 2345 }, (_, i) => i);
+    const got = await imp.fetchAllPages(async (from, to) => ({ data: all.slice(from, to + 1), error: null }));
+    assert.strictEqual(got.length, 2345);
+  });
+}
+
+async function runPaymentEdgeCaseTests() {
+  section('Money — naira to kobo (TESTS-1)');
+  const { toKobo, toNaira } = require('../utils/money');
+
+  test('the four reference values convert exactly', () => {
+    assert.strictEqual(toKobo(1500.00), 150000);
+    assert.strictEqual(toKobo(1500.01), 150001);
+    assert.strictEqual(toKobo(0.10), 10);
+    assert.strictEqual(toKobo(999.99), 99999);
+  });
+
+  // The four values above happen to multiply cleanly in IEEE-754, so
+  // Math.floor and truncation would pass them too. These do not: each is a
+  // hair under the integer (0.29 * 100 = 28.999999999999996), so only
+  // Math.round lands on the right kobo. This is what actually pins Math.round.
+  test('values that drift below the integer still round to the right kobo (Math.round, not floor/trunc)', () => {
+    const drifting = [[0.29, 29], [1.15, 115], [4.35, 435], [19.99, 1999]];
+    for (const [naira, kobo] of drifting) {
+      assert.notStrictEqual(Math.floor(naira * 100), kobo, `${naira}: precondition — floor must get this wrong`);
+      assert.notStrictEqual(Math.trunc(naira * 100), kobo, `${naira}: precondition — trunc must get this wrong`);
+      assert.strictEqual(toKobo(naira), kobo, `${naira} → ${kobo}`);
+    }
+  });
+
+  test('numeric strings (as Postgres numeric arrives over PostgREST) convert the same way', () => {
+    assert.strictEqual(toKobo('1500.01'), 150001);
+    assert.strictEqual(toKobo('0.29'), 29);
+  });
+
+  test('outstanding computed in kobo is exact — the F-011 pre-fill that failed step="0.01"', () => {
+    // ₦2,083,333.33 due (₦25m over 12), ₦1,000,000.11 paid so far.
+    assert.strictEqual(2083333.33 - 1000000.11, 1083333.2200000002, 'precondition — float subtraction drifts');
+    const outstanding = toNaira(toKobo(2083333.33) - toKobo(1000000.11));
+    assert.strictEqual(outstanding, 1083333.22);
+    assert.strictEqual(toKobo(outstanding) % 1, 0, 'a whole number of kobo, so it satisfies step="0.01"');
+  });
+
+  section('Payments — a reused reference is a 409, not a 500 (TESTS-1)');
+
+  await testAsync('POSTing the same reference twice: first 201, second 409 with a readable message', async () => {
+    const db = {
+      re_installment_schedule: [
+        { id: 'sch-1', organization_id: PAY_ORG, plan_id: 'plan-1', amount_due: 500000, status: 'pending', due_date: '2026-12-01', re_installment_plans: { status: 'active' }, deleted_at: null },
+        { id: 'sch-2', organization_id: PAY_ORG, plan_id: 'plan-1', amount_due: 500000, status: 'pending', due_date: '2027-01-01', re_installment_plans: { status: 'active' }, deleted_at: null },
+      ],
+      re_payments: [],
+    };
+    // uniq_re_payments_paystack_reference (migrations/005): live rows only.
+    const uniques = { re_payments: [['paystack_reference']] };
+    await withPaymentsApp(db, uniques, async (post, quietly) => {
+      const first = await post('/payments/sch-1/record', { amount: 500000, method: 'bank_transfer', reference: 'GTB-TELLER-0042' });
+      assert.strictEqual(first.status, 201, `first call: ${JSON.stringify(first.body)}`);
+
+      // A different installment, so the 409 can only come from the
+      // reference — not from the possible-duplicate amount check.
+      const second = await quietly(() => post('/payments/sch-2/record', { amount: 500000, method: 'bank_transfer', reference: 'GTB-TELLER-0042' }));
+      assert.strictEqual(second.status, 409, `second call: ${second.status} ${JSON.stringify(second.body)}`);
+      assert.match(second.body.error, /GTB-TELLER-0042/, 'names the reference');
+      assert.match(second.body.error, /already recorded/i, 'says what is wrong in plain words');
+      assert.doesNotMatch(second.body.error, /23505|constraint|duplicate key/i, 'no database internals');
+      assert.strictEqual(db.re_payments.length, 1, 'no second payment row');
+    });
+  });
+
+  section('Payments — amount must be positive and within the reservation balance');
+
+  // Plan of three ₦500,000 installments: #1 part-paid ₦250,000 (plus a
+  // VOIDED ₦400,000 that must not count), #2 untouched, #3 waived (must not
+  // count as owed). Balance = 250,000 + 500,000 = ₦750,000.
+  const balanceDb = () => ({
+    re_installment_schedule: [
+      { id: 'b-1', organization_id: PAY_ORG, plan_id: 'plan-b', amount_due: 500000, status: 'pending', re_installment_plans: { status: 'active' }, deleted_at: null },
+      { id: 'b-2', organization_id: PAY_ORG, plan_id: 'plan-b', amount_due: 500000, status: 'pending', re_installment_plans: { status: 'active' }, deleted_at: null },
+      { id: 'b-3', organization_id: PAY_ORG, plan_id: 'plan-b', amount_due: 500000, status: 'waived', re_installment_plans: { status: 'active' }, deleted_at: null },
+      // Another reservation's plan in the same org: must not count either.
+      { id: 'x-1', organization_id: PAY_ORG, plan_id: 'plan-x', amount_due: 9000000, status: 'pending', re_installment_plans: { status: 'active' }, deleted_at: null },
+    ],
+    re_payments: [
+      { id: 'p-1', organization_id: PAY_ORG, schedule_id: 'b-1', amount: 250000, voided_at: null, deleted_at: null },
+      { id: 'p-void', organization_id: PAY_ORG, schedule_id: 'b-1', amount: 400000, voided_at: '2026-12-01T00:00:00Z', deleted_at: null },
+    ],
+  });
+
+  await testAsync('more than the reservation balance is a 400 naming the balance, and nothing is written', async () => {
+    const db = balanceDb();
+    await withPaymentsApp(db, {}, async (post) => {
+      const r = await post('/payments/b-2/record', { amount: 750000.01, method: 'bank_transfer' });
+      assert.strictEqual(r.status, 400, JSON.stringify(r.body));
+      assert.deepStrictEqual(r.body, { error: 'Amount exceeds outstanding balance of ₦750,000.00' });
+      assert.strictEqual(db.re_payments.length, 2, 'no payment row written');
+    });
+  });
+
+  await testAsync('the 5e+27 amount seen in BROWSER-TEST-1 is refused', async () => {
+    const db = balanceDb();
+    await withPaymentsApp(db, {}, async (post) => {
+      const r = await post('/payments/b-1/record', { amount: 5e27, method: 'bank_transfer' });
+      assert.strictEqual(r.status, 400);
+      assert.match(r.body.error, /^Amount exceeds outstanding balance of ₦750,000\.00$/);
+    });
+  });
+
+  await testAsync('exactly the balance is accepted — overpaying one installment up to the reservation total still works', async () => {
+    const db = balanceDb();
+    await withPaymentsApp(db, {}, async (post) => {
+      // b-2 owes 500,000; paying 750,000 overpays it by 250,000 (a credit
+      // to reallocate), but does not exceed what the buyer owes overall.
+      const r = await post('/payments/b-2/record', { amount: 750000, method: 'bank_transfer' });
+      assert.strictEqual(r.status, 201, JSON.stringify(r.body));
+      assert.strictEqual(Number(r.body.overpayment), 250000);
+    });
+  });
+
+  await testAsync('zero, negative and non-numeric amounts are a 400, and nothing is written', async () => {
+    const db = balanceDb();
+    await withPaymentsApp(db, {}, async (post) => {
+      for (const amount of [0, -5, 'abc', '']) {
+        const r = await post('/payments/b-2/record', { amount, method: 'bank_transfer' });
+        assert.strictEqual(r.status, 400, `amount ${JSON.stringify(amount)} → ${r.status}`);
+        assert.strictEqual(r.body.error, 'Amount must be greater than zero.');
+      }
+      assert.strictEqual(db.re_payments.length, 2);
+    });
+  });
+
+  await testAsync('with nothing left owing, the 400 says the installment is already fully paid (PAYMENT-CLARITY)', async () => {
+    for (const rpc of ['model', 'missing']) {
+      const db = {
+        re_installment_schedule: [
+          { id: 'f-1', organization_id: PAY_ORG, plan_id: 'plan-f', amount_due: 500000, status: 'paid', re_installment_plans: { status: 'active' }, deleted_at: null },
+        ],
+        re_payments: [
+          { id: 'fp-1', organization_id: PAY_ORG, schedule_id: 'f-1', amount: 500000, voided_at: null, deleted_at: null },
+        ],
+      };
+      await withPaymentsApp(db, {}, async (post) => {
+        const r = await post('/payments/f-1/record', { amount: 1, method: 'bank_transfer' });
+        assert.strictEqual(r.status, 400, `${rpc}: ${JSON.stringify(r.body)}`);
+        assert.deepStrictEqual(r.body, { error: 'This installment is already fully paid.' }, rpc);
+        assert.strictEqual(db.re_payments.length, 1, `${rpc}: nothing written`);
+      }, { rpc });
+    }
+  });
+
+  section('Payments — balance check and insert are one locked database call (PAYMENT-RACE)');
+
+  await testAsync('recording goes through re_record_manual_payment, not a separate check-then-insert', async () => {
+    const db = balanceDb();
+    const rpcCalls = [];
+    await withPaymentsApp(db, {}, async (post) => {
+      const r = await post('/payments/b-2/record', { amount: 100000, method: 'bank_transfer' });
+      assert.strictEqual(r.status, 201, JSON.stringify(r.body));
+    }, { rpcCalls });
+    assert.deepStrictEqual(rpcCalls, ['re_record_manual_payment']);
+  });
+
+  await testAsync('without migration 094 (PGRST202) it falls back: same 400, same 201, same overpayment', async () => {
+    const db = balanceDb();
+    await withPaymentsApp(db, {}, async (post) => {
+      const over = await post('/payments/b-2/record', { amount: 750000.01, method: 'bank_transfer' });
+      assert.strictEqual(over.status, 400, JSON.stringify(over.body));
+      assert.deepStrictEqual(over.body, { error: 'Amount exceeds outstanding balance of ₦750,000.00' });
+      assert.strictEqual(db.re_payments.length, 2, 'no payment row written');
+
+      const ok = await post('/payments/b-2/record', { amount: 750000, method: 'bank_transfer' });
+      assert.strictEqual(ok.status, 201, JSON.stringify(ok.body));
+      assert.strictEqual(Number(ok.body.overpayment), 250000);
+      assert.strictEqual(db.re_payments.length, 3);
+    }, { rpc: 'missing' });
+  });
+}
+
+// The real payments router over HTTP, against the in-memory store, as the
+// owner of PAY_ORG. onPaymentRecorded is stubbed and fetch is disabled:
+// the real one sends receipts/emails/SMS, and env.js loads .env, so real
+// provider keys may be present in this process. payments.js destructures
+// onPaymentRecorded at require time, hence the fresh require.
+const PAY_ORG = 'org-pay';
+// A JS model of re_record_manual_payment (migrations/094) over the same
+// in-memory tables: same balance rule, same overpayment, same error
+// strings, and the insert goes through the fake store so 23505 emulation
+// still applies. The real function — lock included — is exercised against
+// Postgres by test:schema and, concurrently, by `npm run e2e:race`.
+// `missing` answers as PostgREST does for a database without 094 (PGRST202).
+function fakePaymentRpc(db, uniques, mode, calls) {
+  const kobo = (n) => Math.round(Number(n || 0) * 100);
+  return async function rpc(name, args) {
+    calls.push(name);
+    if (mode === 'missing' || name !== 're_record_manual_payment') {
+      return { data: null, error: { code: 'PGRST202', message: `Could not find the function public.${name}` } };
+    }
+    const live = (r) => !r.deleted_at;
+    const paidOn = (id) => (db.re_payments || [])
+      .filter((p) => p.schedule_id === id && !p.voided_at && live(p))
+      .reduce((s, p) => s + kobo(p.amount), 0);
+    if (!(Number(args.p_amount) > 0)) return { data: null, error: { code: 'P0001', message: 'AMOUNT_NOT_POSITIVE' } };
+    const sched = (db.re_installment_schedule || []).find((r) => r.id === args.p_schedule_id && r.organization_id === args.p_org_id && live(r));
+    if (!sched) return { data: null, error: { code: 'P0002', message: 'INSTALLMENT_NOT_FOUND' } };
+    const balance = db.re_installment_schedule
+      .filter((r) => r.organization_id === args.p_org_id && r.plan_id === sched.plan_id && r.status !== 'waived' && live(r))
+      .reduce((s, r) => s + Math.max(0, kobo(r.amount_due) - paidOn(r.id)), 0);
+    if (kobo(args.p_amount) > balance) {
+      return { data: null, error: { code: 'P0001', message: 'BALANCE_EXCEEDED', details: String(balance) } };
+    }
+    const excess = paidOn(sched.id) + kobo(args.p_amount) - kobo(sched.amount_due);
+    const blank = (v) => (v == null || String(v).trim() === '' ? null : String(v).trim());
+    return fakeSupabaseStore(db, uniques)('re_payments').insert({
+      organization_id: args.p_org_id, schedule_id: args.p_schedule_id, amount: args.p_amount,
+      method: args.p_method || 'bank_transfer', paystack_reference: blank(args.p_reference),
+      overpayment: excess > 0 ? excess / 100 : 0, payer_name: blank(args.p_payer_name),
+      vat_rate: args.p_vat_rate, vat_amount: args.p_vat_amount, vat_inclusive: args.p_vat_inclusive,
+      idempotency_key: args.p_idempotency_key || null, voided_at: null,
+    }).select().single();
+  };
+}
+
+async function withPaymentsApp(db, uniques, fn, { rpc: rpcMode = 'model', rpcCalls = [] } = {}) {
+  const express = require('express');
+  const http = require('http');
+  const { errorHandler } = require('../middleware/errorHandler');
+  const paymentEvents = require('../services/paymentEvents');
+
+  const realOnPaymentRecorded = paymentEvents.onPaymentRecorded;
+  const realFetch = global.fetch;
+  const routerPath = require.resolve('../routes/payments');
+  paymentEvents.onPaymentRecorded = async () => ({ stubbed: true });
+  global.fetch = async () => { throw new Error('network disabled in this test'); };
+  delete require.cache[routerPath];
+  const paymentsRouter = require('../routes/payments');
+
+  const app = express();
+  app.use(express.json());
+  app.use((req, res, next) => {
+    req.orgId = PAY_ORG; req.orgRole = 'owner'; req.userId = 'user-1';
+    req.user = { id: 'user-1', email: 'owner@example.test' };
+    next();
+  });
+  app.use('/payments', paymentsRouter);
+  app.use(errorHandler);
+
+  const server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
+  const post = (path, body) => new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const r = http.request({
+      port: server.address().port, path, method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) },
+    }, (res) => {
+      let text = '';
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+    });
+    r.on('error', reject);
+    r.end(data);
+  });
+  const { error: realConsoleError } = console;
+  // For a call expected to make errorHandler log: keeps the test output clean.
+  const quietly = async (call) => { console.error = () => {}; try { return await call(); } finally { console.error = realConsoleError; } };
+
+  const { supabaseRaw } = require('../middleware/orgContext');
+  const realRpc = supabaseRaw.rpc;
+  const realWarn = console.warn;
+  supabaseRaw.rpc = fakePaymentRpc(db, uniques, rpcMode, rpcCalls);
+  if (rpcMode === 'missing') console.warn = () => {};
+  try {
+    await withFakeStore(db, () => fn(post, quietly), uniques);
+  } finally {
+    supabaseRaw.rpc = realRpc;
+    console.warn = realWarn;
+    console.error = realConsoleError;
+    server.close();
+    paymentEvents.onPaymentRecorded = realOnPaymentRecorded;
+    global.fetch = realFetch;
+    delete require.cache[routerPath];
+  }
+}
+
+async function runRestoreConflictTests() {
+  section('Soft delete / restore — unit conflicts');
+  const { softDelete, restore } = require('../services/softDelete');
+  const ORG = 'org-1';
+  const T = '2026-12-01T10:00:00.000Z';
+  const req = { orgId: ORG, userId: 'user-1', user: { email: 'owner@example.test' }, headers: {}, ip: '127.0.0.1' };
+  const byId = (rows, id) => rows.find((r) => r.id === id);
+
+  // A buyer deleted at T with two reservations: r1 on unit A-001, which has
+  // since been reserved by another buyer (r9), and r2 on A-002, still free.
+  const seed = () => ({
+    re_customers: [
+      { id: 'c1', organization_id: ORG, deleted_at: T },
+      { id: 'c9', organization_id: ORG, deleted_at: null },
+    ],
+    re_units: [
+      { id: 'u1', organization_id: ORG, unit_number: 'A-001', status: 'reserved', deleted_at: null },
+      { id: 'u2', organization_id: ORG, unit_number: 'A-002', status: 'available', deleted_at: null },
+    ],
+    re_reservations: [
+      { id: 'r1', organization_id: ORG, customer_id: 'c1', unit_id: 'u1', status: 'reserved', deleted_at: T },
+      { id: 'r2', organization_id: ORG, customer_id: 'c1', unit_id: 'u2', status: 'confirmed', deleted_at: T },
+      { id: 'r9', organization_id: ORG, customer_id: 'c9', unit_id: 'u1', status: 'reserved', deleted_at: null },
+    ],
+    re_installment_plans: [{ id: 'p1', organization_id: ORG, reservation_id: 'r1', deleted_at: T }],
+    re_installment_schedule: [{ id: 's1', organization_id: ORG, plan_id: 'p1', deleted_at: T }],
+    re_payments: [{ id: 'pay1', organization_id: ORG, schedule_id: 's1', deleted_at: T }],
+    // A child of BOTH the buyer and r1's schedule — must stay with r1.
+    re_payment_promises: [{ id: 'pr1', organization_id: ORG, customer_id: 'c1', schedule_id: 's1', deleted_at: T }],
+    re_messages: [{ id: 'm1', organization_id: ORG, customer_id: 'c1', deleted_at: T }],
+  });
+
+  await testAsync('restoring a buyer whose unit was re-reserved restores the buyer, leaves that reservation in the bin, and warns', async () => {
+    const db = seed();
+    const result = await withFakeStore(db, () => restore(req, 're_customers', 'c1'));
+    assert.strictEqual(byId(db.re_customers, 'c1').deleted_at, null);
+    assert.strictEqual(byId(db.re_reservations, 'r1').deleted_at, T, 'conflicting reservation stays deleted');
+    assert.deepStrictEqual(result.warnings, ['Buyer restored, but their previous unit A-001 is now reserved by someone else.']);
+    // The other buyer's hold on A-001 is untouched.
+    assert.strictEqual(byId(db.re_reservations, 'r9').deleted_at, null);
+    assert.strictEqual(byId(db.re_units, 'u1').status, 'reserved');
+  });
+
+  await testAsync("the blocked reservation's whole subtree stays deleted, including rows the buyer also parents", async () => {
+    const db = seed();
+    await withFakeStore(db, () => restore(req, 're_customers', 'c1'));
+    assert.strictEqual(byId(db.re_installment_plans, 'p1').deleted_at, T);
+    assert.strictEqual(byId(db.re_installment_schedule, 's1').deleted_at, T);
+    assert.strictEqual(byId(db.re_payments, 'pay1').deleted_at, T);
+    assert.strictEqual(byId(db.re_payment_promises, 'pr1').deleted_at, T, 'promise against a still-deleted schedule must not come back');
+    assert.strictEqual(byId(db.re_messages, 'm1').deleted_at, null, 'unrelated buyer records do come back');
+  });
+
+  await testAsync('a reservation whose unit is still free is restored and re-claims the unit', async () => {
+    const db = seed();
+    await withFakeStore(db, () => restore(req, 're_customers', 'c1'));
+    assert.strictEqual(byId(db.re_reservations, 'r2').deleted_at, null);
+    assert.strictEqual(byId(db.re_units, 'u2').status, 'reserved');
+  });
+
+  await testAsync('a unit left stale at "reserved" with nobody holding it does not block the restore', async () => {
+    const db = seed();
+    db.re_reservations = db.re_reservations.filter((r) => r.id !== 'r9');
+    const result = await withFakeStore(db, () => restore(req, 're_customers', 'c1'));
+    assert.deepStrictEqual(result.warnings, []);
+    assert.strictEqual(byId(db.re_reservations, 'r1').deleted_at, null);
+    assert.strictEqual(byId(db.re_payments, 'pay1').deleted_at, null);
+  });
+
+  await testAsync('restoring the conflicting reservation directly is refused with a 409 before anything is written', async () => {
+    const db = seed();
+    await assert.rejects(
+      withFakeStore(db, () => restore(req, 're_reservations', 'r1')),
+      (err) => err.statusCode === 409 && /A-001 is now reserved by someone else/.test(err.message)
+    );
+    assert.strictEqual(byId(db.re_reservations, 'r1').deleted_at, T);
+    assert.strictEqual(byId(db.re_installment_plans, 'p1').deleted_at, T);
+  });
+
+  await testAsync("deleting a buyer does not release a unit their CANCELLED reservation points at", async () => {
+    const db = {
+      re_customers: [{ id: 'c2', organization_id: ORG, deleted_at: null }],
+      re_units: [{ id: 'u3', organization_id: ORG, unit_number: 'B-001', status: 'reserved', deleted_at: null }],
+      re_reservations: [
+        { id: 'r3', organization_id: ORG, customer_id: 'c2', unit_id: 'u3', status: 'cancelled', deleted_at: null },
+        { id: 'r4', organization_id: ORG, customer_id: 'c9', unit_id: 'u3', status: 'reserved', deleted_at: null },
+      ],
+    };
+    await withFakeStore(db, () => softDelete(req, 're_customers', 'c2'));
+    assert.ok(byId(db.re_reservations, 'r3').deleted_at, 'the cancelled reservation is deleted with the buyer');
+    assert.strictEqual(byId(db.re_units, 'u3').status, 'reserved', "the other buyer's unit stays reserved");
+  });
+
+  await testAsync('deleting a buyer releases the unit their live reservation held', async () => {
+    const db = {
+      re_customers: [{ id: 'c2', organization_id: ORG, deleted_at: null }],
+      re_units: [{ id: 'u3', organization_id: ORG, unit_number: 'B-001', status: 'reserved', deleted_at: null }],
+      re_reservations: [{ id: 'r3', organization_id: ORG, customer_id: 'c2', unit_id: 'u3', status: 'reserved', deleted_at: null }],
+    };
+    await withFakeStore(db, () => softDelete(req, 're_customers', 'c2'));
+    assert.strictEqual(byId(db.re_units, 'u3').status, 'available');
+  });
 }
 
 const sumOf = (rows) => rows.reduce((total, row) => total + row.amount_due, 0);
@@ -4483,6 +5077,9 @@ test('no items at all — clean, not a division-by-zero artifact', () => {
   await runBrandingTests();
   await runHardshipValidationTests();
   await runExchangeRateTests();
+  await runRestoreConflictTests();
+  await runPaymentEdgeCaseTests();
+  await runImportPagingTests();
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

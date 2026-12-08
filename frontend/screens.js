@@ -554,9 +554,9 @@
   // etc. are real shortcuts, not just labels.
   var ONBOARDING_STEP_LINK = {
     project_created: '#/projects',
-    units_added: '#/projects',
-    buyer_added: '#/buyers',
-    reservation_created: '#/buyers',
+    units_added: '#/units',
+    buyer_added: '#/customers',
+    reservation_created: '#/reservations',
     payment_recorded: '#/payments',
     branding_configured: '#/settings?tab=workspace',
     team_invited: '#/settings?tab=team',
@@ -609,6 +609,8 @@
      The daily habit. A morning briefing, not a control room: the numbers,
      the brief, and who to call — everything else (drafted follow-ups, open
      tasks) is one click away, not on screen by default. */
+  var AT_RISK_BANNER_KEY = 'archta.atRiskBannerDismissed';
+
   R.screens.dashboard = {
     render: async function (view, params, query) {
       // Documentation's dashboard is a different question entirely — what
@@ -702,6 +704,21 @@
       // the browser's own prompt is answered either way.
       var showPushBanner = R.shouldShowPushBanner();
 
+      // CHAT-3 — a proactive nudge below the KPI row when the backend's own
+      // at-risk list (GET /dashboard/at-risk, loaded above) is non-empty.
+      // Dismissed per browser session: sessionStorage, so it stays gone for
+      // this visit and comes back on the next one if buyers are still at risk.
+      var atRiskBannerDismissed = false;
+      try { atRiskBannerDismissed = window.sessionStorage.getItem(AT_RISK_BANNER_KEY) === '1'; } catch (e) { /* storage blocked: just show it */ }
+      var atRiskCount = canSeeAtRisk ? atRisk.length : 0;
+      var atRiskBanner = atRiskCount > 0 && !atRiskBannerDismissed
+        ? '<div class="notice at-risk-banner mt-2 mb-0" id="at-risk-banner" role="status">' +
+            '<span><b>' + atRiskCount + '</b> ' + (atRiskCount === 1 ? 'buyer needs' : 'buyers need') + ' attention today — ' +
+              '<a href="#/at-risk">view at-risk</a></span>' +
+            '<button type="button" class="icon-btn at-risk-banner-close" id="btn-dismiss-at-risk" aria-label="Dismiss">×</button>' +
+          '</div>'
+        : '';
+
       view.innerHTML =
         (showPushBanner
           ? '<div class="notice info mb-2" id="push-banner">' +
@@ -753,6 +770,8 @@
           }) +
           stat('Due in 7 days', kpiMoney(d.due_next_7_days), { sub: R.plural(d.due_next_7_days_count, 'installment') }) +
         '</div>' +
+
+        atRiskBanner +
 
         // ZONE 2 — the Morning Brief, full width and dominant. Owner and
         // Sales Director only. Collections and a Sales Executive see their
@@ -973,6 +992,12 @@
       R.onClick(view, '#btn-dismiss-push', function () {
         R.dismissPushBanner();
         R.reload();
+      });
+
+      R.onClick(view, '#btn-dismiss-at-risk', function () {
+        try { window.sessionStorage.setItem(AT_RISK_BANNER_KEY, '1'); } catch (e) { /* storage blocked: gone until the next render */ }
+        var banner = document.getElementById('at-risk-banner');
+        if (banner) banner.remove();
       });
 
       R.onClick(view, '#btn-toggle-drafts', function () { draftsSectionOpen = !draftsSectionOpen; R.reload(); });
@@ -2061,13 +2086,24 @@
         input.value = '';
         if (!photos.length) return;
 
-        try {
-          await api.post('/projects/' + projectId + '/milestones/' + milestoneId + '/photos', { photos: photos });
-          toast('Photo' + (photos.length > 1 ? 's' : '') + ' added.', 'ok');
+        // One photo per request. The server's body limit for this route
+        // fits one 6MB photo after base64 encoding, not several, so sending
+        // the whole selection in a single request failed with a 413 as soon
+        // as two large photos were picked together.
+        var added = 0;
+        for (var j = 0; j < photos.length; j++) {
+          try {
+            await api.post('/projects/' + projectId + '/milestones/' + milestoneId + '/photos', { photos: [photos[j]] });
+            added++;
+          } catch (err) {
+            toast(err.message, 'err');
+            break;
+          }
+        }
+        if (added) {
+          toast(added + ' of ' + photos.length + ' photo' + (photos.length > 1 ? 's' : '') + ' added.', added === photos.length ? 'ok' : 'err');
           panel.close();
           openMilestonesModal(projectId, projectName);
-        } catch (err) {
-          toast(err.message, 'err');
         }
       });
     });
@@ -2107,7 +2143,7 @@
       view.innerHTML =
         head('Units', R.plural(units.length, 'unit') + ' in view',
           canWrite
-            ? '<button class="btn" id="btn-import-units">Import CSV</button>' +
+            ? (R.can('imports.write') ? '<button class="btn" id="btn-import-units">Import data</button>' : '') +
               '<button class="btn" id="btn-bulk-units">Add many</button>' +
               '<button class="btn primary" id="btn-new-unit">Add unit</button>'
             : '') +
@@ -2175,7 +2211,7 @@
           b.addEventListener('click', function () { unitModal(projects); });
         });
         R.qs('#btn-bulk-units', view).addEventListener('click', function () { bulkUnitModal(projects); });
-        R.qs('#btn-import-units', view).addEventListener('click', function () { importUnitsModal(projects); });
+        R.onClick(view, '#btn-import-units', function () { importWizard('units', { projects: projects }); });
       }
 
       // R.onClick (not a bare addEventListener) so the button shows a
@@ -2531,99 +2567,360 @@
     update();
   }
 
-  function importUnitsModal(projects) {
-    var mapping = {};
-    var missing = REQUIRED_IMPORT_FIELDS.units;
+  // The template route sits under /api/re, which needs the Bearer token and
+  // workspace header a plain <a href> never sends — the link used to open a
+  // 401 JSON error instead of the CSV. Fetched through R.downloadCsv instead.
+  function wireImportTemplateLink(panel) {
+    R.qsa('[data-import-template]', panel.root).forEach(function (button) {
+      button.addEventListener('click', async function () {
+        var kind = button.dataset.importTemplate;
+        try {
+          await R.downloadCsv('/imports/template/' + kind, 'archta-' + kind + '-template.csv');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      });
+    });
+  }
+
+  /* ══ MW-1 — CSV import wizard ════════════════════════════════════════════
+     Four steps in one modal: Upload → Map columns → Validate → Import.
+     The simple, contact-list import: buyers (name, phone, email) and units
+     (unit number, block, price). Posts the column-mapped rows to
+     POST /customers/import or POST /units/import, which validate every row
+     again server-side and skip, never fail on, the bad ones. The full-
+     history buyers import (unit + plan + paid to date) is still
+     importCustomersModal, labelled "Import with payment history". */
+  var WIZARD_MAX_BYTES = 5 * 1024 * 1024;
+  var WIZARD_MAX_ROWS = 5000; // simpleImportService.MAX_ROWS
+  var WIZARD_FIELDS = {
+    customers: [
+      { key: 'full_name', label: 'Name', required: true, variants: IMPORT_FIELDS.customers.full_name.concat(['customer', 'buyer', 'client name']) },
+      { key: 'phone', label: 'Phone', required: true, variants: IMPORT_FIELDS.customers.phone.concat(['phone no', 'telephone', 'tel', 'whatsapp']) },
+      { key: 'email', label: 'Email', required: false, variants: IMPORT_FIELDS.customers.email.concat(['email address', 'e-mail']) },
+    ],
+    units: [
+      { key: 'unit_number', label: 'Unit number', required: true, variants: IMPORT_FIELDS.units.unit_number.concat(['plot', 'plot no', 'house no']) },
+      { key: 'block', label: 'Block', required: false, variants: ['block', 'Block', 'block no', 'block name', 'block number'] },
+      { key: 'list_price', label: 'Price', required: true, variants: IMPORT_FIELDS.units.list_price.concat(['list price', 'selling price', 'cost']) },
+    ],
+  };
+
+  // Mirrors src/services/simpleImportService.js — advisory only (the server
+  // re-checks every row), but the preview should agree with what it will do.
+  function wizardPhone(raw) {
+    var digits = String(raw || '').replace(/[^\d+]/g, '').replace(/^\+/, '');
+    if (!digits) return null;
+    if (digits.indexOf('00') === 0) digits = digits.slice(2);
+    if (digits.indexOf('234') === 0) digits = digits.slice(3);
+    else if (digits.indexOf('0') === 0) digits = digits.slice(1);
+    return /^[789]\d{9}$/.test(digits) ? '234' + digits : null;
+  }
+
+  function wizardPrice(raw) {
+    var cleaned = String(raw == null ? '' : raw).trim().replace(/^(NGN|N|₦|\$)\s*/i, '').replace(/[₦$,\s]/g, '');
+    if (cleaned === '') return null;
+    var n = Number(cleaned);
+    return isFinite(n) ? n : null;
+  }
+
+  function wizardValidate(kind, rec) {
+    var t = function (v) { return String(v == null ? '' : v).trim(); };
+    if (kind === 'customers') {
+      if (!t(rec.full_name)) return { error: 'Missing required field: name' };
+      if (!t(rec.phone)) return { error: 'Missing required field: phone' };
+      var phone = wizardPhone(rec.phone);
+      if (!phone) return { error: 'Invalid phone format' };
+      if (t(rec.email) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t(rec.email))) return { error: 'Invalid email' };
+      return { key: phone };
+    }
+    if (!t(rec.unit_number)) return { error: 'Missing required field: unit number' };
+    if (!t(rec.list_price)) return { error: 'Missing required field: price' };
+    var price = wizardPrice(rec.list_price);
+    if (price == null || price < 0 || price > 1e13) return { error: 'Invalid price' };
+    return { key: t(rec.unit_number).toLowerCase() };
+  }
+
+  function importWizard(kind, opts) {
+    opts = opts || {};
+    var fields = WIZARD_FIELDS[kind];
+    var noun = kind === 'units' ? 'units' : 'buyers';
+    var state = { step: 1, fileName: '', headers: [], data: [], mapping: {}, projectId: projectFilter || '', checked: null, result: null };
+    var STEPS = ['Upload', 'Map columns', 'Validate', 'Import'];
 
     var panel = R.modal({
-      title: 'Import units from CSV',
+      title: kind === 'units' ? 'Import units' : 'Import buyers',
       wide: true,
-      body:
-        '<p class="muted mb-2">Any column headings — map them below. The first row must be the header. ' +
-        '<a class="link-quiet" href="' + R.API_BASE + '/re/imports/template/units" target="_blank" rel="noopener">Download the template</a></p>' +
-        '<div class="field"><label for="i-project">Project</label>' +
-          '<select class="select" id="i-project" name="project_id" required>' + options(projects, 'id', 'name', projectFilter) + '</select>' +
-          '<p class="field-hint">Every unit is imported into this project, unless the CSV has its own "Project" ' +
-            'column — then that row goes into whichever project it names instead, and this is just the default ' +
-            'for rows that leave it blank.</p></div>' +
-        '<div class="field"><label for="i-file">CSV file</label>' +
-          '<input class="input" id="i-file" type="file" accept=".csv,text/csv"></div>' +
-        '<div class="field"><label for="i-csv">…or paste it</label>' +
-          '<textarea class="textarea mono-input" id="i-csv" name="csv" rows="7" placeholder="unit_number,unit_type,size_sqm,list_price&#10;B12,3-bed terrace,145,45000000"></textarea></div>' +
-        '<div id="i-mapping" class="hidden mt-2"></div>' +
-        '<div id="i-result"></div>',
-      submitLabel: 'Preview import',
+      body: '<div id="wz"></div>',
+      submitLabel: 'Next',
       onSubmit: async function (form, close) {
-        var v = R.values(form);
-        if (!v.csv) throw new Error('Paste the CSV or choose a file.');
-        if (missing.length) throw new Error('Map the required fields first: ' + missing.join(', ') + '.');
-
-        var previewed = form.dataset.previewed === 'true';
-        var remapped = R.remapCsv(v.csv, mapping);
-        var result = await api.post('/imports/units', {
-          project_id: v.project_id, csv: remapped, dry_run: !previewed,
-        });
-
-        if (!previewed) {
-          form.dataset.previewed = 'true';
-          R.el('i-result').innerHTML =
-            '<div class="notice ' + (result.errors.length ? '' : 'ok') + '">' +
-              esc(result.would_create + ' units will be created' +
-                (result.errors.length ? '; ' + result.errors.length + ' rows will be skipped' : '') + '.') +
-              // Only shown once a "Project" column actually split the file
-              // across more than one project — the common case (everything
-              // under the dropdown default) has nothing worth breaking down.
-              (result.by_project && result.by_project.length > 1
-                ? '<div class="mt-1 fs-12">' + result.by_project.map(function (p) {
-                    return esc(p.project_name) + ': ' + p.count;
-                  }).join('<br>') + '</div>'
-                : '') +
-              (result.errors.length
-                ? '<div class="mt-1 fs-12">' + result.errors.slice(0, 6).map(function (e) {
-                    return 'Row ' + e.row + ': ' + esc(e.error);
-                  }).join('<br>') + '</div>'
-                : '') +
-            '</div>';
-          R.qs('[type="submit"]', form.closest('.modal')).textContent = 'Import ' + result.would_create + ' units';
-          return;
+        if (state.step === 1) {
+          if (kind === 'units' && !state.projectId) throw new Error('Choose the project these units belong to.');
+          if (!state.data.length) throw new Error('Choose a CSV file with a header row and at least one data row.');
+          if (state.data.length > WIZARD_MAX_ROWS) throw new Error('This file has ' + state.data.length + ' rows. Split it into files of at most ' + WIZARD_MAX_ROWS + '.');
+          autoMap();
+          return go(2);
         }
-
+        if (state.step === 2) {
+          var unmapped = fields.filter(function (f) { return f.required && state.mapping[f.key] == null; });
+          if (unmapped.length) throw new Error('Map the required fields first: ' + unmapped.map(function (f) { return f.label; }).join(', ') + '.');
+          state.checked = validateAll();
+          return go(3);
+        }
+        if (state.step === 3) {
+          if (!state.checked.validCount) throw new Error('No row in this file would import. Go back and check the column mapping.');
+          go(4);
+          return runImport();
+        }
         close();
-        toast('Imported ' + result.created + ' units.', 'ok');
-        R.reload();
       },
     });
 
-    // No mapping yet, nothing valid to preview — the button reappears once
-    // the required fields are mapped.
+    var foot = R.qs('.modal-foot', panel.root);
     var submitBtn = R.qs('[type="submit"]', panel.root);
-    submitBtn.classList.add('hidden');
+    var backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.className = 'btn';
+    backBtn.textContent = 'Back';
+    foot.insertBefore(backBtn, submitBtn);
+    backBtn.addEventListener('click', function () { if (state.step > 1 && state.step < 4) go(state.step - 1); });
 
-    function refreshMapping() {
-      var csvText = R.el('i-csv').value;
-      renderColumnMapping(R.el('i-mapping'), csvText, 'units', function (nextMapping, nextMissing) {
-        mapping = nextMapping;
-        missing = nextMissing;
-        submitBtn.classList.toggle('hidden', !csvText || missing.length > 0);
-        submitBtn.textContent = 'Preview import';
+    function go(step) { state.step = step; render(); }
+
+    function mappedRecord(row) {
+      var rec = {};
+      fields.forEach(function (f) {
+        var idx = state.mapping[f.key];
+        rec[f.key] = idx == null ? '' : String(row[idx] == null ? '' : row[idx]).trim();
       });
-      // A changed mapping invalidates whatever was already previewed.
-      panel.form.dataset.previewed = 'false';
-      R.el('i-result').innerHTML = '';
+      return rec;
     }
 
-    R.el('i-csv').addEventListener('input', refreshMapping);
+    function autoMap() {
+      fields.forEach(function (f) {
+        if (state.mapping[f.key] != null && state.mapping[f.key] < state.headers.length) return;
+        var wanted = f.variants.map(normalizeColumnLabel);
+        var idx = state.headers.findIndex(function (h) { return wanted.indexOf(normalizeColumnLabel(h)) !== -1; });
+        state.mapping[f.key] = idx === -1 ? null : idx;
+      });
+    }
 
-    R.el('i-file').addEventListener('change', function (e) {
-      var file = e.target.files[0];
-      if (!file) return;
+    function validateAll() {
+      var seen = {};
+      var results = state.data.map(function (row) {
+        var rec = mappedRecord(row);
+        var v = wizardValidate(kind, rec);
+        if (!v.error) {
+          if (seen[v.key]) v = { error: 'Duplicate of an earlier row' };
+          else seen[v.key] = true;
+        }
+        return { rec: rec, error: v.error || null };
+      });
+      var reasons = {};
+      results.forEach(function (r) { if (r.error) reasons[r.error] = (reasons[r.error] || 0) + 1; });
+      var failCount = results.filter(function (r) { return r.error; }).length;
+      return { results: results, failCount: failCount, validCount: results.length - failCount, reasons: reasons };
+    }
+
+    async function runImport() {
+      submitBtn.disabled = true;
+      backBtn.disabled = true;
+      var rows = state.data.map(mappedRecord);
+      var body = kind === 'units' ? { project_id: state.projectId, rows: rows } : { rows: rows };
+      try {
+        state.result = await api.post('/' + kind + '/import', body);
+      } catch (err) {
+        state.result = { failed: err.message };
+      }
+      render();
+      if (!state.result.failed && state.result.imported) R.reload();
+      if (opts.onDone) opts.onDone(state.result);
+    }
+
+    function stepper() {
+      return '<ol class="wz-steps" aria-label="Import steps">' + STEPS.map(function (label, i) {
+        var n = i + 1;
+        return '<li class="' + (n === state.step ? 'is-current' : n < state.step ? 'is-done' : '') + '"' +
+          (n === state.step ? ' aria-current="step"' : '') + '><span>' + n + '</span> ' + esc(label) + '</li>';
+      }).join('') + '</ol>';
+    }
+
+    function render() {
+      var box = R.qs('#wz', panel.root);
+      var html = stepper();
+      if (state.step === 1) html += renderUpload();
+      else if (state.step === 2) html += renderMapping();
+      else if (state.step === 3) html += renderValidate();
+      else html += renderImport();
+      box.innerHTML = html;
+
+      backBtn.classList.toggle('hidden', state.step === 1 || state.step === 4);
+      submitBtn.classList.toggle('hidden', state.step === 4 && !state.result);
+      submitBtn.disabled = false;
+      submitBtn.textContent = state.step === 3
+        ? 'Import ' + (state.checked ? state.checked.validCount : 0) + ' ' + noun
+        : state.step === 4 ? 'Done' : 'Next';
+      R.qsa('[data-close]', panel.root).forEach(function (b) { if (b.textContent === 'Cancel') b.classList.toggle('hidden', state.step === 4); });
+
+      if (state.step === 1) wireUpload(box);
+      if (state.step === 2) wireMapping(box);
+    }
+
+    function renderUpload() {
+      return (kind === 'units'
+          ? '<div class="field"><label for="wz-project">Project</label>' +
+              '<select class="select" id="wz-project" required>' +
+                '<option value="">Choose a project…</option>' + options(opts.projects || [], 'id', 'name', state.projectId) +
+              '</select></div>'
+          : '') +
+        '<label class="wz-drop" id="wz-drop" for="wz-file">' +
+          '<input type="file" id="wz-file" accept=".csv,text/csv" class="wz-file-input">' +
+          '<strong>' + (state.fileName ? esc(state.fileName) : 'Drop a CSV file here') + '</strong>' +
+          '<span class="page-sub">' + (state.fileName
+            ? R.plural(state.data.length, 'data row') + ', ' + R.plural(state.headers.length, 'column') + ' — choose another to replace it'
+            : 'or click to choose one · up to 5MB · first row must be the column headings') + '</span>' +
+        '</label>' +
+        '<p class="field-error hidden" id="wz-file-error" role="alert"></p>';
+    }
+
+    function wireUpload(box) {
+      var project = R.qs('#wz-project', box);
+      if (project) project.addEventListener('change', function () { state.projectId = project.value; });
+      var drop = R.qs('#wz-drop', box);
+      var input = R.qs('#wz-file', box);
+      input.addEventListener('change', function () { if (input.files[0]) readFile(input.files[0]); });
+      ['dragenter', 'dragover'].forEach(function (ev) {
+        drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.add('is-over'); });
+      });
+      ['dragleave', 'drop'].forEach(function (ev) {
+        drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.remove('is-over'); });
+      });
+      drop.addEventListener('drop', function (e) {
+        var file = e.dataTransfer && e.dataTransfer.files[0];
+        if (file) readFile(file);
+      });
+    }
+
+    function fileError(msg) {
+      var node = R.qs('#wz-file-error', panel.root);
+      if (node) { node.textContent = msg; node.classList.remove('hidden'); }
+    }
+
+    function readFile(file) {
+      if (!/\.csv$/i.test(file.name) && file.type !== 'text/csv') return fileError('That is not a CSV file. Save the spreadsheet as CSV first.');
+      if (file.size > WIZARD_MAX_BYTES) return fileError('That file is ' + (file.size / 1048576).toFixed(1) + 'MB — the limit is 5MB.');
       var reader = new FileReader();
       reader.onload = function () {
-        R.el('i-csv').value = reader.result;
-        refreshMapping();
+        var rows = parseCsvRows(reader.result);
+        if (rows.length < 2) return fileError('No data rows found. The first row must be the column headings, with data below it.');
+        state.fileName = file.name;
+        state.headers = rows[0].map(function (h) { return String(h).trim(); });
+        state.data = rows.slice(1);
+        state.mapping = {};
+        state.checked = null;
+        render();
       };
+      reader.onerror = function () { fileError('Could not read that file.'); };
       reader.readAsText(file);
-    });
+    }
+
+    function renderMapping() {
+      var sample = state.data[0] || [];
+      var headerOptions = function (selected) {
+        return '<option value="">— Not mapped —</option>' + state.headers.map(function (h, i) {
+          return '<option value="' + i + '"' + (selected === i ? ' selected' : '') + '>' + esc(h || 'Column ' + (i + 1)) + '</option>';
+        }).join('');
+      };
+      return '<p class="page-sub mb-2">Drag a column from your file onto an Archta field, or pick it from the list.</p>' +
+        '<div class="wz-map">' +
+          '<div><div class="eyebrow mb-1">Your file’s columns</div>' +
+            '<ul class="wz-cols">' + state.headers.map(function (h, i) {
+              return '<li class="wz-col" draggable="true" data-col="' + i + '">' +
+                '<span class="wz-col-name">' + esc(h || 'Column ' + (i + 1)) + '</span>' +
+                '<span class="page-sub wz-col-sample">' + esc(String(sample[i] == null ? '' : sample[i]).slice(0, 40)) + '</span></li>';
+            }).join('') + '</ul></div>' +
+          '<div><div class="eyebrow mb-1">Archta fields</div>' +
+            fields.map(function (f) {
+              return '<div class="wz-field" data-field="' + f.key + '">' +
+                '<label for="wz-map-' + f.key + '">' + esc(f.label) +
+                  (f.required ? ' <span class="wz-req">required</span>' : ' <span class="page-sub">optional</span>') + '</label>' +
+                '<select class="select" id="wz-map-' + f.key + '" data-map="' + f.key + '">' + headerOptions(state.mapping[f.key]) + '</select>' +
+              '</div>';
+            }).join('') +
+          '</div>' +
+        '</div>';
+    }
+
+    function wireMapping(box) {
+      R.qsa('[data-map]', box).forEach(function (select) {
+        select.addEventListener('change', function () {
+          state.mapping[select.dataset.map] = select.value === '' ? null : Number(select.value);
+        });
+      });
+      R.qsa('.wz-col', box).forEach(function (col) {
+        col.addEventListener('dragstart', function (e) { e.dataTransfer.setData('text/plain', col.dataset.col); });
+      });
+      R.qsa('.wz-field', box).forEach(function (target) {
+        target.addEventListener('dragover', function (e) { e.preventDefault(); target.classList.add('is-over'); });
+        target.addEventListener('dragleave', function () { target.classList.remove('is-over'); });
+        target.addEventListener('drop', function (e) {
+          e.preventDefault();
+          target.classList.remove('is-over');
+          var idx = Number(e.dataTransfer.getData('text/plain'));
+          if (!isFinite(idx)) return;
+          state.mapping[target.dataset.field] = idx;
+          R.qs('select', target).value = String(idx);
+        });
+      });
+    }
+
+    function renderValidate() {
+      var c = state.checked;
+      var total = c.results.length;
+      var failPct = total ? (c.failCount / total) * 100 : 0;
+      var reasons = Object.keys(c.reasons).sort(function (a, b) { return c.reasons[b] - c.reasons[a]; });
+      return '<div class="notice ' + (c.failCount ? (failPct > 20 ? '' : 'warn') : 'ok') + ' wz-summary">' +
+          '<b>' + c.validCount + '</b> of ' + total + ' rows ready to import' +
+          (c.failCount ? '; <b>' + c.failCount + '</b> will be skipped.' : '.') +
+          (reasons.length ? '<ul class="wz-reasons">' + reasons.map(function (r) {
+            return '<li>' + esc(r) + ': ' + c.reasons[r] + '</li>';
+          }).join('') + '</ul>' : '') +
+        '</div>' +
+        (failPct > 20
+          ? '<div class="notice" role="alert"><b>Warning:</b> ' + Math.round(failPct) + '% of rows fail validation. ' +
+              'Check the column mapping before importing — this usually means a column is mapped to the wrong field.</div>'
+          : '') +
+        (kind === 'customers' ? '<p class="page-sub">Buyers whose phone number is already in this workspace are skipped too — the server checks that when you import.</p>'
+          : '<p class="page-sub">Unit numbers already in this project are skipped too — the server checks that when you import.</p>') +
+        '<div class="table-wrap"><table class="data wz-preview"><thead><tr><th>#</th>' +
+          fields.map(function (f) { return '<th>' + esc(f.label) + '</th>'; }).join('') + '<th>Status</th></tr></thead><tbody>' +
+          c.results.slice(0, 10).map(function (r, i) {
+            return '<tr class="' + (r.error ? 'is-bad' : '') + '"><td class="muted">' + (i + 1) + '</td>' +
+              fields.map(function (f) { return '<td>' + esc(r.rec[f.key]) + '</td>'; }).join('') +
+              '<td>' + (r.error ? '<span class="wz-bad">' + esc(r.error) + '</span>' : '<span class="wz-ok">OK</span>') + '</td></tr>';
+          }).join('') +
+        '</tbody></table></div>' +
+        (total > 10 ? '<p class="page-sub mt-1">Showing the first 10 of ' + total + ' rows.</p>' : '');
+    }
+
+    function renderImport() {
+      var r = state.result;
+      if (!r) {
+        return '<div class="wz-progress" role="status" aria-live="polite">' +
+          '<div class="wz-bar"><span></span></div>' +
+          '<p class="page-sub mt-1">Importing ' + R.plural(state.data.length, 'row') + '…</p></div>';
+      }
+      if (r.failed) return '<div class="notice" role="alert">Import failed: ' + esc(r.failed) + ' Nothing was imported.</div>';
+      return '<div class="notice ' + (r.imported ? 'ok' : '') + '" role="status"><b>' + r.imported + ' records imported, ' + r.skipped + ' skipped</b></div>' +
+        (r.errors && r.errors.length
+          ? '<div class="page-sub">Skipped rows:</div><ul class="wz-reasons">' + r.errors.slice(0, 20).map(function (e) {
+              return '<li>Row ' + e.row + ': ' + esc(e.error) + '</li>';
+            }).join('') + '</ul>' + (r.errors.length > 20 ? '<p class="page-sub">…and ' + (r.errors.length - 20) + ' more.</p>' : '')
+          : '');
+    }
+
+    render();
+    return panel;
   }
 
   /* ══ BUYERS ═════════════════════════════════════════════════════════════ */
@@ -2735,7 +3032,10 @@
         view.innerHTML =
           head('Buyers', R.plural(filtered.length, 'buyer') + (search ? ' matching “' + search + '”' : ''),
             '<button class="btn" id="btn-export-buyers">Export CSV</button>' +
-            '<button class="btn" id="btn-import-buyers">Import CSV</button>' +
+            (R.can('imports.write') ? '<button class="btn" id="btn-import-data-buyers">Import data</button>' : '') +
+            // The full-history import (unit, plan, amount paid to date) —
+            // kept alongside MW-1's simple wizard, and named for what it adds.
+            '<button class="btn" id="btn-import-buyers">Import with payment history</button>' +
             '<button class="btn primary" id="btn-new-buyer">Add buyer</button>') +
 
           projectFilterPills(buyerProjects) +
@@ -2823,6 +3123,11 @@
         R.qsa('[data-credit-filter]', view).forEach(function (btn) {
           btn.addEventListener('click', function () {
             creditFilter = btn.dataset.creditFilter;
+            // The credit tiers and blacklist toggle are independent controls,
+            // but selecting an explicit credit tier (especially All) should
+            // return the operator to the complete buyer list rather than
+            // leaving the previous blacklist-only constraint in place.
+            blacklistFilter = false;
             page = 1;
             renderPage();
           });
@@ -2863,6 +3168,7 @@
         // opening — R.onClick gives that fetch a spinner and a toast if it
         // fails, which a bare addEventListener wouldn't for an async handler.
         R.onClick(view, '#btn-import-buyers', importCustomersModal);
+        R.onClick(view, '#btn-import-data-buyers', function () { importWizard('customers'); });
         R.onClick(view, '#btn-empty-import-buyers', importCustomersModal);
         R.onClick(view, '#btn-export-buyers', async function () {
           await R.downloadCsv('/reports/export/customers', 'archta-buyers.csv');
@@ -3050,7 +3356,7 @@
         '<code>start_date</code> and <code>amount_paid_to_date</code> too and the payment plan is created in the same ' +
         'pass. Everything beyond the buyer\'s name is optional; a <code>unit_number</code> with no plan columns just ' +
         'reserves the unit with no schedule attached. Map your own column headings below. ' +
-        '<a class="link-quiet" href="' + R.API_BASE + '/re/imports/template/customers" target="_blank" rel="noopener">Download the template</a></p>' +
+        '<button type="button" class="link-quiet" data-import-template="customers">Download the template</button></p>' +
         '<div class="notice info compact">' +
           'Imported payments settle the schedule silently — no receipts are emailed for money that arrived months ago.' +
         '</div>' +
@@ -3110,6 +3416,7 @@
 
     var submitBtn = R.qs('[type="submit"]', panel.root);
     submitBtn.classList.add('hidden');
+    wireImportTemplateLink(panel);
 
     function refreshMapping() {
       var csvText = R.el('ic-csv').value;
@@ -3844,19 +4151,48 @@
     });
   }
 
+  // A fully paid installment keeps its Record button, visibly disabled, so
+  // the row reads "nothing left to record" rather than "something is
+  // missing". The button itself takes no pointer events (and is disabled,
+  // so the keyboard cannot reach it either); the hover tooltip lives on the
+  // wrapper, because an element with pointer-events: none never receives
+  // the hover that would show its own title.
+  function paidRecordButton() {
+    var tip = 'This installment is already fully paid';
+    return '<span class="record-paid" title="' + esc(tip) + '">' +
+      '<button type="button" class="btn-quiet" disabled aria-disabled="true" tabindex="-1" aria-label="Record — ' + esc(tip) + '">Record</button>' +
+    '</span>';
+  }
+
   function scheduleRow(s) {
     // Waiving only ever applies to money still owed — a paid row has nothing
     // left to write off, and an already-waived one has been through this once.
     var waivable = (s.status === 'pending' || s.status === 'overdue') && R.can('payments.waive');
-    return '<div class="sched ' + esc(s.status) + '">' +
+    // amount_paid / amount_outstanding come from GET /customers/:id, only for
+    // roles that may see money (Documentation gets neither, and cannot
+    // record a payment anyway). Same figures and the same rules as the
+    // Payments panel's scheduleActionRow: Record pre-fills what is still
+    // owed, and a fully covered installment reads as paid with a disabled Record.
+    var hasAmounts = s.amount_paid != null && s.amount_due != null;
+    var paid = hasAmounts ? Number(s.amount_paid) : 0;
+    var fullyPaid = s.status === 'paid' || (hasAmounts && paid >= Number(s.amount_due));
+    var remaining = hasAmounts
+      ? (s.amount_outstanding != null ? Number(s.amount_outstanding) : Math.max(0, Number(s.amount_due) - paid))
+      : s.amount_due;
+    var recordable = !fullyPaid && (s.status === 'pending' || s.status === 'overdue') && R.can('payments.record');
+    return '<div class="sched ' + esc(fullyPaid ? 'paid' : s.status) + '">' +
       '<span class="sched-n">' + s.installment_number + '</span>' +
       '<span class="sched-main"><span class="mono">' + naira(s.amount_due) + '</span>' +
         '<span class="page-sub">due <span class="nowrap">' + esc(fmtDate(s.due_date)) + '</span>' +
-          (s.paid_at ? ' · paid <span class="nowrap">' + esc(fmtDate(s.paid_at)) + '</span>' : '') + '</span></span>' +
-      badge(s.status) +
-      (s.status !== 'paid' && R.can('payments.record')
-        ? '<button class="btn-quiet" data-pay="' + esc(s.id) + '" data-outstanding="' + esc(s.amount_due) + '">Record</button>'
-        : '') +
+          (s.paid_at ? ' · paid <span class="nowrap">' + esc(fmtDate(s.paid_at)) + '</span>' : '') + '</span>' +
+        (hasAmounts && paid > 0
+          ? '<span class="page-sub" data-paid-line>Paid: ' + naira(paid) + ' of ' + naira(s.amount_due) + '</span>'
+          : '') +
+      '</span>' +
+      badge(fullyPaid ? 'paid' : s.status) +
+      (recordable
+        ? '<button class="btn-quiet" data-pay="' + esc(s.id) + '" data-outstanding="' + esc(remaining) + '">Record</button>'
+        : (fullyPaid && R.can('payments.record') ? paidRecordButton() : '')) +
       (waivable
         ? '<button class="btn-quiet" data-waive="' + esc(s.id) + '" data-installment="' + esc(s.installment_number) + '">Waive</button>'
         : '') +
@@ -5290,7 +5626,8 @@
       '<td class="muted">' + esc(b.unit.unit_number || '—') +
         '<div class="cell-meta">' + esc(b.project.name || '') + '</div></td>' +
       '<td class="muted hide-mobile">' + b.paidCount + ' of ' + b.numberOfInstallments + ' paid</td>' +
-      '<td class="num">' + naira(b.remaining) + '</td>' +
+      '<td class="num">' + naira(b.remaining) +
+        '<button class="btn-quiet ml-1" data-open-schedule="' + esc(b.reservationId) + '">View / record</button></td>' +
     '</tr>';
   }
 
@@ -5346,7 +5683,7 @@
       (recordable
         ? '<button class="btn-quiet" data-record="' + esc(s.id) + '" data-outstanding="' + esc(s.amount_outstanding) +
           '" data-name="' + esc(customer.full_name || '') + '" data-customer="' + esc(customer.id || '') + '">Record</button>'
-        : '') +
+        : (s.status === 'paid' && R.can('payments.record') ? paidRecordButton() : '')) +
       (recordable && customer.email
         ? '<button class="btn-quiet" data-link="' + esc(s.id) + '">Link</button>' +
           // Hidden until the button above is clicked — generating and
@@ -5399,7 +5736,17 @@
   }
 
   function recordPaymentModal(scheduleId, outstanding, customerName, customerId, onRecorded) {
-    var due = Number(outstanding || 0);
+    // Rounded to kobo before it pre-fills the field. An unrounded float
+    // (1083333.2300000002) fails step="0.01", and the browser then blocks
+    // the submit without running onSubmit at all — F-011's silent failure.
+    var due = Math.round(Number(outstanding || 0) * 100) / 100;
+    var prefill = due > 0 ? due.toFixed(2) : '';
+    // One key per opened form: a retry after an error the client never saw
+    // the answer to (a dropped connection after the server recorded it) is
+    // refused by the server as a duplicate instead of recorded twice.
+    var idempotencyKey = (window.crypto && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : 'pay-' + Date.now() + '-' + Math.random().toString(36).slice(2);
 
     var panel = R.modal({
       title: 'Record a payment',
@@ -5408,7 +5755,12 @@
 
         formSection('Amount',
           '<div class="field"><label for="pay-amount">Amount received</label>' +
-            '<div class="input-money"><input class="input" id="pay-amount" name="amount" type="number" min="1" step="1" required value="' + esc(outstanding || '') + '"></div>' +
+            // Installments can carry kobo-level remainders when a contract
+            // total does not divide evenly. `step=1` made the browser reject
+            // the displayed default (for example 2,083,333.33) before the
+            // submit handler could run, which looked like a silent payment
+            // failure to the operator.
+            '<div class="input-money"><input class="input" id="pay-amount" name="amount" type="number" min="0.01" step="0.01" required value="' + esc(prefill) + '"></div>' +
             '<p class="field-hint">Part payments are fine. The installment settles once it is fully covered.</p>' +
             '<div id="pay-warn"></div></div>'
         ) +
@@ -5429,11 +5781,26 @@
       submitLabel: 'Record payment',
       onSubmit: async function (form, close) {
         var v = R.values(form);
-        if (!v.amount) throw new Error('Enter the amount received.');
+        var amountValue = Number(v.amount);
+        if (!v.amount || !isFinite(amountValue) || amountValue <= 0) {
+          throw new Error('Enter the amount received.');
+        }
 
-        var result = await api.post('/payments/' + scheduleId + '/record', {
-          amount: v.amount, method: v.method, reference: v.reference || null, payer_name: v.payer_name || null,
-        });
+        var result;
+        try {
+          result = await api.post('/payments/' + scheduleId + '/record', {
+            amount: Math.round(amountValue * 100) / 100,
+            method: v.method,
+            reference: v.reference || null,
+            payer_name: v.payer_name || null,
+          }, { 'X-Idempotency-Key': idempotencyKey });
+        } catch (err) {
+          // A toast as well as the in-form notice R.modal adds: the notice
+          // lands at the bottom of a long form, where it can be out of view,
+          // and a failed payment must never look like nothing happened.
+          toast('Payment not recorded: ' + err.message, 'err');
+          throw err;
+        }
         close();
 
         // Say what actually happened. "Receipt generated, buyer emailed" and
@@ -6702,6 +7069,26 @@
     var submit = m.root.querySelector('[type="submit"]');
     if (submit) { submit.classList.remove('primary'); submit.classList.add('danger'); }
   }
+
+  // CHAT-2 — #/intelligence. A placeholder until the full Intelligence
+  // screen exists; the assistant itself is already live behind the
+  // bottom-right chat button, so this offers a way into it.
+  R.screens.intelligence = {
+    render: async function (view) {
+      var canAsk = R.can('ai.ask');
+      view.innerHTML =
+        head('Intelligence', 'AI insight across your projects, buyers and collections.') +
+        card(null, R.emptyState(
+          'Intelligence features launching soon',
+          canAsk ? 'In the meantime, ask Archta Intelligence anything about your business.' : null,
+          canAsk ? '<button class="btn primary" type="button" id="btn-open-ai-chat">Ask Archta Intelligence</button>' : null
+        ));
+      R.onClick(view, '#btn-open-ai-chat', function () {
+        var bubble = document.getElementById('ai-chat-bubble');
+        if (bubble) bubble.click();
+      });
+    },
+  };
 
   R.screens.approvals = {
     render: async function (view, params, query) {
@@ -8559,6 +8946,9 @@
       var result = await api.post('/recycle/' + of + '/' + button.dataset.restore + '/restore');
       var total = Object.values(result.restored || {}).reduce(function (s, n) { return s + n; }, 0);
       toast('Restored ' + total + ' record(s).', 'ok');
+      // A reservation whose unit has since gone to another buyer stays in the
+      // bin; the server says which, in a sentence meant to be shown as-is.
+      (result.warnings || []).forEach(function (w) { toast(w, 'err'); });
       R.refreshCounts();
       R.reload();
     });

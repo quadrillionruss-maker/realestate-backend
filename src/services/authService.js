@@ -44,7 +44,7 @@ const SCRYPT = { N: 65_536, r: 8, p: 2, keylen: 64 };
 // new parameters above and any pre-existing N=16384 row verifyPassword reads.
 const SCRYPT_MAXMEM = 256 * 1024 * 1024;
 
-const MIN_PASSWORD_LENGTH = 12;
+const MIN_PASSWORD_LENGTH = 9;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 // Independent of the per-IP limiter in routes/auth.js: a distributed

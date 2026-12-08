@@ -7,6 +7,30 @@
 
 const env = require('../config/env');
 
+const UPSTREAM_NETWORK_CODES = new Set([
+  'ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET',
+]);
+
+// Two shapes reach here: a thrown undici TypeError (message 'fetch failed',
+// the real reason on .cause), and supabase-js's plain error object, which
+// flattens the same failure into message 'TypeError: fetch failed' with an
+// empty SQLSTATE code. Deliberately narrow — a deliberate statusCode always
+// wins, and a real Postgres error always carries a code.
+// A timeout is the same outage from the other side: orgContext.js aborts
+// any Supabase request that runs past SUPABASE_TIMEOUT_MS, which surfaces
+// as an AbortError (thrown) or 'AbortError: This operation was aborted'
+// (supabase-js's flattened object). Seen in the BROWSER-TEST-1 run, where
+// POST /reservations returned it as a 400 with the raw text.
+function isUpstreamUnavailable(err) {
+  if (!err || err.statusCode || err.status) return false;
+  if (err.cause && UPSTREAM_NETWORK_CODES.has(err.cause.code)) return true;
+  if (err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+  return typeof err.message === 'string'
+    && /^((TypeError: )?fetch failed|AbortError: .*aborted.*|TimeoutError: .*)$/.test(err.message)
+    && !err.code;
+}
+
 function errorHandler(err, req, res, next) {
   // A prior handler (e.g. reports.js's CSV export, which streams headers
   // before the body) may already have started writing the response. Calling
@@ -14,6 +38,30 @@ function errorHandler(err, req, res, next) {
   // Express's own documented escape hatch is to delegate to the default
   // handler via next(err) instead of writing a second response.
   if (res.headersSent) return next(err);
+
+  // body-parser's own rejection of an oversized body (F-013). Its default
+  // message, "request entity too large", tells an operator nothing they can
+  // act on; say what to do instead.
+  if (err.type === 'entity.too.large') {
+    console.warn(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl} → 413: body exceeded ${err.limit} bytes`);
+    return res.status(413).json({
+      success: false,
+      error: 'That upload is too large. Images must be under 6MB (logos and photos of yourself under 2MB) — resize or compress it and try again.',
+    });
+  }
+
+  // A dependency the API cannot reach (Supabase, a provider) surfaces from
+  // undici as a bare `TypeError: fetch failed` — F-001, where registration
+  // returned that raw text as a 500. It is a temporary outage, not a bug in
+  // the request, so answer with a stable 503 the client can tell to retry.
+  if (isUpstreamUnavailable(err)) {
+    console.error(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl} → 503: upstream unreachable (${err.cause?.code || err.message})`);
+    res.set('Retry-After', '30');
+    return res.status(503).json({
+      success: false,
+      error: 'The service is temporarily unavailable. Please try again in a moment.',
+    });
+  }
 
   const statusCode = err.statusCode || err.status || 500;
 
@@ -56,4 +104,4 @@ function notFound(req, res) {
   res.status(404).json({ success: false, error: 'Not found.' });
 }
 
-module.exports = { errorHandler, createError, notFound };
+module.exports = { errorHandler, createError, notFound, isUpstreamUnavailable };
