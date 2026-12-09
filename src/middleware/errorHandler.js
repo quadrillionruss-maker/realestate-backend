@@ -6,6 +6,17 @@
 // anything without one is an unexpected failure and becomes a 500.
 
 const env = require('../config/env');
+const clientErrors = require('../services/clientErrorService');
+
+// Fire-and-forget: the response never waits on the admin error feed, and
+// nothing the feed does can throw out of here (reportServerError never
+// rejects; the try/catch covers a synchronous surprise). See that function
+// for what is stored (message only) and how floods are limited.
+function recordServerError(req, err, statusCode) {
+  try {
+    clientErrors.reportServerError({ req, err, statusCode }).catch(() => {});
+  } catch (e) { /* the error feed must never break error handling */ }
+}
 
 const UPSTREAM_NETWORK_CODES = new Set([
   'ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT',
@@ -56,6 +67,7 @@ function errorHandler(err, req, res, next) {
   // the request, so answer with a stable 503 the client can tell to retry.
   if (isUpstreamUnavailable(err)) {
     console.error(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl} → 503: upstream unreachable (${err.cause?.code || err.message})`);
+    recordServerError(req, err, 503);
     res.set('Retry-After', '30');
     return res.status(503).json({
       success: false,
@@ -74,7 +86,10 @@ function errorHandler(err, req, res, next) {
   // data, unlike .details/.hint, which must never be logged — see CLAUDE.md's
   // "Data retention" section), so it's what's left to log when there's no
   // stack.
-  if (statusCode >= 500) console.error(err.stack || `code=${err.code || 'n/a'}`);
+  if (statusCode >= 500) {
+    console.error(err.stack || `code=${err.code || 'n/a'}`);
+    recordServerError(req, err, statusCode);
+  }
 
   // 4xx messages are written for the caller and are safe to return.
   // 5xx messages can carry internals (a Postgres error, a stack frame), so in

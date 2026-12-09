@@ -167,9 +167,16 @@ const PERMISSIONS = {
   // own book.
   'analytics.developerDna': OWNER,
   // Decision Ledger — override rate, outcome comparison, top override
-  // patterns. Same owner-only tier as the other two workspace-wide
-  // analytics reads just above.
-  'analytics.decisionLedger': OWNER,
+  // patterns. Owner and Sales Director: the #/intelligence section that shows
+  // it is a read of how the sales team treated Archta's recommendations,
+  // which is exactly what the Head of Sales manages. (Owner-only until the
+  // Intelligence screen surfaced it; the other two analytics reads above
+  // stay owner-only.) A Branch Manager never gets it — it is workspace-wide.
+  'analytics.decisionLedger': DIRECTORS,
+  // How Archta Intelligence's answers were rated (GET /ai/feedback/summary,
+  // the second #/intelligence section). Same tier as the ledger beside it:
+  // workspace-wide, and it quotes the questions people asked.
+  'ai.feedbackSummary': DIRECTORS,
   'commissions.markPaid': OWNER,
   // FEATURE — system log with undo. Reversing a recorded payment, a void,
   // a waived debt, a blacklist or a generated legal document is the same
@@ -578,6 +585,10 @@ const BRANCH_MANAGER_NEVER = new Set([
   'group.manage', 'workspace.delete', 'approvals.view', 'ai.ask', 'imports.write',
   'campaigns.read', 'campaigns.write', 'campaigns.send', 'customers.bulkPortalLink', 'customers.whatsappOptOut',
   'recycle.read', 'recycle.restore', 'recycle.delete', 'documents.bulkGenerate', 'brief.generate',
+  // Workspace-wide intelligence reads. analytics.decisionLedger used to be
+  // owner-only and so was covered by the computed set above; widening it to
+  // directors must not open it to a branch manager.
+  'analytics.decisionLedger', 'ai.feedbackSummary',
 ]);
 
 (function assertBranchManagerWhitelist() {

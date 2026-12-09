@@ -20,7 +20,7 @@ async function report({ orgId, userId, app, message, stack, screen, url, userAge
   const { error } = await supabaseRaw.from('re_client_errors').insert({
     organization_id: orgId || null,
     user_id: userId || null,
-    app: ['operator', 'admin', 'portal'].includes(app) ? app : 'operator',
+    app: ['operator', 'admin', 'portal', 'server'].includes(app) ? app : 'operator',
     message: trunc(message, MAX_MESSAGE) || '(no message)',
     stack: trunc(stack, MAX_STACK),
     screen: trunc(screen, MAX_SHORT),
@@ -74,4 +74,107 @@ async function resolve(ids) {
   if (error) throw error;
 }
 
-module.exports = { report, list, resolve };
+// ── Server-side (5xx) errors ───────────────────────────────────────────────
+// errorHandler.js calls this for every 5xx. Rows land in the same table the
+// admin error feed already reads, tagged app = 'server' (migrations/099).
+//
+// PII: only err.message is stored — never the stack, never a driver's
+// .details/.hint (which can quote row values; CLAUDE.md "Data retention").
+// Even a message can echo a caller-supplied value ('invalid input syntax for
+// type uuid: "…"'), so emails and long digit runs are masked. The route is
+// stored as its matched PATTERN ('/api/re/payments/:paymentId/record'), never
+// req.originalUrl, so ids and query strings never reach the table.
+//
+// NOTHING HERE THROWS and nothing is awaited by the caller: the response must
+// not wait on, or fail because of, the error feed.
+//
+// Flood control, in memory (per instance — good enough for a guard whose job
+// is to stop a failing route writing thousands of identical rows):
+//   · the same (route, message) is written at most once per DEDUPE_WINDOW_MS;
+//     repeats inside it are only counted, and the count is logged.
+//   · across ALL errors, at most GLOBAL_MAX_PER_WINDOW rows per window.
+//   · the fingerprint map is bounded so it cannot itself grow without limit.
+const DEDUPE_WINDOW_MS = 10 * 60 * 1000;
+const GLOBAL_MAX_PER_WINDOW = 30;
+const MAX_FINGERPRINTS = 500;
+
+const seen = new Map(); // fingerprint -> { at, suppressed }
+let windowStart = 0;
+let windowCount = 0;
+
+function scrubMessage(message) {
+  return String(message == null ? '' : message)
+    .replace(/[^\s@"'<>]+@[^\s@"'<>]+\.[^\s@"'<>]+/g, '[email]')
+    .replace(/\d{7,}/g, '[number]')
+    .slice(0, MAX_MESSAGE);
+}
+
+// '/api/re/payments/:paymentId/record' when Express matched a route;
+// otherwise the path with anything id-shaped masked.
+function routePattern(req) {
+  try {
+    if (req && req.route && req.route.path != null) {
+      return `${req.baseUrl || ''}${typeof req.route.path === 'string' ? req.route.path : ''}`.slice(0, MAX_SHORT);
+    }
+    const path = String((req && (req.path || '')) || '').split('?')[0];
+    return path
+      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ':id')
+      .replace(/\/\d+(?=\/|$)/g, '/:n')
+      .slice(0, MAX_SHORT);
+  } catch (e) {
+    return '';
+  }
+}
+
+function resetServerErrorState() {
+  seen.clear();
+  windowStart = 0;
+  windowCount = 0;
+}
+
+// Returns a promise that always resolves: { recorded: boolean, reason? }.
+async function reportServerError({ req, err, statusCode }, { now = Date.now() } = {}) {
+  try {
+    const message = scrubMessage((err && err.message) || 'Server error');
+    const screen = `${(req && req.method) || 'GET'} ${routePattern(req)}`.trim().slice(0, MAX_SHORT);
+    const fingerprint = `${screen}|${message}`;
+
+    if (now - windowStart > DEDUPE_WINDOW_MS) { windowStart = now; windowCount = 0; }
+
+    const prior = seen.get(fingerprint);
+    if (prior && now - prior.at < DEDUPE_WINDOW_MS) {
+      prior.suppressed += 1;
+      return { recorded: false, reason: 'duplicate' };
+    }
+    if (windowCount >= GLOBAL_MAX_PER_WINDOW) return { recorded: false, reason: 'rate-limited' };
+
+    if (seen.size >= MAX_FINGERPRINTS) {
+      for (const [key, value] of seen) { if (now - value.at >= DEDUPE_WINDOW_MS) seen.delete(key); }
+      if (seen.size >= MAX_FINGERPRINTS) seen.delete(seen.keys().next().value);
+    }
+    seen.set(fingerprint, { at: now, suppressed: 0 });
+    windowCount += 1;
+
+    const { error } = await supabaseRaw.from('re_client_errors').insert({
+      organization_id: (req && req.orgId) || null,
+      user_id: (req && req.userId) || null,
+      app: 'server',
+      message: `${statusCode || 500}: ${message}`.slice(0, MAX_MESSAGE),
+      stack: null,
+      screen,
+      url: routePattern(req) || null,
+      user_agent: null,
+    });
+    if (error) throw error;
+    return { recorded: true };
+  } catch (e) {
+    // e.message only — a driver error's details can quote row values.
+    console.warn('[server-errors] could not record a server error:', e && e.message);
+    return { recorded: false, reason: 'failed' };
+  }
+}
+
+module.exports = {
+  report, list, resolve, reportServerError, resetServerErrorState, scrubMessage,
+  SERVER_ERROR_LIMITS: { DEDUPE_WINDOW_MS, GLOBAL_MAX_PER_WINDOW, MAX_FINGERPRINTS },
+};

@@ -7922,6 +7922,108 @@
         })) + '</div>';
   }
 
+  // ── Decision Ledger + AI feedback — two owner / Head-of-Sales sections ───
+  // Both are workspace-wide reads, gated by the same permissions the server
+  // re-checks (analytics.decisionLedger, ai.feedbackSummary). A role without
+  // them gets neither a section nor a request. They sit under the forecast, and
+  // also show when there is nothing to forecast yet — they do not depend on it.
+  function humanize(key) {
+    var t = String(key || '').replace(/_/g, ' ');
+    return t.charAt(0).toUpperCase() + t.slice(1);
+  }
+  function pct(rate) { return Math.round(Number(rate) * 100) + '%'; }
+
+  function decisionLedgerCard(d) {
+    var title = 'Recommendations: followed or overridden';
+    if (!d) return card(title, '<p class="page-sub">Could not load this just now. Try again shortly.</p>');
+    var rate = d.override_rate;
+    if (!rate) {
+      return card(title, R.emptyState('Not enough decisions yet',
+        'Archta compares each recommendation with what your team actually did. Rates appear once at least ' +
+        d.min_sample_size + ' decisions are on record (' + (d.total_decisions || 0) + ' so far).', null, 'chart'));
+    }
+    var summary = '<div class="grid cols-3 mb-2">' +
+      stat('Followed', pct(1 - rate.rate), { tone: 'moss', sub: R.plural(rate.followed, 'recommendation') }) +
+      stat('Overridden', pct(rate.rate), { tone: rate.rate >= 0.5 ? 'clay' : null, sub: R.plural(rate.overridden, 'recommendation') }) +
+      stat('On record', String(rate.sample_size), { sub: 'decisions compared' }) +
+    '</div>';
+
+    var comparison;
+    if (d.outcome_comparison && d.outcome_comparison.length) {
+      comparison = '<h3 class="card-subtitle mb-1">How each choice turned out</h3>' + table(
+        [{ label: 'Choice' }, { label: 'Good outcome', num: true }, { label: 'Poor outcome', num: true },
+          { label: 'Avg days', num: true, hideMobile: true }, { label: 'Avg recovered', num: true, hideMobile: true }],
+        d.outcome_comparison,
+        function (g) {
+          return '<tr><td class="cell-primary">' + (g.group === 'overrode' ? 'Overrode Archta' : 'Followed Archta') +
+              '<div class="cell-meta">' + R.plural(g.sample_size, 'closed decision') + '</div></td>' +
+            '<td class="num mono moss">' + esc(pct(g.positive_rate)) + '</td>' +
+            '<td class="num mono' + (g.negative_rate > 0 ? ' clay' : '') + '">' + esc(pct(g.negative_rate)) + '</td>' +
+            '<td class="num hide-mobile mono">' + esc(String(g.avg_days_to_outcome)) + '</td>' +
+            '<td class="num hide-mobile mono">' + (g.avg_amount_recovered == null ? '<span class="page-sub">—</span>' : esc(naira(g.avg_amount_recovered))) + '</td></tr>';
+        }) +
+        '<p class="page-sub mt-1">Good = paid or promised. Poor = ignored or escalated. Only decisions with a recorded outcome count, and a choice needs at least ' +
+          d.min_sample_size + ' of them to be compared.</p>';
+    } else {
+      comparison = '<p class="page-sub">Overrides cannot be compared with followed recommendations yet — each choice needs at least ' +
+        d.min_sample_size + ' decisions with a recorded outcome.</p>';
+    }
+
+    var patterns = (d.top_override_patterns && d.top_override_patterns.length)
+      ? '<h3 class="card-subtitle mt-2 mb-1">Where overrides cluster</h3><p class="page-sub">' +
+        d.top_override_patterns.map(function (p) {
+          return esc(humanize(p.recommendation_type)) + ' <span class="mono">(' + p.sample_size + ')</span>';
+        }).join(' · ') + '</p>'
+      : '';
+    return card(title, summary + comparison + patterns);
+  }
+
+  function aiFeedbackCard(f) {
+    var title = 'How Archta Intelligence answers were rated';
+    if (!f) return card(title, '<p class="page-sub">Could not load this just now. Try again shortly.</p>');
+    if (!f.total) {
+      return card(title, R.emptyState('No ratings yet',
+        'Your team can rate any Archta Intelligence answer with a thumbs up or down. Ratings and the answers that missed will show here.', null, 'chart'));
+    }
+    var summary = '<div class="grid cols-3 mb-2">' +
+      stat('Helpful', String(f.positive), { tone: 'moss', sub: f.positive_rate == null ? 'ratings' : pct(f.positive_rate) + ' of ratings' }) +
+      stat('Not helpful', String(f.negative), { tone: f.negative > 0 ? 'clay' : null, sub: 'ratings' }) +
+      stat('Total', String(f.total), { sub: f.positive_rate == null ? 'rates show from ' + f.min_sample_size + ' ratings' : 'ratings' }) +
+    '</div>';
+    var byType = table(
+      [{ label: 'Answer type' }, { label: 'Helpful', num: true }, { label: 'Not', num: true }, { label: 'Rate', num: true }],
+      f.by_type,
+      function (t) {
+        return '<tr><td class="cell-primary">' + esc(humanize(t.category)) + '</td>' +
+          '<td class="num mono moss">' + t.positive + '</td>' +
+          '<td class="num mono' + (t.negative > 0 ? ' clay' : '') + '">' + t.negative + '</td>' +
+          '<td class="num mono">' + (t.positive_rate == null ? '<span class="page-sub" title="Needs ' + f.min_sample_size + ' ratings">—</span>' : esc(pct(t.positive_rate))) + '</td></tr>';
+      });
+    var recent = f.recent_low_rated.length
+      ? '<h3 class="card-subtitle mt-2 mb-1">Recent answers rated not helpful</h3>' +
+        f.recent_low_rated.map(function (r) {
+          return '<div class="fb-item">' +
+            '<div class="cell-meta">' + esc(humanize(r.category)) + ' · ' + esc(fmtDate(r.created_at)) + '</div>' +
+            '<div class="cell-primary">' + esc(r.question) + '</div>' +
+            '<div class="page-sub">' + esc(r.answer) + '</div></div>';
+        }).join('')
+      : '';
+    return card(title, summary + byType + recent);
+  }
+
+  // Fetches only what this role may see; '' for a role that may see neither.
+  async function intelligenceInsightSections() {
+    var wantLedger = R.can('analytics.decisionLedger');
+    var wantFeedback = R.can('ai.feedbackSummary');
+    if (!wantLedger && !wantFeedback) return '';
+    var loaded = await Promise.all([
+      wantLedger ? api('/analytics/decision-ledger').catch(function () { return null; }) : null,
+      wantFeedback ? api('/ai/feedback/summary').catch(function () { return null; }) : null,
+    ]);
+    return (wantLedger ? '<div class="mt-2" id="ins-decision-ledger">' + decisionLedgerCard(loaded[0]) + '</div>' : '') +
+      (wantFeedback ? '<div class="mt-2" id="ins-ai-feedback">' + aiFeedbackCard(loaded[1]) + '</div>' : '');
+  }
+
   R.screens.intelligence = {
     render: async function (view) {
       var canAsk = R.can('ai.ask');
@@ -7964,7 +8066,8 @@
       if (!f.has_reservations) {
         view.innerHTML = head('Intelligence', intro, askButton) +
           card(null, R.emptyState('Nothing to forecast yet',
-            'Once buyers are on payment plans, this screen shows what they are expected to pay and when.'));
+            'Once buyers are on payment plans, this screen shows what they are expected to pay and when.')) +
+          await intelligenceInsightSections();
         wireAsk();
         return;
       }
@@ -7986,6 +8089,8 @@
         ? '<div class="filter-row rev-scenarios" role="group" aria-label="Scenario">' + revPills('rev-scenario', REV_SCENARIOS, revScenario) + '</div>'
         : '<span class="page-sub">One projection — the contract</span>';
 
+      var insightSections = await intelligenceInsightSections();
+
       view.innerHTML =
         head('Intelligence', intro, askButton) +
         controls +
@@ -7997,6 +8102,7 @@
         '<div class="mt-2">' + revOverdueCard(f) + '</div>' +
         revOutflowsCard(f) +
         revAccuracyCard(accuracy) +
+        insightSections +
         '<p class="page-sub mt-2">As of ' + esc(fmtDate(f.as_of)) + '. Estimates from your own payment history under fixed rules — not a promise of income. ' +
           'Waived installments, voided payments and superseded plans are left out.</p>';
 

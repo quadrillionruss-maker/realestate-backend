@@ -2292,6 +2292,11 @@ table.data td.sched-detail-cell {
 .rev-basis b { display: block; margin-bottom: 3px; }
 .rev-basis-counts { margin-top: 6px; font-family: var(--mono); font-size: 11px; opacity: .85; }
 .rev-overestimate { margin-bottom: 14px; }
+/* Intelligence → decision ledger and AI feedback sections. */
+.card-subtitle { font-size: 14px; font-weight: 600; margin: 0; }
+.mb-1 { margin-bottom: 10px; }
+.fb-item { padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.fb-item:first-of-type { border-top: 0; }
 
 .rev-chart-scroll { overflow-x: auto; padding-bottom: 4px; }
 .rev-chart { display: flex; align-items: flex-end; gap: 8px; }

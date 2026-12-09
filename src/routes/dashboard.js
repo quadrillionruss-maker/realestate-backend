@@ -1,7 +1,7 @@
 const express = require('express');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
-const { lagosToday, overdueThroughDate, isOpenPastDue, isLiveReceivable, summarizeOverdue } = require('../services/overdueService');
+const { lagosToday, overdueThroughDate, isOpenPastDue, isLiveReceivable, summarizeOverdue, summarizeOverdueBy } = require('../services/overdueService');
 const { describeStage, isAtRisk } = require('../services/escalationService');
 const projectHealth = require('../services/projectHealthService');
 const onboarding = require('../services/onboardingService');
@@ -279,7 +279,7 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
     let query = supabaseAdmin
       .from('re_installment_schedule')
       .select(`
-        id, amount_due, due_date,
+        id, amount_due, due_date, status,
         re_installment_plans!inner(
           re_reservations!inner(
             id, escalation_stage, property_type, default_risk_score,
@@ -308,6 +308,7 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
     if (error) throw error;
 
     const byCustomer = new Map();
+    const rowsByCustomer = new Map(); // kept apart from the entry: entries are spread into the response
     for (const row of data || []) {
       const reservation = row.re_installment_plans?.re_reservations;
       const customer = reservation?.re_customers;
@@ -335,8 +336,9 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
       };
 
       entry.overdue_count += 1;
-      entry.overdue_amount += Number(row.amount_due);
       entry.schedule_ids.push(row.id);
+      if (!rowsByCustomer.has(customer.id)) rowsByCustomer.set(customer.id, []);
+      rowsByCustomer.get(customer.id).push({ ...row, customer_id: customer.id });
       if (row.due_date < entry.oldest_due) {
         entry.oldest_due = row.due_date;
         entry.oldest_schedule_id = row.id;
@@ -345,6 +347,18 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
     }
 
     const atRisk = [...byCustomer.values()].filter((c) => isAtRisk(c.overdue_count));
+
+    // overdue_amount is overdueService's figure — what each buyer still owes
+    // net of live part-payments, the same definition the Overdue tile and the
+    // forecast use — not a gross sum of amount_due (a ₦120k part-payment on a
+    // ₦400k installment used to read ₦400k here and ₦280k on the tile).
+    const atRiskRows = atRisk.flatMap((c) => rowsByCustomer.get(c.customer.id) || []);
+    const owedByCustomer = summarizeOverdueBy(
+      atRiskRows,
+      await livePaymentsFor(req.orgId, atRiskRows.map((r) => r.id)),
+      (r) => r.customer_id,
+    );
+    for (const c of atRisk) c.overdue_amount = owedByCustomer.get(c.customer.id)?.amount ?? 0;
 
     // Promises turn "two months behind" into "two months behind AND broke a
     // promise on the 15th" — a different conversation, and it belongs on the

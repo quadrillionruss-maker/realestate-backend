@@ -11,7 +11,9 @@
 // else in this product (CLAUDE.md's "Org scoping") — this file has no
 // special exemption just because it reads from an external provider too.
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { resolvePaystackSecretKey, isRealEstateReference } = require('./paystackService');
+const env = require('../config/env');
+const { resolvePaystackSecretKey, isRealEstateReference, parseInstallmentReference } = require('./paystackService');
+const { lagosToday } = require('./overdueService');
 const { parseCsvToObjects, parseAmount, parseDate } = require('../utils/csv');
 
 const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
@@ -109,6 +111,37 @@ function matchByReference(archtaRows, providerRows) {
   return items;
 }
 
+// Pure: keeps a provider transaction when it is one of this workspace's own
+// recorded payments (by reference) or names one of this workspace's own
+// installment schedules (REINST-<schedule-uuid>-<ts>). Anything else belongs
+// to somebody else's workspace, or to a different product on the same account.
+function filterToOrg(providerTxns, orgScheduleIds, knownReferences) {
+  return providerTxns.filter((txn) => {
+    if (knownReferences.has(txn.reference)) return true;
+    const parsed = parseInstallmentReference(txn.reference);
+    return Boolean(parsed && orgScheduleIds.has(parsed.scheduleId.toLowerCase()));
+  });
+}
+
+async function scopeToOrg(orgId, providerTxns, archtaPayments) {
+  const scheduleIds = [...new Set(providerTxns
+    .map((t) => parseInstallmentReference(t.reference))
+    .filter(Boolean)
+    .map((p) => p.scheduleId.toLowerCase()))];
+
+  const owned = new Set();
+  for (let i = 0; i < scheduleIds.length; i += 100) {
+    const { data, error } = await supabaseAdmin
+      .from('re_installment_schedule')
+      .select('id')
+      .eq('organization_id', orgId)
+      .in('id', scheduleIds.slice(i, i + 100));
+    if (error) throw error;
+    for (const row of data || []) owned.add(String(row.id).toLowerCase());
+  }
+  return filterToOrg(providerTxns, owned, new Set(archtaPayments.map((p) => p.paystack_reference)));
+}
+
 async function runPaystackReconciliation(orgId, { periodStart, periodEnd }) {
   const secretKey = await resolvePaystackSecretKey(orgId);
   if (!secretKey) {
@@ -129,9 +162,18 @@ async function runPaystackReconciliation(orgId, { periodStart, periodEnd }) {
   ]);
   if (error) throw error;
 
-  const items = matchByReference(archtaPayments || [], providerTxns);
+  // The platform's own Paystack account is shared by every workspace that has
+  // not entered its own key, so its transaction list holds OTHER workspaces'
+  // payments too. Left in, each would read here as "Paystack has a payment
+  // Archta never recorded" — wrong, and a cross-tenant leak once those rows
+  // become tasks. A workspace's own key is its own account: nothing to scope.
+  const providerScoped = secretKey === env.paystack.secretKey
+    ? await scopeToOrg(orgId, providerTxns, archtaPayments || [])
+    : providerTxns;
+
+  const items = matchByReference(archtaPayments || [], providerScoped);
   const archtaTotal = (archtaPayments || []).reduce((s, p) => s + Number(p.amount), 0);
-  const providerTotal = providerTxns.reduce((s, t) => s + t.amount, 0);
+  const providerTotal = providerScoped.reduce((s, t) => s + t.amount, 0);
 
   return persistRun({ orgId, provider: 'paystack', periodStart, periodEnd, archtaTotal, providerTotal, items });
 }
@@ -294,8 +336,150 @@ async function getRun(orgId, runId) {
   return { ...run, items: items || [] };
 }
 
+// ── Scheduled run (jobs/daily.js, 07:00 Lagos) ─────────────────────────────
+// Runs the same Paystack reconciliation as the Reports button, for a
+// workspace that has a Paystack key (its own or the platform's), over the last
+// SCHEDULED_LOOKBACK_DAYS COMPLETE days — ending yesterday, never today, so a
+// payment whose webhook is still in flight is not reported as unrecorded.
+// Bank-statement reconciliation stays manual: it needs a file.
+//
+// Every non-matching item becomes one task for a human — the same
+// "AI proposes, a person decides" shape the other agents use. It never
+// changes a payment.
+//
+// IDEMPOTENT by mismatch identity, not by run: the lookback windows of
+// consecutive days overlap, so the same mismatch is seen again tomorrow. Its
+// task title is derived from the Paystack reference (+ the kind of mismatch),
+// and a task with that title in ANY status blocks a new one — including one a
+// person already marked done or dismissed, which must not come back every
+// morning. uniq_re_tasks_open_ai_title (migrations/013) closes the race
+// between two instances filing the same title at once.
+const SCHEDULED_LOOKBACK_DAYS = 7;
+const MAX_TASKS_PER_RUN = 25; // a runaway mismatch list drains over several mornings instead of flooding one
+
+const naira = (n) => `₦${Number(n || 0).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+// Pure. null for a matched item.
+function taskForItem(item) {
+  if (!item || item.status === 'matched') return null;
+  const ref = item.provider_reference;
+  if (!ref) return null;
+  let kind;
+  let title;
+  if (item.status === 'mismatched') {
+    kind = 'amount';
+    title = `Reconcile: Paystack amount mismatch on ${ref}`;
+  } else if (!item.payment_id) {
+    kind = 'missing_in_archta';
+    title = `Reconcile: Paystack payment ${ref} is not recorded in Archta`;
+  } else {
+    kind = 'missing_at_paystack';
+    title = `Reconcile: payment ${ref} not found at Paystack`;
+  }
+  const amounts = [
+    item.archta_amount != null ? `Archta: ${naira(item.archta_amount)}` : null,
+    item.provider_amount != null ? `Paystack: ${naira(item.provider_amount)}` : null,
+  ].filter(Boolean).join(' · ');
+  return {
+    kind,
+    title,
+    notes: `${item.notes || ''}${amounts ? ` ${amounts}.` : ''} `
+      + 'Check it under Reports → Reconciliation, then correct the record or contact Paystack. '
+      + 'Archta has not changed anything.',
+    payment_id: item.payment_id || null,
+  };
+}
+
+function scheduledPeriod(now = new Date()) {
+  const today = lagosToday(now);
+  const end = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000);
+  const start = new Date(end.getTime() - (SCHEDULED_LOOKBACK_DAYS - 1) * 86_400_000);
+  return { periodStart: start.toISOString().slice(0, 10), periodEnd: end.toISOString().slice(0, 10), today };
+}
+
+async function fileReconciliationTasks(orgId, items, today) {
+  const wanted = [];
+  const seenTitles = new Set();
+  for (const item of items) {
+    const t = taskForItem(item);
+    if (!t || seenTitles.has(t.title)) continue;
+    seenTitles.add(t.title);
+    wanted.push(t);
+  }
+  if (!wanted.length) return 0;
+
+  // Any status: a done or dismissed task still means "a person has seen this".
+  const existing = new Set();
+  const titles = wanted.map((t) => t.title);
+  for (let i = 0; i < titles.length; i += 100) {
+    const { data, error } = await supabaseAdmin
+      .from('re_tasks')
+      .select('title')
+      .eq('organization_id', orgId)
+      .eq('source', 'ai')
+      .in('title', titles.slice(i, i + 100));
+    if (error) throw error;
+    for (const row of data || []) existing.add(row.title);
+  }
+  const fresh = wanted.filter((t) => !existing.has(t.title)).slice(0, MAX_TASKS_PER_RUN);
+  if (!fresh.length) return 0;
+
+  // Link each task to the reservation its payment belongs to, where there is one.
+  const reservationByPayment = new Map();
+  const paymentIds = fresh.map((t) => t.payment_id).filter(Boolean);
+  if (paymentIds.length) {
+    const { data } = await supabaseAdmin
+      .from('re_payments').select('id, re_installment_schedule(re_installment_plans(reservation_id))')
+      .eq('organization_id', orgId).in('id', paymentIds);
+    for (const row of data || []) {
+      const schedule = Array.isArray(row.re_installment_schedule) ? row.re_installment_schedule[0] : row.re_installment_schedule;
+      const plan = Array.isArray(schedule?.re_installment_plans) ? schedule.re_installment_plans[0] : schedule?.re_installment_plans;
+      if (plan?.reservation_id) reservationByPayment.set(row.id, plan.reservation_id);
+    }
+  }
+
+  let filed = 0;
+  for (const t of fresh) {
+    const { error } = await supabaseAdmin.from('re_tasks').insert({
+      organization_id: orgId,
+      title: t.title,
+      notes: t.notes.trim(),
+      due_date: today,
+      related_reservation_id: reservationByPayment.get(t.payment_id) || null,
+      source: 'ai',
+    });
+    if (error) {
+      // 23505: another instance filed the same open title a moment ago.
+      if (error.code !== '23505') console.warn('[reconciliation] could not file a task:', error.message);
+      continue;
+    }
+    filed += 1;
+  }
+  return filed;
+}
+
+// One workspace. { skipped: true } — silently — when no Paystack key exists
+// for it (its own or the platform's). Throws on a real failure; the caller in
+// jobs/daily.js catches per org.
+async function runScheduledForOrg(orgId, { now = new Date() } = {}) {
+  const secretKey = await resolvePaystackSecretKey(orgId);
+  if (!secretKey) return { skipped: true, filed: 0 };
+
+  const { periodStart, periodEnd, today } = scheduledPeriod(now);
+  const run = await runPaystackReconciliation(orgId, { periodStart, periodEnd });
+  const filed = await fileReconciliationTasks(orgId, run.items || [], today);
+  return { skipped: false, run_id: run.id, matched: run.matched_count, unmatched: run.unmatched_count, filed };
+}
+
 module.exports = {
   runPaystackReconciliation,
+  runScheduledForOrg,
+  fileReconciliationTasks,
+  taskForItem,
+  scheduledPeriod,
+  filterToOrg,
+  SCHEDULED_LOOKBACK_DAYS,
+  MAX_TASKS_PER_RUN,
   runBankTransferReconciliation,
   listRuns,
   getRun,

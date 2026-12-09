@@ -417,6 +417,7 @@ function fakeSupabaseStore(tables, uniques = {}) {
       in: (c, vs) => { filters.push((row) => vs.includes(val(row, c))); return b; },
       gte: (c, v) => { filters.push((row) => val(row, c) !== null && val(row, c) >= v); return b; },
       lte: (c, v) => { filters.push((row) => val(row, c) !== null && val(row, c) <= v); return b; },
+      lt: (c, v) => { filters.push((row) => val(row, c) !== null && val(row, c) < v); return b; },
       limit: (n) => { limitN = n; return b; },
       range: (from, to) => { rangeN = [from, to]; return b; },
       order: (col, opts) => { if (opts && opts.ascending === false) orderBy = [col, false]; return b; },
@@ -685,7 +686,8 @@ async function runBranchManagerTests() {
     const neverEver = ['group.manage', 'settings.read', 'settings.write', 'settings.transferOwner', 'settings.backup',
       'reports.investor', 'reports.forecast', 'reports.reconciliation', 'analytics.outcomes', 'analytics.developerDna',
       'payments.waive', 'recycle.delete', 'recycle.restore', 'workspace.delete', 'approvals.view', 'ai.ask',
-      'campaigns.send', 'imports.write', 'audit.export', 'commissions.markPaid', 'financing.manage', 'legal.manage'];
+      'campaigns.send', 'imports.write', 'audit.export', 'commissions.markPaid', 'financing.manage', 'legal.manage',
+      'analytics.decisionLedger', 'ai.feedbackSummary'];
     for (const toggles of TOGGLE_SETS) {
       for (const a of neverEver) assert.strictEqual(perms.canAccess('branch_manager', a, toggles), false, `${a} with ${JSON.stringify(toggles)}`);
     }
@@ -3683,6 +3685,19 @@ test('reports.forecast is owner-only, same tier as reports.investor', () => {
   assert.strictEqual(canAccess('sales_rep', 'reports.forecast'), false);
 });
 
+test('analytics.decisionLedger and ai.feedbackSummary: owner and sales director only', () => {
+  const toggles = Object.fromEntries(Object.keys(require('../services/permissions').BRANCH_MANAGER_TOGGLES).map((k) => [k, true]));
+  for (const action of ['analytics.decisionLedger', 'ai.feedbackSummary']) {
+    assert.ok(canAccess('owner', action), `owner ${action}`);
+    assert.ok(canAccess('sales_director', action), `sales_director ${action}`);
+    for (const role of ['sales_rep', 'collections', 'documentation']) {
+      assert.strictEqual(canAccess(role, action), false, `${role} ${action}`);
+    }
+    // A Branch Manager's toggles can never reach a workspace-wide read.
+    assert.strictEqual(canAccess('branch_manager', action, toggles), false, `branch_manager ${action}`);
+  }
+});
+
 test('analytics.outcomes is owner-only, same tier as reports.forecast', () => {
   assert.ok(canAccess('owner', 'analytics.outcomes'));
   assert.strictEqual(canAccess('sales_director', 'analytics.outcomes'), false);
@@ -6406,6 +6421,461 @@ async function runRevenueForecastTests() {
       assert.ok(seenPaymentQueries.every((q) => !(q.ins.schedule_id || []).includes('C')), 'only past-due installments have their payments fetched');
     } finally { supabaseAdmin.from = savedFrom; }
   });
+
+  test('summarizeOverdueBy folds per group with the same arithmetic as summarizeOverdue', () => {
+    const rows = [
+      { id: 'A', due_date: shift(through, -30), amount_due: 400000, status: 'overdue', g: 'x' },
+      { id: 'D', due_date: shift(through, -10), amount_due: 200000, status: 'overdue', g: 'x' },
+      { id: 'Z', due_date: shift(through, -5), amount_due: 100000, status: 'overdue', g: 'y' },
+    ];
+    const live = PAYMENTS.filter((p) => !p.voided_at);
+    const by = overdueSvc.summarizeOverdueBy(rows, live, (r) => r.g, { now: clock });
+    assert.strictEqual(by.get('x').amount, 480000);
+    assert.strictEqual(by.get('y').amount, 100000);
+    const whole = overdueSvc.summarizeOverdue(rows, live, { now: clock });
+    assert.strictEqual(by.get('x').kobo + by.get('y').kobo, whole.kobo, 'groups add up to the whole');
+  });
+
+  await testAsync('GET /dashboard/at-risk: per-buyer overdue_amount is net of part-payments and ignores voided ones (the tile\'s definition)', async () => {
+    const savedFrom = supabaseAdmin.from;
+    const mk = (id, due, amount, custId, name) => ({
+      id, due_date: due, amount_due: amount, status: 'overdue',
+      re_installment_plans: { re_reservations: {
+        id: `res-${custId}`, escalation_stage: 'none', property_type: 'off_plan', default_risk_score: null,
+        re_customers: { id: custId, full_name: name, phone: null, email: null },
+        re_units: { unit_number: '1', project_id: 'pA', re_projects: { id: 'pA', name: 'Alpha' } },
+      } },
+    });
+    const atRiskRows = [
+      mk('A', shift(through, -30), 400000, 'c1', 'Buyer One'), // part-paid 120k -> owes 280k
+      mk('D', shift(through, -10), 200000, 'c1', 'Buyer One'), // voided 50k must not reduce -> owes 200k
+      mk('Z', shift(through, -5), 100000, 'c2', 'Buyer Two'),
+    ];
+    const paymentReads = [];
+    supabaseAdmin.from = (table) => {
+      const q = { table, select: '', ins: {}, nots: [], range: null };
+      const chain = {
+        select(cols) { q.select = cols; return chain; },
+        in(col, vals) { q.ins[col] = vals; return chain; },
+        is(col, v) { q.nots.push([col, v]); return chain; },
+        range(a, b) { q.range = [a, b]; return chain; },
+        maybeSingle() { return Promise.resolve({ data: null, error: null }); },
+        then(resolve, reject) { return Promise.resolve(settle()).then(resolve, reject); },
+      };
+      for (const m of ['eq', 'gte', 'lte', 'order', 'limit', 'or', 'neq']) chain[m] = () => chain;
+      function settle() {
+        if (table === 're_installment_schedule') return { data: atRiskRows, error: null };
+        if (table === 're_payments' && q.select.startsWith('id, schedule_id')) {
+          paymentReads.push(q);
+          const voidedFiltered = q.nots.some(([c, v]) => c === 'voided_at' && v === null);
+          let rows = PAYMENTS.filter((p) => (q.ins.schedule_id || []).includes(p.schedule_id) && (!voidedFiltered || !p.voided_at));
+          if (q.range) rows = rows.slice(q.range[0], q.range[1] + 1);
+          return { data: rows, error: null };
+        }
+        return { data: [], error: null };
+      }
+      return chain;
+    };
+    try {
+      const app = express();
+      app.use((req, _res, next) => { req.orgId = 'org-1'; req.userId = 'u-1'; req.orgRole = 'collections'; req.orgBranchPermissions = null; next(); });
+      app.use('/', dashboardRouter);
+      app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
+      const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+      let body;
+      try { body = await (await fetch(`http://127.0.0.1:${server.address().port}/at-risk`)).json(); } finally { server.close(); }
+
+      assert.ok(Array.isArray(body), JSON.stringify(body));
+      const one = body.find((r) => r.customer.id === 'c1');
+      const two = body.find((r) => r.customer.id === 'c2');
+      assert.strictEqual(one.overdue_amount, 480000, 'gross would have been 600000');
+      assert.strictEqual(one.overdue_count, 2);
+      assert.strictEqual(two.overdue_amount, 100000);
+      assert.deepStrictEqual(body.map((r) => r.customer.id), ['c1', 'c2'], 'still worst first');
+      assert.ok(!('rows' in one), 'the working rows never leak into the response');
+      assert.ok(paymentReads.length && paymentReads.every((q) => q.nots.some(([c, v]) => c === 'voided_at' && v === null)), 'voided payments excluded at the source');
+    } finally { supabaseAdmin.from = savedFrom; }
+  });
+}
+
+// ── Scheduled reconciliation, server errors in the admin feed, gating ───────
+async function runIntelligenceAdditionsTests() {
+  section('Scheduled reconciliation — scoping and task idempotency');
+  const recon = require('../services/reconciliationService');
+  const clientErrors = require('../services/clientErrorService');
+  const { supabaseAdmin: admin, supabaseRaw: raw } = require('../middleware/orgContext');
+  const { encrypt } = require('../utils/credentials');
+  const express = require('express');
+
+  async function withStores(tables, fn, uniques = {}) {
+    const savedAdmin = admin.from;
+    const savedRaw = raw.from;
+    const store = fakeSupabaseStore(tables, uniques);
+    admin.from = store;
+    raw.from = store;
+    try { return await fn(); } finally { admin.from = savedAdmin; raw.from = savedRaw; }
+  }
+
+  const ORG_A = 'org-a';
+  const ORG_B = 'org-b';
+  const U = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+  const ref = (n, ts = 1700000000000) => `REINST-${U(n)}-${ts}`;
+  const taskUniques = { re_tasks: [['organization_id', 'title']] };
+
+  test('taskForItem: one task per non-matching item, titled by reference and kind; matched items file nothing', () => {
+    assert.strictEqual(recon.taskForItem({ status: 'matched', provider_reference: ref(1) }), null);
+    const amount = recon.taskForItem({ status: 'mismatched', payment_id: 'p', provider_reference: ref(1), archta_amount: 500000, provider_amount: 400000, notes: 'x' });
+    const missingA = recon.taskForItem({ status: 'unmatched', payment_id: null, provider_reference: ref(2), archta_amount: null, provider_amount: 1000, notes: 'y' });
+    const missingP = recon.taskForItem({ status: 'unmatched', payment_id: 'p2', provider_reference: ref(3), archta_amount: 1000, provider_amount: null, notes: 'z' });
+    assert.deepStrictEqual([amount.kind, missingA.kind, missingP.kind], ['amount', 'missing_in_archta', 'missing_at_paystack']);
+    assert.strictEqual(new Set([amount.title, missingA.title, missingP.title]).size, 3);
+    assert.ok(amount.title.includes(ref(1)));
+    assert.match(amount.notes, /₦500,000\.00/);
+  });
+
+  await testAsync('filing is idempotent: a later run (or a done/dismissed task) never files the same mismatch twice', async () => {
+    const tables = { re_tasks: [], re_payments: [{ id: 'p1', organization_id: ORG_A, re_installment_schedule: { re_installment_plans: { reservation_id: 'res-1' } } }] };
+    const items = [
+      { status: 'mismatched', payment_id: 'p1', provider_reference: ref(1), archta_amount: 500000, provider_amount: 400000, notes: 'amount' },
+      { status: 'unmatched', payment_id: null, provider_reference: ref(2), archta_amount: null, provider_amount: 90000, notes: 'not recorded' },
+      { status: 'matched', payment_id: 'p9', provider_reference: ref(9), archta_amount: 1, provider_amount: 1, notes: null },
+    ];
+    await withStores(tables, async () => {
+      assert.strictEqual(await recon.fileReconciliationTasks(ORG_A, items, '2026-12-09'), 2);
+      assert.strictEqual(await recon.fileReconciliationTasks(ORG_A, items, '2026-12-10'), 0, 'next morning, same mismatches');
+      assert.strictEqual(tables.re_tasks.length, 2);
+      assert.ok(tables.re_tasks.every((t) => t.source === 'ai' && t.organization_id === ORG_A));
+      assert.strictEqual(tables.re_tasks.find((t) => t.title.includes(ref(1))).related_reservation_id, 'res-1', 'linked to the payment\'s reservation');
+
+      // A person closes both; the mismatches still sit in the overlapping window.
+      tables.re_tasks[0].status = 'done';
+      tables.re_tasks[1].status = 'dismissed';
+      assert.strictEqual(await recon.fileReconciliationTasks(ORG_A, items, '2026-12-11'), 0, 'done/dismissed tasks still mean "seen"');
+      assert.strictEqual(tables.re_tasks.length, 2);
+
+      // The same reference in another workspace is its own mismatch.
+      assert.strictEqual(await recon.fileReconciliationTasks(ORG_B, items, '2026-12-11'), 2);
+    }, taskUniques);
+  });
+
+  await testAsync('a runaway list is capped per run and drains over later runs without duplicates', async () => {
+    const tables = { re_tasks: [], re_payments: [] };
+    const items = Array.from({ length: 30 }, (_, i) => ({
+      status: 'unmatched', payment_id: null, provider_reference: ref(100 + i), archta_amount: null, provider_amount: 1000, notes: null,
+    }));
+    await withStores(tables, async () => {
+      assert.strictEqual(await recon.fileReconciliationTasks(ORG_A, items, '2026-12-09'), recon.MAX_TASKS_PER_RUN);
+      assert.strictEqual(await recon.fileReconciliationTasks(ORG_A, items, '2026-12-10'), 30 - recon.MAX_TASKS_PER_RUN);
+      assert.strictEqual(await recon.fileReconciliationTasks(ORG_A, items, '2026-12-11'), 0);
+      assert.strictEqual(new Set(tables.re_tasks.map((t) => t.title)).size, 30);
+    }, taskUniques);
+  });
+
+  test('scheduledPeriod: complete days only — ends yesterday (Lagos), never today', () => {
+    const p = recon.scheduledPeriod(new Date('2026-12-09T10:00:00Z'));
+    assert.strictEqual(p.periodEnd, '2026-12-08');
+    assert.strictEqual(p.periodStart, '2026-12-02');
+    assert.strictEqual(p.today, '2026-12-09');
+    // 23:30 UTC is already the 10th in Lagos.
+    assert.strictEqual(recon.scheduledPeriod(new Date('2026-12-09T23:30:00Z')).periodEnd, '2026-12-09');
+  });
+
+  test('filterToOrg keeps this workspace\'s recorded references and its own schedules, nothing else', () => {
+    const txns = [{ reference: ref(1) }, { reference: ref(2) }, { reference: ref(3) }, { reference: 'REINST-not-a-uuid-1' }];
+    const kept = recon.filterToOrg(txns, new Set([U(2)]), new Set([ref(1)]));
+    assert.deepStrictEqual(kept.map((t) => t.reference), [ref(1), ref(2)]);
+  });
+
+  // The Paystack transaction list, served by a stubbed fetch.
+  const paystackList = (txns) => async () => ({
+    ok: true, status: 200, text: async () => '',
+    json: async () => ({ data: txns, meta: { total: txns.length } }),
+  });
+  const txn = (r, amountNaira) => ({ reference: r, amount: Math.round(amountNaira * 100), paid_at: '2026-12-05T10:00:00Z' });
+  const reconTables = () => ({
+    re_org_settings: [],
+    re_installment_schedule: [
+      { id: U(1), organization_id: ORG_A }, { id: U(2), organization_id: ORG_A }, { id: U(3), organization_id: ORG_A },
+      { id: U(4), organization_id: ORG_B },
+    ],
+    re_payments: [
+      { id: 'pa1', organization_id: ORG_A, method: 'paystack', paystack_reference: ref(1), amount: 500000, paid_at: '2026-12-05T10:00:00Z', voided_at: null },
+      { id: 'pa2', organization_id: ORG_A, method: 'paystack', paystack_reference: ref(2), amount: 500000, paid_at: '2026-12-05T11:00:00Z', voided_at: null },
+      { id: 'pb1', organization_id: ORG_B, method: 'paystack', paystack_reference: ref(4), amount: 750000, paid_at: '2026-12-05T12:00:00Z', voided_at: null },
+    ],
+    re_reconciliation_runs: [],
+    re_reconciliation_items: [],
+  });
+  const PAYSTACK_ACCOUNT = [txn(ref(1), 500000), txn(ref(2), 400000), txn(ref(3), 90000), txn(ref(4), 750000)];
+
+  await testAsync('SECURITY: with the PLATFORM key, other workspaces\' payments are not reported as unrecorded (cross-tenant leak)', async () => {
+    const savedFetch = global.fetch;
+    const savedKey = env.paystack.secretKey;
+    env.paystack.secretKey = 'sk_platform_test';
+    global.fetch = paystackList(PAYSTACK_ACCOUNT);
+    try {
+      await withStores(reconTables(), async () => {
+        const run = await recon.runPaystackReconciliation(ORG_A, { periodStart: '2026-12-01', periodEnd: '2026-12-08' });
+        const refs = run.items.map((i) => i.provider_reference);
+        assert.ok(!refs.includes(ref(4)), 'workspace B\'s transaction must not appear in workspace A\'s run');
+        assert.deepStrictEqual(run.items.map((i) => i.status).sort(), ['matched', 'mismatched', 'unmatched']);
+        const unrecorded = run.items.find((i) => i.status === 'unmatched');
+        assert.strictEqual(unrecorded.provider_reference, ref(3), 'A\'s own unrecorded payment is still found');
+        assert.strictEqual(run.provider_total, 990000, 'provider total counts only this workspace\'s transactions');
+      });
+    } finally { global.fetch = savedFetch; env.paystack.secretKey = savedKey; }
+  });
+
+  await testAsync('with a workspace\'s OWN key, every transaction on that account is its own — unmatched ones are kept', async () => {
+    const savedFetch = global.fetch;
+    const savedKey = env.paystack.secretKey;
+    env.paystack.secretKey = 'sk_platform_test';
+    global.fetch = paystackList(PAYSTACK_ACCOUNT);
+    try {
+      const tables = reconTables();
+      tables.re_org_settings = [{ organization_id: ORG_A, paystack_secret_key_encrypted: encrypt('sk_own_test') }];
+      await withStores(tables, async () => {
+        const run = await recon.runPaystackReconciliation(ORG_A, { periodStart: '2026-12-01', periodEnd: '2026-12-08' });
+        const refs = run.items.map((i) => i.provider_reference);
+        assert.ok(refs.includes(ref(4)), 'on its own account, a transaction Archta has no record of is legitimately unmatched');
+        assert.strictEqual(run.items.find((i) => i.provider_reference === ref(4)).status, 'unmatched');
+        assert.strictEqual(run.items.length, 4);
+      });
+    } finally { global.fetch = savedFetch; env.paystack.secretKey = savedKey; }
+  });
+
+  await testAsync('runScheduledForOrg: no Paystack key anywhere → skipped silently, no request made, nothing filed', async () => {
+    const savedFetch = global.fetch;
+    const savedKey = env.paystack.secretKey;
+    env.paystack.secretKey = '';
+    let called = 0;
+    global.fetch = async () => { called += 1; throw new Error('should not be called'); };
+    try {
+      const tables = reconTables();
+      await withStores(tables, async () => {
+        const out = await recon.runScheduledForOrg(ORG_A);
+        assert.deepStrictEqual(out, { skipped: true, filed: 0 });
+        assert.strictEqual(called, 0);
+        assert.strictEqual(tables.re_reconciliation_runs.length, 0);
+      });
+    } finally { global.fetch = savedFetch; env.paystack.secretKey = savedKey; }
+  });
+
+  await testAsync('runScheduledForOrg end to end: files tasks once, and the next day\'s run adds none', async () => {
+    const savedFetch = global.fetch;
+    const savedKey = env.paystack.secretKey;
+    env.paystack.secretKey = 'sk_platform_test';
+    global.fetch = paystackList(PAYSTACK_ACCOUNT);
+    try {
+      const tables = { ...reconTables(), re_tasks: [] };
+      await withStores(tables, async () => {
+        const first = await recon.runScheduledForOrg(ORG_A, { now: new Date('2026-12-09T06:00:00Z') });
+        assert.strictEqual(first.skipped, false);
+        assert.strictEqual(first.filed, 2, 'one amount mismatch + one unrecorded payment');
+        const second = await recon.runScheduledForOrg(ORG_A, { now: new Date('2026-12-10T06:00:00Z') });
+        assert.strictEqual(second.filed, 0);
+        assert.strictEqual(tables.re_tasks.length, 2);
+        assert.ok(tables.re_tasks.every((t) => !t.title.includes(ref(4)) && !t.notes.includes('750,000')), 'nothing about another workspace');
+      }, taskUniques);
+    } finally { global.fetch = savedFetch; env.paystack.secretKey = savedKey; }
+  });
+
+  test('jobs/daily.js fences the reconciliation step so a failure cannot break the rest of the job', () => {
+    const src = require('fs').readFileSync(path.join(__dirname, '..', 'jobs', 'daily.js'), 'utf8');
+    assert.match(src, /try \{\s*const rec = await reconcileOrg\(orgId\);[\s\S]*?\} catch \(err\) \{\s*console\.error\(`\[re-daily\] reconciliation failed/);
+  });
+
+  section('Server errors in the admin error feed — dedupe, flood cap, PII, never throws');
+
+  const reqFor = (over = {}) => ({
+    method: 'POST', baseUrl: '/api/re/payments', route: { path: '/:paymentId/record' },
+    path: `/${U(7)}/record`, originalUrl: `/api/re/payments/${U(7)}/record?email=buyer@example.com`,
+    orgId: ORG_A, userId: 'user-1', ...over,
+  });
+
+  await testAsync('a 5xx is stored as app=server with the route PATTERN and message only — no stack, no raw URL', async () => {
+    clientErrors.resetServerErrorState();
+    const tables = { re_client_errors: [] };
+    await withStores(tables, async () => {
+      const err = Object.assign(new Error('boom for buyer@example.com acct 12345678901'), {
+        stack: 'Error: boom\n    at secret (file.js:1)', details: 'Key (email)=(buyer@example.com)', hint: 'row data' });
+      const out = await clientErrors.reportServerError({ req: reqFor(), err, statusCode: 500 });
+      assert.deepStrictEqual(out, { recorded: true });
+      const [row] = tables.re_client_errors;
+      assert.strictEqual(row.app, 'server');
+      assert.strictEqual(row.screen, 'POST /api/re/payments/:paymentId/record');
+      assert.strictEqual(row.stack, null);
+      assert.strictEqual(row.user_agent, null);
+      assert.strictEqual(row.organization_id, ORG_A);
+      const blob = JSON.stringify(row);
+      for (const leak of ['buyer@example.com', '12345678901', 'row data', 'secret', U(7), 'email=']) assert.ok(!blob.includes(leak), `row must not contain ${leak}`);
+      assert.match(row.message, /^500: boom for \[email\] acct \[number\]$/);
+    });
+  });
+
+  await testAsync('identical errors are deduped inside the window and recorded again after it', async () => {
+    clientErrors.resetServerErrorState();
+    const tables = { re_client_errors: [] };
+    const { DEDUPE_WINDOW_MS } = clientErrors.SERVER_ERROR_LIMITS;
+    await withStores(tables, async () => {
+      const err = new Error('relation does not exist');
+      const t0 = 1_800_000_000_000;
+      assert.strictEqual((await clientErrors.reportServerError({ req: reqFor(), err, statusCode: 500 }, { now: t0 })).recorded, true);
+      for (let i = 1; i <= 50; i++) {
+        const r = await clientErrors.reportServerError({ req: reqFor(), err, statusCode: 500 }, { now: t0 + i * 1000 });
+        assert.deepStrictEqual(r, { recorded: false, reason: 'duplicate' });
+      }
+      assert.strictEqual(tables.re_client_errors.length, 1, '51 identical failures, one row');
+      // Same route, different message is a different error.
+      assert.strictEqual((await clientErrors.reportServerError({ req: reqFor(), err: new Error('other'), statusCode: 500 }, { now: t0 + 5000 })).recorded, true);
+      // Window over: it is news again.
+      assert.strictEqual((await clientErrors.reportServerError({ req: reqFor(), err, statusCode: 500 }, { now: t0 + DEDUPE_WINDOW_MS + 1 })).recorded, true);
+      assert.strictEqual(tables.re_client_errors.length, 3);
+    });
+  });
+
+  await testAsync('many DIFFERENT errors are capped per window so a failing system cannot flood the table', async () => {
+    clientErrors.resetServerErrorState();
+    const tables = { re_client_errors: [] };
+    const { GLOBAL_MAX_PER_WINDOW } = clientErrors.SERVER_ERROR_LIMITS;
+    await withStores(tables, async () => {
+      const t0 = 1_900_000_000_000;
+      let limited = 0;
+      for (let i = 0; i < GLOBAL_MAX_PER_WINDOW + 20; i++) {
+        const r = await clientErrors.reportServerError({ req: reqFor(), err: new Error(`distinct failure ${String.fromCharCode(97 + (i % 26))}${i}`), statusCode: 500 }, { now: t0 + i });
+        if (r.reason === 'rate-limited') limited += 1;
+      }
+      assert.strictEqual(tables.re_client_errors.length, GLOBAL_MAX_PER_WINDOW);
+      assert.strictEqual(limited, 20);
+    });
+  });
+
+  await testAsync('reporting never throws or rejects — a refused insert, a thrown client, a missing request all resolve', async () => {
+    clientErrors.resetServerErrorState();
+    const savedRaw = raw.from;
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      raw.from = () => ({ insert: async () => ({ error: { message: 'violates check constraint re_client_errors_app_check', code: '23514' } }) });
+      assert.deepStrictEqual(await clientErrors.reportServerError({ req: reqFor(), err: new Error('a'), statusCode: 500 }), { recorded: false, reason: 'failed' });
+      raw.from = () => { throw new Error('client exploded synchronously'); };
+      assert.strictEqual((await clientErrors.reportServerError({ req: reqFor(), err: new Error('b'), statusCode: 500 })).recorded, false);
+      raw.from = () => ({ insert: async () => { throw new Error('network down'); } });
+      assert.strictEqual((await clientErrors.reportServerError({ req: reqFor(), err: new Error('c'), statusCode: 500 })).recorded, false);
+      // Garbage in.
+      assert.strictEqual((await clientErrors.reportServerError({ req: null, err: null, statusCode: 500 })).recorded, false);
+      assert.strictEqual((await clientErrors.reportServerError({})).recorded, false);
+    } finally { raw.from = savedRaw; console.warn = warn; }
+  });
+
+  await testAsync('errorHandler: a 5xx is recorded and the response is unchanged; a 4xx is not recorded; a broken feed cannot break the response', async () => {
+    const { errorHandler } = require('../middleware/errorHandler');
+    const calls = [];
+    const savedReport = clientErrors.reportServerError;
+    const errLog = console.error;
+    console.error = () => {};
+    const run = (err, req = reqFor()) => {
+      const res = { headersSent: false, statusCode: null, body: null, set() { return res; }, status(c) { res.statusCode = c; return res; }, json(b) { res.body = b; return res; } };
+      errorHandler(err, req, res, () => {});
+      return res;
+    };
+    try {
+      clientErrors.reportServerError = async (a) => { calls.push(a); return { recorded: true }; };
+      const five = run(new Error('database exploded'));
+      assert.strictEqual(five.statusCode, 500);
+      assert.strictEqual(five.body.success, false);
+      assert.strictEqual(calls.length, 1);
+      assert.strictEqual(calls[0].statusCode, 500);
+
+      const four = run(Object.assign(new Error('Unit not found'), { statusCode: 404 }));
+      assert.strictEqual(four.statusCode, 404);
+      assert.strictEqual(calls.length, 1, '4xx is the caller\'s problem, not the feed\'s');
+
+      // Upstream outage (503) is a 5xx too.
+      const outage = run(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }));
+      assert.strictEqual(outage.statusCode, 503);
+      assert.strictEqual(calls.length, 2);
+
+      // The feed throws synchronously; then rejects. Neither may touch the response.
+      clientErrors.reportServerError = () => { throw new Error('feed is broken'); };
+      assert.strictEqual(run(new Error('still a 500')).statusCode, 500);
+      clientErrors.reportServerError = () => Promise.reject(new Error('feed rejected'));
+      assert.strictEqual(run(new Error('still a 500 again')).statusCode, 500);
+      await new Promise((r) => setImmediate(r)); // an unhandled rejection would crash the process here
+    } finally { clientErrors.reportServerError = savedReport; console.error = errLog; }
+  });
+
+  section('Intelligence sections — summaries and role gating (owner + sales director only)');
+  const ai = require('../services/aiAssistantService');
+
+  test('summarizeFeedback: counts by answer type, rate only past the sample floor, newest low-rated first, text clipped', () => {
+    const rows = [];
+    for (let i = 0; i < 6; i++) rows.push({ id: `c${i}`, feedback: i < 4 ? 'positive' : 'negative', question: `q${i}`, answer: 'a'.repeat(500), created_at: `2026-12-0${i + 1}T00:00:00Z`, re_ai_conversations: { question_category: 'collections' } });
+    rows.push({ id: 'x1', feedback: 'negative', question: 'why?', answer: 'because', created_at: '2026-12-08T00:00:00Z', re_ai_conversations: null });
+    const out = ai.summarizeFeedback(rows, { minSample: 5 });
+    assert.strictEqual(out.total, 7);
+    assert.strictEqual(out.negative, 3);
+    const collections = out.by_type.find((t) => t.category === 'collections');
+    assert.deepStrictEqual([collections.total, collections.positive, collections.negative, collections.positive_rate], [6, 4, 2, 0.67]);
+    const none = out.by_type.find((t) => t.category === 'uncategorised');
+    assert.strictEqual(none.positive_rate, null, 'one vote is not a rate');
+    assert.deepStrictEqual(out.recent_low_rated.map((r) => r.id), ['x1', 'c5', 'c4']);
+    assert.ok(out.recent_low_rated.every((r) => r.answer.length <= 360));
+    assert.deepStrictEqual(ai.summarizeFeedback([], { minSample: 5 }).by_type, []);
+    assert.strictEqual(ai.summarizeFeedback([], { minSample: 5 }).total, 0);
+  });
+
+  await testAsync('GET /analytics/decision-ledger and /ai/feedback/summary: 200 for owner and sales director, 403 for everyone else', async () => {
+    const analyticsRouter = require('../routes/analytics');
+    const aiRouter = require('../routes/ai');
+    const tables = { re_decision_ledger: [], re_ai_feedback: [] };
+    const roles = { owner: 200, sales_director: 200, sales_rep: 403, collections: 403, documentation: 403, branch_manager: 403 };
+    await withStores(tables, async () => {
+      const app = express();
+      app.use((req, _res, next) => { req.orgId = ORG_A; req.userId = 'u-1'; req.orgRole = req.headers['x-role']; req.orgBranchPermissions = null; next(); });
+      app.use('/analytics', analyticsRouter);
+      app.use('/ai', aiRouter);
+      app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
+      const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+      try {
+        for (const [role, want] of Object.entries(roles)) {
+          for (const url of ['/analytics/decision-ledger', '/ai/feedback/summary']) {
+            const res = await fetch(`http://127.0.0.1:${server.address().port}${url}`, { headers: { 'x-role': role } });
+            assert.strictEqual(res.status, want, `${role} ${url}`);
+          }
+        }
+        const body = await (await fetch(`http://127.0.0.1:${server.address().port}/ai/feedback/summary`, { headers: { 'x-role': 'owner' } })).json();
+        assert.strictEqual(body.total, 0, 'an empty workspace reads as no feedback, not an error');
+        const ledger = await (await fetch(`http://127.0.0.1:${server.address().port}/analytics/decision-ledger`, { headers: { 'x-role': 'sales_director' } })).json();
+        assert.strictEqual(ledger.override_rate, null);
+        assert.strictEqual(ledger.min_sample_size, require('../services/outcomeService').MIN_SAMPLE_SIZE);
+      } finally { server.close(); }
+    });
+  });
+
+  await testAsync('getAnalytics: exact followed/overridden counts, empty below the sample floor', async () => {
+    const ledger = require('../services/decisionLedgerService');
+    const { MIN_SAMPLE_SIZE } = require('../services/outcomeService');
+    const mk = (n, override) => Array.from({ length: n }, (_, i) => ({ organization_id: ORG_A, recommendation_type: 'waive', was_override: override, outcome_type: null, days_to_outcome: null, amount_recovered: null, i }));
+    await withStores({ re_decision_ledger: mk(MIN_SAMPLE_SIZE - 1, true) }, async () => {
+      const r = await ledger.getAnalytics(ORG_A);
+      assert.strictEqual(r.override_rate, null);
+      assert.strictEqual(r.total_decisions, MIN_SAMPLE_SIZE - 1);
+    });
+    await withStores({ re_decision_ledger: [...mk(3, true), ...mk(4, false)] }, async () => {
+      const r = await ledger.getAnalytics(ORG_A);
+      assert.deepStrictEqual([r.override_rate.overridden, r.override_rate.followed, r.override_rate.sample_size], [3, 4, 7]);
+    });
+  });
+
+  test('the Intelligence screen asks for each section only when the role holds its permission', () => {
+    const src = require('fs').readFileSync(path.join(__dirname, '..', '..', 'frontend', 'screens.js'), 'utf8');
+    assert.match(src, /var wantLedger = R\.can\('analytics\.decisionLedger'\)/);
+    assert.match(src, /var wantFeedback = R\.can\('ai\.feedbackSummary'\)/);
+    assert.match(src, /wantLedger \? api\('\/analytics\/decision-ledger'\)/);
+    assert.match(src, /wantFeedback \? api\('\/ai\/feedback\/summary'\)/);
+    assert.match(src, /if \(!wantLedger && !wantFeedback\) return ''/);
+  });
 }
 
 (async () => {
@@ -6426,6 +6896,7 @@ async function runRevenueForecastTests() {
   await runEscrowTests();
   await runBranchManagerTests();
   await runRevenueForecastTests();
+  await runIntelligenceAdditionsTests();
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

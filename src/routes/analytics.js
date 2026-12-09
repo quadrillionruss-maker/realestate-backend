@@ -56,7 +56,7 @@ router.get('/developer-dna', requirePermission('analytics.developerDna'), async 
 });
 
 // Decision Ledger — override rate, outcome comparison, top override
-// patterns. Same owner-only tier as developer-dna above.
+// patterns. Owner and Sales Director (permissions.js).
 router.get('/decision-ledger', requirePermission('analytics.decisionLedger'), async (req, res, next) => {
   try {
     const result = await decisionLedger.getAnalytics(req.orgId);

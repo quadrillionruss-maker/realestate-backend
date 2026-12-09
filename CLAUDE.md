@@ -27,31 +27,78 @@ with "Cannot find module" — point it at `server.js` instead.
 ```
 server.js                  boot, middleware, mount, listen
 render.yaml                Render blueprint (root dir, PDF engine, webhook URL)
+playwright.config.js       browser specs (staging only — see "Testing and environments")
 src/
   config/env.js            all process.env reads; assertRequired() at boot
   middleware/
-    auth.js                HS256 bearer verification → req.user
-    orgContext.js          req.user → req.orgId; the shared Supabase client
-    errorHandler.js        statusCode-aware; hides 5xx internals in production
-  routes/                  thin HTTP layer, one file per resource
+    auth.js                HS256 bearer verification → req.user (team + workspace lookup, token_version)
+    orgContext.js          req.user → req.orgId; supabaseAdmin (live-filtered) and supabaseRaw
+    rbac.js                requirePermission / assertPermission / can(req, action), own-records helpers
+    errorHandler.js        statusCode-aware; hides 5xx internals in production; files 5xx in the admin feed
+  routes/                  thin HTTP layer, one file per resource; routes/index.js mounts the /api/re set
     auth.js                register / login / google / reset — NOT authenticated
     webhooks.js            Paystack, verified by HMAC — NOT authenticated
     portal.js              the buyer's own view — portal token, not staff token
+    sign.js                buyer e-signature links — document-scoped token, not staff token
+    admin.js               platform-operator dashboard — ADMIN_SECRET bearer, not a staff token
     recycle.js             delete / restore / bin — the only delete path there is
+    …and, behind authenticate → orgContext: ai, analytics, approvals, attendance, audit, brief,
+    campaigns, clientErrors, commissions, community, contractorPayments, customers, dashboard,
+    documents, escrow, financingRequests, group, handover, hardshipRequests, imports, legalCases,
+    logs, payments, projects, promises, push, reports, reservations, salesReps,
+    scheduledMessages, search, settings, tasks, units
   services/                all business logic and provider adapters
-  jobs/daily.js            07:00 brief + 18:05 post-cutoff sweep (Africa/Lagos)
-  templates/               allocation letter, receipt
-  utils/                   escapeHtml, csv, amountInWords
-  test/                    syntax + logic + schema (offline), smoke.js (live)
-migrations/                idempotent SQL files, applied in order
+    access & identity      authService, inviteService, permissions, groupService
+    money                  paystackService, installmentService, paymentEvents, receiptService,
+                           commissionService, jointSaleService, restructureService, rentalService,
+                           vatService, exchangeRateService, reconciliationService, escrowService,
+                           contractorService, constructionService
+    overdue & collections  overdueService, overdueAlerts, escalationService, promiseService,
+                           hardshipService, financingService, legalCaseService, handoverService,
+                           recoveryPlaybookService
+    agents                 dealManager (orchestrator) + collectionsAgent, documentAgent, salesAgent,
+                           financeAgent, marketIntelAgent — all here, there is no src/agents/
+    AI & intelligence      aiBrief, aiAssistantService, aiEvaluationService, forecastService,
+                           defaultRiskService, creditScoreService, behavioralFingerprintService,
+                           contactTimingService, outcomeService, decisionLedgerService,
+                           approvalService, developerDnaService, planRecommendationService,
+                           sentimentService, projectHealthService, projectSummaryService,
+                           projectTimelineService, investorReportService
+    communication          notificationService, messageService, campaignService,
+                           scheduledMessageService, whatsappBotService, pushService, portalService,
+                           portalNotificationService, satisfactionSurveyService, communityService,
+                           referralService
+    documents              documentService, documentStorage, pdfAdapter
+    platform               adminService, auditService, undoService, softDelete, backupService,
+                           brandingService, onboardingService, featureUsageService,
+                           clientErrorService, simpleImportService
+  jobs/daily.js            07:00 brief + agents + reconciliation, 18:05 post-cutoff sweep, hourly
+                           scheduled messages and campaigns (Africa/Lagos)
+  templates/               allocation letter, deed of assignment, demand letter, financing letter,
+                           handover certificate, investor report, power of attorney, receipt,
+                           subscriber agreement
+  utils/                   amountInWords, concurrency (mapWithConcurrency), credentials, csv,
+                           escapeHtml, money (toKobo/toNaira), searchFilter
+  test/                    syntax + logic + schema (offline), smoke.js (live, writes rows)
+migrations/                idempotent SQL files, applied in numeric order
+tests/
+  e2e/                     payment-flow.js, payment-race.js (own staging server), *.spec.js (Playwright)
+  ai-evaluation/           the case list aiEvaluationService runs
+scripts/                   make-token.js, backfill-credit-scores.js
+docs/                      API, ARCHITECTURE, AI_WORKFORCE, DATABASE, PRD, TASKS, VISION, V4_ROADMAP
 frontend/
   config.js                sets window.__API_BASE__
-  vercel.json              security headers; CSP connect-src names the same host as config.js
+  vercel.json              security headers; CSP connect-src names the same hosts as config.js
   index.html               shell: sign-in gate + app
-  realestate.css           the whole design system
+  realestate.css           the whole design system (the portal and the admin page reuse it or ride beside it)
   realestate.js            session, API, router, UI primitives
   screens.js               every screen
   portal.html/.js          the buyer's self-service page
+  admin.html/.js/.css      the platform-operator dashboard
+  sign.html/.js            the buyer's e-signature page
+  offline-queue.js         a Sales Executive's queued writes (pure, unit-tested)
+  service-worker.js        app-shell cache + offline reads (see "Service worker")
+  terms.html, privacy.html, refund-policy.html
 ```
 
 ## Request pipeline
@@ -63,6 +110,8 @@ helmet → cors → rate limit
       → /health         (no auth)
       → /api/auth       (no auth — these are the endpoints you call to get a token)
       → /api/portal     (portal token, aud:'re-portal')
+      → /api/sign       (document-scoped signing token — not a staff token)
+      → /api/admin      (ADMIN_SECRET bearer — not a staff or portal token)
       → /api/re         authenticate → orgContext → routes
       → frontend/       static
       → 404 → errorHandler
@@ -139,6 +188,13 @@ was per-workspace Resend configuration (see "Per-workspace credentials"
 below). What changed is scoped to the two auth-flow senders that used to call
 it: registration's confirmation email and the forgot-password reset email.
 
+**Passwords are at least 9 characters** (`authService.MIN_PASSWORD_LENGTH`,
+checked in `assertValidCredentials`; shorter is a 400), and
+registration requires `accepted_terms: true` — a request without it is
+refused with "You must accept the Terms & Conditions and Privacy Policy".
+Anything that creates a disposable account (see "Testing and environments")
+has to send both.
+
 ## Personal account vs. workspace settings
 
 **Zero overlap, on purpose.** The account button (bottom left of the sidebar,
@@ -188,6 +244,26 @@ instead of team id so two people in one workspace never collide on a
 filename. `POST /auth/me/avatar` is its own rate limiter
 (`avatarLimiter`, per-user like the logo's `logoLimiter` is), not the shared
 credential limiter — an upload is not a login attempt.
+
+## Money
+
+**Naira everywhere that is stored or sent; kobo only as an arithmetic
+device.** Amounts in the database and in every API response are naira.
+Newer money columns are `numeric(14,2)` (escrow, reconciliation, forecast
+snapshots, referrals, legal cases, financing, contractors); the original core
+(`re_installment_plans.total_amount`, `re_installment_schedule.amount_due`,
+`re_payments.amount`, migrations/001) is unconstrained `numeric`. Both hold
+the same thing: naira to two decimals.
+
+Any comparison or sum that decides something — "is this installment covered",
+"how much is outstanding", an overpayment, the schedule adding up to the plan
+total, the overdue figure, the forecast ledger — is done in integer kobo and
+turned back into naira at the edge. Use `src/utils/money.js`
+(`toKobo(naira)` / `toNaira(kobo)`); do not hand-roll `* 100` or compare
+naira floats (`0.1 + 0.2 >= 0.3` is false). `installmentService` builds
+schedules in kobo so a plan always sums to its total to the kobo.
+Kobo integers are never persisted and never returned by the API. A new
+money column should be `numeric(14,2)`.
 
 ## Org scoping
 
@@ -289,6 +365,55 @@ model the API enforces rather than keeping a second copy of the rules by
 hand in `screens.js`. Every one of those is presentation only: the frontend
 hiding a button does not substitute for the server re-checking the same
 permission on the request, which it always does.
+
+## Branch managers and groups
+
+**Multi-branch is one level: a group above its branches.** A group
+(`parent_organizations`, migrations/021) holds several branch workspaces; each
+branch is an ordinary `teams` row whose own id is its `organization_id`, so
+**each branch is self-contained** — every query still filters on that one id
+and nothing about a branch's isolation changed. The parent sees consolidated
+reporting only through the group dashboard (`groupService.js`, keyed by
+`parent_organizations.owner_id` and checked by id, never folded into the
+permission matrix). `re_branch_access_grants` (migrations/093) lets the group
+owner give a specific person read access to a subset of the group's branches
+without making them a member. There is no second level.
+
+**A branch manager is a full team member of exactly one branch**
+(`team_members.role = 'branch_manager'`, migrations/097), invited and accepted
+through `inviteService` like every other role — not a read-only grant. Because
+membership is the isolation, a branch manager has **no cross-branch and no
+organisation-wide access**: no group dashboard, no other branch, no workspace
+settings, provider keys, approvals queue, imports, campaigns or bin.
+
+What a branch manager may do is decided in `permissions.js` and nowhere else:
+
+- a fixed **base** set (`BRANCH_MANAGER_BASE`): read the whole branch book (not
+  narrowed to own records), the branch's money figures, search, logs, and build
+  the branch's own team;
+- a **whitelist of toggles** (`BRANCH_MANAGER_TOGGLES`) the owner switches per
+  manager, stored as booleans in `team_members.branch_permissions` and
+  edited through `PATCH /settings/team/:id/branch-permissions`: `sales`,
+  `collections` (both on by default), `inventory`, `documents`, `reporting`,
+  `commissions`, `corrections`, `escrow` (off by default). Unknown keys in the
+  stored object are ignored and a non-boolean falls back to the default, so a
+  malformed value can only ever narrow;
+- a **never** set (`BRANCH_MANAGER_NEVER`): every owner-only action, plus
+  settings, group, approvals, the AI assistant, imports, campaigns, the bin,
+  and the workspace-wide intelligence reads (`analytics.decisionLedger`,
+  `ai.feedbackSummary`). Checked at load time — the process refuses to boot if
+  a base action or toggle names one — and asserted in `logic.test.js`.
+
+Routes check `can(req, action)` (`middleware/rbac.js`), which resolves a branch
+manager through base + toggles; every other role is a plain `canAccess` lookup.
+`requirePermission(action)` is the same check as middleware.
+
+**Who invites whom** (`permissions.canInviteRole`): only the owner may appoint a
+`sales_director` or a `branch_manager`. A sales director or a branch manager
+may invite `sales_rep`, `collections` and `documentation` into their own
+workspace. Re-roling or removing an owner, a director or a branch manager is the
+owner's alone (`permissions.memberChangeRefusal`), so nobody can remove the
+person who appointed them.
 
 ## Per-workspace credentials
 
@@ -412,61 +537,144 @@ token never sits in a tab's address bar). Without it every document,
 receipt and escrow-document download fails with "Failed to fetch" — which
 it did, from the day `openRemoteFile` shipped until this host was added.
 Moving to a different Supabase project means updating that entry too.
-`server.js`'s own helmet CSP derives the same origin from `SUPABASE_URL`, so
-it needs no edit.
+`server.js`'s own helmet CSP has the same `connect-src` entry, but it is built
+from `SUPABASE_URL` at boot (`new URL(env.supabase.url).origin`), so it follows the
+environment by itself. **`frontend/vercel.json` does not** — it is a static file
+with the production project's origin written into it; changing the Supabase
+project means editing it by hand (and `PRODUCTION_API` in `frontend/config.js`
+if the API host moved). A project change that misses it breaks every document,
+receipt and escrow download with "Failed to fetch".
 
 ## Before first use
 
-1. Run every file in `migrations/`, in numeric order, in the Supabase SQL
+1. Run every file in `migrations/`, **in numeric order**, in the Supabase SQL
    editor — `001_phase1_schema.sql` through the highest-numbered file present
-   (`020_commission_rate_snapshot.sql` as of this writing). `001` is self-contained — it creates
-   the identity tables (`users`, `teams`, `team_members`) as well as the
-   domain ones, so an empty project is all it needs. Every migration is
-   idempotent, so re-running the whole set after a change is safe and is how
-   you pick up a new Grants block.
+   (`099_server_errors.sql` as of this writing). Order matters: later files
+   alter constraints and functions earlier ones created. `001` is
+   self-contained — it creates the identity tables (`users`, `teams`,
+   `team_members`) as well as the domain ones, so an empty project is all it
+   needs. Every migration is idempotent and registers itself in
+   `schema_migrations` (migrations/082, read by the admin Health tab), so
+   re-running the whole set after a change is safe and is how you pick up a new
+   Grants block.
+
+   **Render deploys code, not schema. Apply new migrations to production by
+   hand, before deploying the code that needs them.** Migrations
+   **094 – 099** are in that position and must be applied to production
+   manually, in order, first:
+
+   | | adds | code that needs it |
+   |---|---|---|
+   | `094_payment_record_lock` | `re_record_manual_payment` | manual payments (falls back to the unlocked path until applied) |
+   | `095_unit_block` | `re_units.block` | the units import (`POST /units/import` writes `block`) |
+   | `096_escrow_tracking` | three escrow tables and triggers | the Escrow screens and API |
+   | `097_branch_manager_role` | `branch_manager` role + `branch_permissions` | inviting and running branch managers |
+   | `098_forecast_snapshots` | `re_forecast_snapshots` | forecast snapshots and the accuracy view |
+   | `099_server_errors` | allows `app = 'server'` in `re_client_errors` | server errors in the admin feed (refused and swallowed until applied) |
 
    If the API returns `42501: permission denied for table re_projects`, the
    tables exist but `service_role` holds no privileges on them — re-run the
    whole set. See the Grants section in `docs/DATABASE.md`.
 
 2. Open the app and **create an account** — you are signed in immediately and
-   land on the dashboard. See "Sign-up and sign-in" below for why there is no
+   land on the dashboard. See "Sign-up and sign-in" for why there is no
    confirmation email to click.
 
 `npm run token -- <uuid> <email>` still exists. It is a debugging tool now
 rather than the way in — useful for the smoke test, or for signing in as a
 user created directly in SQL.
 
-## Testing
+## Testing and environments
 
 ```bash
 npm test                # syntax + logic + schema; no network, no database
-npm run test:schema     # migrations against a real in-process Postgres
-RE_SMOKE_TOKEN=<jwt> npm run smoke                      # defaults to localhost:4000/api
+npm run test:schema     # migrations against a real in-process Postgres (PGlite)
+npm run e2e             # payment flow in a real browser, against STAGING (own server)
+npm run e2e:race        # two concurrent payments on one reservation, against STAGING
+npm run test:e2e        # Playwright specs (sign-in, onboarding) against a running staging server
+RE_SMOKE_TOKEN=<jwt> npm run smoke      # live acceptance sequence; localhost:4000/api by default
 ```
+
+**The local `.env` points at PRODUCTION.** `SUPABASE_URL` there is the
+production Supabase project, even with `NODE_ENV=development`. Anything that
+writes — `npm run smoke`, a disposable account, a browser test, a script that
+inserts rows — lands in real customers' data. **Never run a data-writing test
+against it.** Use staging.
+
+**Staging.** A separate Supabase project (`archta-staging`) whose credentials
+are in `.env.staging` (git-ignored; do not copy any secret between it and
+`.env`, and do not print its values). Apply every new migration to staging
+before production. Start a server on it with the port and the cron set
+explicitly:
+
+```bash
+PORT=4001 RE_DISABLE_CRON=true DOTENV_CONFIG_PATH=.env.staging node -r dotenv/config server.js
+```
+
+- `PORT=4001` because the everyday dev server is on 4000 and its `.env` is
+  production; `.env.staging`'s own `PORT` must not be trusted.
+- `RE_DISABLE_CRON=true` because `.env.staging` leaves it empty, and a staging
+  server would otherwise schedule the 07:00 / 18:05 / hourly jobs.
+- Values already in the environment win: the later `dotenv.config()` in
+  `config/env.js` does not override them, which is what makes the line above work.
+- Staging has no platform `PAYSTACK_SECRET_KEY` or `OPENAI_API_KEY`, so the
+  Paystack reconciliation (scheduled or manual) has nothing to talk to unless a
+  workspace saves its own key, and the brief runs rule-based.
+
+`npm run e2e` and `npm run e2e:race` start their **own** server on 4001 with a
+one-off `ADMIN_SECRET` (never written to a file), refuse to run if the URL is
+the production project, if `.env.staging` is missing or if 4001 is taken, and
+always tear down. `e2e:race` needs migrations/094 on staging. Playwright specs
+use `tests/e2e/fixtures.js`, which keeps the page on the staging server and
+fails the test if anything reaches :4000 or the production host.
+
+**The disposable-account pattern** (for any test that needs a signed-in user):
+
+1. Register `<tag>-<timestamp>-<hex>@example.com` with `POST /api/auth/register`
+   (`accepted_terms: true`, password ≥ 9 chars — no confirmation step exists).
+   For roles, `POST /api/re/settings/team` to make a team, then
+   `POST /api/re/settings/team/invite` per role; an invitee who already has an
+   account joins immediately.
+2. Seed through the API, or straight into staging with the service client for
+   tables the API cannot fill (the decision ledger, AI feedback).
+3. **Tear down in the same session**, even if a step failed. Start the staging
+   server with a temporary `ADMIN_SECRET` (at least 32 characters, in that
+   process only — never in a file), then `DELETE /api/admin/users/:id` for each
+   account. Delete non-owner members **first and the owner last**: deleting the
+   last active member of a workspace wipes the whole workspace
+   (`admin_wipe_organization`), which is what you want for the data. Then check
+   that no user matching your tag and no team, project or customer rows remain.
+4. A browser that signs in repeatedly spends the global limiter (600 requests /
+   15 minutes per IP, 429 "Too many requests") quickly — reuse one signed-in
+   session across viewports instead of logging in per page.
 
 `npm run smoke` **refuses to run against a non-localhost URL** unless
 `RE_SMOKE_CONFIRM` names the host *and* today's date, as `<host>:<YYYY-MM-DD>`.
 It writes real rows — a project, five units, two buyers, a reservation and a
-₦3.75m payment — and pointed at production those land in a developer's actual
-inventory and their actual collected-this-month figure. The date is part of
-the value, not just the host, so a confirmation left exported in a shell
-profile goes stale on its own instead of silently authorizing every run from
-then on.
+₦3.75m payment — so it belongs on staging, and pointed at production those land
+in a developer's actual inventory and collected-this-month figure. The date is
+part of the value so a confirmation left in a shell profile goes stale on its
+own.
 
 `test:schema` runs the migrations against PGlite — Postgres compiled to WASM,
 so constraints, triggers and RLS are real — applies them twice to prove
 idempotency, then asserts every column the application SELECTs by name exists,
 and that the database itself refuses a double allocation, a replayed Paystack
 reference, a second commission accrual for one payment, a second open promise
-on one installment, and a second receipt for one payment.
+on one installment, a second receipt for one payment, an escrow over-release and
+the other rules listed under "Rules the database enforces". **A new migration
+file must be added to both file lists in `src/test/schema.test.js`.**
 
 `npm test` covers what must not silently break: schedules summing to the exact
 plan total in kobo, month-end clamping (31 Jan → 28 Feb), timezone
 independence, `REINST-` references round-tripping through a UUID, HTML
 escaping in generated documents, amounts in words rounding in kobo, CSV
 quoting and BOM handling, Nigerian phone normalization, escalation thresholds,
-and the rule-based brief.
+the rule-based brief, the permission matrix (including that a branch manager's
+toggles can never reach an owner-only or workspace-wide action), the payment
+balance rules, the forecast and its exclusions, platform-key reconciliation
+scoping and task idempotency, and the server-error feed's dedupe and no-throw
+guarantees.
 
 `npm run smoke` runs the acceptance sequence against a live server: project →
 5 units → 2 customers → reservation with a 12-month plan → **second
@@ -530,16 +738,11 @@ for a human, never carries row data), not the raw error object. This is why
 err)` — the pattern is deliberate, not incidental, and worth matching in new
 code that logs a caught driver error.
 
-**Known gap: a server-side 5xx has no path into the admin dashboard's error
-view.** `re_client_errors` (`clientErrorService.js`, read by `routes/admin.js`)
-is populated only by the *frontend* reporting a caught exception in itself
-(`POST /client-errors`) — a raw backend 500, logged by `errorHandler.js` via
-`console.error`, only ever reaches Render's log stream. Someone watching the
-admin dashboard's error feed during a real backend incident sees nothing,
-not because nothing happened but because that feed was never wired to catch
-it. Not fixed here — flagging it the way "There is currently no automated
-path that honours a buyer's request to be forgotten" is flagged above: a
-known, open gap, not a solved problem.
+**A server-side 5xx now reaches the admin dashboard's error view** (see
+"Intelligence — who owns what"): `errorHandler.js` files it into
+`re_client_errors` as `app = 'server'`, with the message only — never a raw
+driver error or row data. Requires migrations/099; until it is applied the feed
+stays as it was and Render's log stream remains the only record.
 
 ## Due dates are 18:00 Africa/Lagos
 
@@ -558,20 +761,44 @@ looking at the screen at 7pm is told the money is still coming.
 Buyer-facing wording comes from `describeDue()` ("30 Jul 2026 by 6pm"), so
 nobody is held to a cutoff they were never told.
 
-## Seven rules the database enforces, not the code
+**Known gap — the buyer portal does not use `describeDue()`.** `portalService`
+and `portal.js` show due dates as bare dates, without "by 6pm". A buyer reading
+the portal is therefore not told the cutoff the system applies; the emails and
+SMS that go through `describeDue()` are. Not fixed — flagged.
 
-Unique partial indexes in `migrations/001`, `003`, `004` and `007`, because the
-application must not be the only thing standing between a developer and these:
+## Rules the database enforces, not the code
 
-- one live reservation per unit (double allocation)
-- one payment per Paystack reference (webhook replay)
-- one commission accrual per payment (paying a rep twice)
-- one open promise per installment (a promise stack instead of a latest word)
-- one receipt per payment (two receipts for one ₦5m transfer)
-- one allocation letter per reservation (three letters for one unit, disagreeing)
-- one **active** plan per reservation (two schedules counting the same debt)
-- one reallocation per overpaid payment (`migrations/007`) — the same credit
-  spent onto two different installments by two concurrent clicks
+Unique partial indexes, a function and triggers, because the application must
+not be the only thing standing between a developer and these. Eleven, in
+the order they were added:
+
+1. **one live reservation per unit** (double allocation) — `001`, `005`
+2. **one payment per Paystack reference** (webhook replay) — `001`, `005`
+3. **one commission accrual per payment** (paying a rep twice) — `005`
+4. **one open promise per installment** (a promise stack instead of a latest word) — `003`
+5. **one receipt per payment** (two receipts for one ₦5m transfer) — `003`, `043`
+6. **one allocation letter per reservation** (three letters, disagreeing) — `004`, `043`
+7. **one active plan per reservation** (two schedules counting the same debt) — `005`
+8. **one reallocation per overpaid payment** — `007`: the same credit spent onto
+   two installments by two concurrent clicks
+9. **one payment per idempotency key** — `087`
+10. **manual payments never exceed the plan balance, under a per-reservation lock** — `094`
+    (`re_record_manual_payment`; see Payments)
+11. **escrow releases never sum past the amount held** — `096` (trigger; see
+    Escrow tracking, which also lists the other escrow invariants)
+
+The same family, smaller: one approved and one pending hardship request per
+reservation (`030`), one active legal case per reservation (`033`), one handover
+checklist per reservation (`035`), one joint-sale record per reservation (`059`),
+one open AI task per title (`013`), one forecast snapshot per workspace +
+project + period + day (`098`).
+
+**Every unique index here carries `deleted_at is null`** (migrations/005).
+Without it a soft-deleted reservation would block its unit forever, and a
+deleted allocation letter would make a replacement impossible. `npm run
+test:schema` asserts both that double allocation is still refused and that a
+soft-deleted reservation releases the unit — that pair is the regression to
+watch if the predicate is ever touched.
 
 An overpayment (`re_payments.overpayment`, `migrations/004`) is real money
 already recorded, not yet assigned. Moving it onto a different installment
@@ -582,15 +809,8 @@ pay the rep twice on the same transfer, and so every "total paid" sum
 excludes it rather than counting that money a second time.
 
 Regenerating any document is still fine — it rewrites the same row and the same
-storage path. What that rule forbids is a second row, i.e. a second letter with
+storage path. What rule 6 forbids is a second row, i.e. a second letter with
 its own reference number.
-
-**Every one of these indexes carries `deleted_at is null`** (migrations/005).
-Without it a soft-deleted reservation would block its unit forever, and a
-deleted allocation letter would make a replacement impossible. `npm run
-test:schema` asserts both that double allocation is still refused and that a
-soft-deleted reservation releases the unit — that pair is the regression to
-watch if the predicate is ever touched.
 
 ## Renegotiating a plan
 
@@ -683,6 +903,124 @@ balance, the dashboard and reports — filters `voided_at is null`. The
 stays visible there, dimmed, next to the correction, because a complete record
 is the point.
 
+**Manual payments are recorded under a per-reservation lock
+(migrations/094).** `POST /payments/:scheduleId/record` calls the database
+function `re_record_manual_payment`, which takes `pg_advisory_xact_lock` keyed
+on the **reservation**, computes the balance, checks the amount and inserts —
+one call, one transaction. It has to be one call: supabase-js talks to
+PostgREST, where each call is its own transaction, so a lock taken in one is
+gone before the next runs, and two concurrent requests used to both pass a
+check-then-insert (two ₦1.5m entries against a ₦2m balance). The lock is a
+database lock because the API runs as several processes.
+
+The over-balance check is against **what the buyer still owes on the whole plan**
+(every non-waived installment's `amount_due` minus its live payments, floored at
+zero per installment) — not against the one installment. So overpaying an
+installment is allowed up to the plan balance and the excess is recorded as
+`overpayment` for reallocation, and a payment onto an installment that is
+already fully paid is accepted as an overpayment while the plan still has
+balance. The refusals, both a 400 with `code: 'BALANCE_EXCEEDED'`:
+"Amount exceeds outstanding balance of ₦X" (X in naira, two decimals) and, when
+the plan's balance is exactly zero, "This installment is already fully paid."
+The buyer screens show the Record button of a fully covered installment
+disabled (dimmed, no pointer events, tooltip on the wrapper) rather than
+hidden — inside the folded "paid installments" list, once expanded.
+
+**The Paystack webhook does NOT use the lock.** `handleRealEstateCharge`
+records the payment Paystack already settled, keyed by its unique reference
+(`uniq_re_payments_paystack_reference`); the money has moved, so refusing it for
+exceeding a balance would lose a real payment. Replays are the database's job.
+Until migrations/094 is applied, `recordManualPayment` falls back to the old
+unlocked check-then-insert path (`isMissingFunction`), so nothing breaks — the
+race just returns.
+
+## Units
+
+`re_units.block` (migrations/095) is optional free text — "Block C" in
+"Block C, Unit 12". It is descriptive only: `unit_number` stays the unit's
+identifier within its project, and `block` carries no index or uniqueness rule.
+The units import wizard maps a `block` column to it.
+
+## Escrow tracking (migrations/096)
+
+**Tracking only. Archta never receives, holds, transfers or controls funds.**
+It records money a buyer paid into a third party's custody (a lawyer, a
+solicitor, another custodian) and the releases the custodian later made.
+Nothing in `escrowService.js` or the migration touches Paystack or a bank, and
+`frontend/terms.html` states that Archta is not an escrow provider — that has
+to stay true, so any change here that moves, instructs or confirms movement of
+money is out of scope by definition.
+
+Three tables, all `numeric(14,2)`, all soft-deletable and cascaded explicitly in
+`softDelete.js` (reservation → holding → releases and documents):
+`re_escrow_holdings` (one custodian holding, always against a reservation),
+`re_escrow_releases` (partial releases are several rows) and
+`re_escrow_documents` (custodian confirmations and proofs of release, stored in
+the private `re-documents` bucket through `documentStorage.uploadPrivateMedia`;
+a link table, so they never appear on the Documents screen).
+
+**Triggers enforce the rules, not the code** (the escrow release cap is one of
+the database-enforced rules below): live releases never sum past `amount_held`;
+`amount_held` cannot be lowered below what has been released; a holding's
+`status` and `released_total` are *derived* by trigger from its releases
+(whatever a caller writes is overwritten); a release's facts are immutable; the
+holding's reservation belongs to the same organization. The release trigger
+takes a row lock on the parent holding, so two simultaneous releases serialize.
+
+**Releases are void-only**, the same rule `re_payments` follows: a mistaken
+release is voided with a reason, one-way, never edited or deleted.
+
+**Permissions.** `escrow.read` is every role, each narrowed — a Sales Executive
+sees holdings on their own reservations (`salesRepIdsFor`), Documentation sees
+every naira figure as `null` and is refused the custodian's files (which carry
+amounts) via `financial.view`. `escrow.manage` (record, edit, release, void,
+upload) is owner and sales director, and a branch manager only with the
+`escrow` toggle. Screens: `#/escrow` (sidebar, `R.screens.escrow`), an escrow
+summary in the buyer drawer, and "Held in escrow" markers on payment rows.
+
+## CSV import wizard
+
+Four steps in one modal — **Upload → Map columns → Validate → Import**
+(`screens.js`, styles under `.wz-*`) — for buyers and for units.
+The browser previews and validates first, but none of that is trusted:
+`POST /api/re/customers/import` and `POST /api/re/units/import` (both
+`imports.write`, rate-limited) re-validate every row through
+`simpleImportService.js` and skip a bad row with a reason instead of failing
+the batch. It is pure (no database, no Express; paging helpers take the query as
+a function) so `logic.test.js` ("CSV import wizard") tests the rules directly.
+Limits: 5,000 rows, Nigerian phone numbers normalised to `234` + 10 digits, the
+unit `block` column mapped to `re_units.block`.
+
+It is the **simple, contact-list import**. The older Import CSV
+(`routes/imports.js`, mounted at `/api/re/imports`) is the full-history one —
+buyer + unit + plan + amount paid to date — and is unchanged; the two coexist.
+The wizard creates buyers and units only — no payments. `routes/imports.js`
+deliberately does not call `paymentEvents.onPaymentRecorded` for the reason given
+under Payments (no receipt emails for last year's money).
+
+## Mobile
+
+All in `realestate.css` / `realestate.js` / `index.html`.
+
+- **Drawer, ≤ 820px.** The sidebar becomes a slide-in drawer over the content
+  (`.sidebar.is-open`, a scrim, `openSidebar()` / `closeSidebar()`); the
+  hamburger (`#btn-menu`) shows, the date line hides, grids collapse to one
+  column, the page goes full-width, and form controls get touch sizing.
+  Closed by the scrim, the × in the drawer, Escape, or navigating anywhere.
+- **Bottom nav, ≤ 640px.** Five items — Dashboard, Buyers, At Risk, Payments,
+  Tasks — fixed above the safe-area inset. Everything else (Reports, Settings,
+  Units, Intelligence…) lives only in the drawer, so the hamburger stays. It is
+  app navigation: `syncBottomNav()` shows it only while the signed-in shell is
+  visible and never on an auth route. Content padding and toasts clear it.
+- **Bell.** `#btn-notifications` is an inline-SVG outlined bell (never an emoji)
+  with an unread badge; its dropdown is 320px wide, capped at the viewport minus
+  24px. On a phone, focusing the search field hides the rest of the top bar
+  (date line, bell, sign out) so search can use the whole width. The buyer
+  portal has its own copy of the bell (`portal.html` / `portal.js`), also SVG.
+- **Chat button.** The Archta Intelligence bubble is fixed bottom-right and, at
+  ≤ 640px, sits above the bottom nav; the chat panel becomes a bottom sheet
+  (72vh, full width).
+
 ## V2 — what this product actually is now
 
 This used to be a single-AI-worker v1 (the daily brief, plus drafted
@@ -738,6 +1076,71 @@ Still true, and still the whole point: **every AI output a human can act on
 remains a proposal, never an autonomous decision.** What changed since v1 is
 how much of the operation now has an agent proposing something at all, not
 who gets to say yes.
+
+## Intelligence — who owns what
+
+`#/intelligence` (`R.screens.intelligence`) is one screen, three kinds of read.
+Top to bottom: the **revenue forecast** (see "Predictive revenue intelligence"
+below; `forecast.read`), then two workspace-wide sections shown **only to the
+owner and sales director**, each requested only when the role holds its
+permission (the server re-checks): **Recommendations: followed or overridden**
+(`GET /analytics/decision-ledger`, `analytics.decisionLedger`) and **How Archta
+Intelligence answers were rated** (`GET /ai/feedback/summary`,
+`ai.feedbackSummary`). A Sales Executive sees the forecast for their own book and
+neither section; Collections and Documentation see none of the screen's
+content. Both sections have an empty state below `outcomeService.MIN_SAMPLE_SIZE`
+(5) rather than a rate computed from almost nothing.
+
+| Service | Owns |
+|---|---|
+| `forecastService` | the revenue forecast, scenarios, snapshots, accuracy; also the owner-only AI sales forecast on Reports |
+| `defaultRiskService` | a 0–100 default-risk score per *reservation* (higher = riskier), recomputed after each payment |
+| `creditScoreService` | a 0–100 credit score per *buyer* (higher = safer): payment consistency, promise reliability, response, and so on; feeds the forecast's per-buyer probability |
+| `behavioralFingerprintService` | a per-buyer behaviour profile from existing data; null below a minimum sample |
+| `outcomeService` | `re_action_outcomes` — what happened after each action (paid within 24h/7d/30d, no response); `MIN_SAMPLE_SIZE`, `NO_RESPONSE_WINDOW_DAYS` |
+| `decisionLedgerService` | `re_decision_ledger` (migrations/089) — each recommendation compared with what a human did, closed in place when an outcome follows; override rate and how overrides performed |
+| `approvalService` | `re_approval_requests` (migrations/092) — one queue of the sensitive, role-gated decisions; it records, it never decides (hardship, financing, restructure and bulk-waive services still own the real state change) |
+| `reconciliationService` | Archta's payment ledger against Paystack's transaction list, or an uploaded bank statement CSV (migrations/091) |
+| `aiEvaluationService` | does Archta Intelligence answer *correctly*: runs `tests/ai-evaluation/cases.js` against a synthetic sentinel workspace, from the admin dashboard |
+
+**Instrumentation never throws.** `outcomeService`, `decisionLedgerService` and
+`approvalService` sit beside real business actions; a lost row must not turn a
+recorded payment into a failed request.
+
+**Reconciliation runs daily as well as on demand.** `jobs/daily.js` calls
+`reconciliationService.runScheduledForOrg` in each workspace's turn of the 07:00
+job — the same Paystack reconciliation as Reports → Reconciliation, over the last
+7 **complete** days (ending yesterday, Lagos, so a payment whose webhook is still
+in flight is never called unrecorded), for any workspace with a Paystack key,
+its own or the platform's; a workspace with neither is skipped silently.
+Bank-statement uploads stay manual. Each mismatch becomes one `source: 'ai'` task
+(amount mismatch / "not recorded in Archta" / "not found at Paystack", titled by
+the Paystack reference), and the same mismatch is **never filed twice**: the
+windows of consecutive days overlap, so a task with that title in *any* status —
+a done or dismissed one too — blocks a new one. At most 25 are filed per
+workspace per run; the rest follow on later mornings. A failure is caught per
+workspace and never stops the rest of the job. It only proposes — it never
+changes a payment.
+
+**Platform-key scoping (a security fix).** With the *platform's* Paystack key the
+transaction list is every workspace's, so each workspace's reconciliation
+keeps only transactions that are its own recorded payments or name one of its
+own installment schedules (`reconciliationService.filterToOrg`). Without it,
+every other workspace's payments read as "Paystack has a payment Archta never
+recorded" — a cross-tenant leak once turned into tasks. A workspace with its
+*own* key is not scoped: everything on its account is its own, so its unmatched
+transactions are legitimate. Both cases are tested.
+
+**Server errors reach the admin error feed.** `errorHandler.js` files every 5xx
+into `re_client_errors` (the table the admin dashboard reads) as `app = 'server'`
+(migrations/099), through `clientErrorService.reportServerError`. Stored: the
+status and `err.message` (emails and long digit runs masked), the matched route
+*pattern* (`POST /api/re/payments/:paymentId/record`), organisation and user ids
+— never the stack, a driver's `details`/`hint`, or the raw URL. It is
+fire-and-forget and never throws. Identical (route, message) errors are written
+once per 10 minutes, and across all errors at most 30 rows per 10 minutes, both
+in memory per instance, so a failing route cannot flood the table. Until 099 is
+applied the insert is refused and swallowed.
 
 ## Predictive revenue intelligence
 
@@ -827,6 +1230,18 @@ on each cache miss (30s per org, in-process, so per instance); that scales with
 payment count. Nothing is calibrated against outcomes yet. Escrow funds are not
 excluded from expected collections (escrow, migration 096, is untouched).
 
+## Service worker
+
+`frontend/service-worker.js` caches the app shell (HTML, CSS, JS) **cache-first**
+for offline use and a Sales Executive's own data (buyers, reservations, units)
+network-first, falling back to cache. Everything else passes straight through.
+Because the shell is cache-first, **a deployed fix is invisible to anyone with
+the old cache until the version changes**: bump `SHELL_CACHE` in the same change
+as *any* edit to application JavaScript or CSS (`realestate.js`, `screens.js`,
+`realestate.css`, `portal.*`, the HTML shells). The current value is
+**`archta-shell-v8`**; `DATA_CACHE` (`archta-data-v1`) changes only if the
+cached data shapes do. Old caches are deleted on activate.
+
 ## Frontend gotchas that have already bitten once
 
 **`[hidden]` needs the `!important` rule at the top of the stylesheet.** The
@@ -853,17 +1268,107 @@ popup blockers drop `window.open` when the call is an `await` away from the tap
 
 ## Design
 
-Black and gold: near-black paper (`#090909`), one champagne-gold accent
-(`#c9a45c`), warm white text. A private bank's terminal rather than a SaaS
-dashboard — the product holds other people's money and is buying trust, so
-restraint is the design.
+A light page with one dark column: warm limestone paper, a deep-navy sidebar,
+and one teal accent — a records office rather than a SaaS dashboard. The product
+holds other people's money and is buying trust, so restraint is the design. All
+tokens are in `frontend/realestate.css` §1 (`:root`):
 
-Colour carries state and nothing else: **gold** for what the AI wrote and the
-one primary action per screen, **moss** for money in, **clay** for what is
-late, dim for everything merely true. Editorial serif for prose (the brief, the
-greeting), tabular monospace for every figure so a column of Naira lines up on
-the comma.
+| token | value | role |
+|---|---|---|
+| `--bg` / `--bg-2` / `--bg-3` | `#EEEAE2` / `#E7E2D8` / `#DFDACD` | the page, warm limestone (deliberately not cream) |
+| `--panel` / `--panel-2` / `--panel-3` | `#FBF9F4` / `#F2EFE7` / `#E9E4D8` | cards and raised surfaces |
+| `--text` / `--text-dim` / `--text-faint` | `#1D1B17` / `#4A463D` / `#8B8577` | type |
+| `--line` / `--line-strong` | `#DFDACB` / `#CBC4B0` | rules |
+| `--accent` / `--accent-2` | `#1E4F63` / `#163B4B` | **the one working accent** — deep, desaturated cyanotype teal; primary buttons, links, active states |
+| `--accent-soft` / `--accent-faint` | `#E4EEF1` / `#EFF5F6` | accent washes (info notices, the current row) |
+| `--sidebar-bg` / `--sidebar-active-bg` | `#0B1F2E` / `#1A4A63` | the one dark surface: sidebar and the sign-in gate's brand panel (deep navy, matched to `sup.png`) |
+| `--moss` / `--danger` / `--warn` | `#2F6B45` / `#B23A24` / `#96631C` | money in or healthy / late or destructive / caution (each with a `-soft` wash) |
+| `--gold` / `--gold-deep` | `#C9A45C` / `#8A6526` | survives as exactly two things: the ◆ mark and the daily brief card's stamp — never a background wash |
 
-No glassmorphism, no gradients stacked on gradients, no neon, no floating
-robot. The buyer portal shares the palette and typography so it is recognisably
-the same company, and shares nothing else.
+Type has three faces, each with one job: **Archivo Black** (`--display`) for
+page titles and headline moments only, **Public Sans** (`--sans`) for everything
+else, **IBM Plex Mono** (`--mono`) for every figure so a column of naira lines
+up on the comma. Radii are small and architectural.
+
+Colour carries state and nothing else: **moss** for money in, **clay** (the
+`.clay` / `tone: 'clay'` classes, rendered with `--danger`) for what is late,
+dim for everything merely true. Naming debt to flag: the `tone: 'gold'` /
+`.stat-value.gold` class now renders the **teal accent**, not gold — it is the
+old name for "the highlighted figure". The sidebar scrim still uses an indigo
+tint left over from the previous palette.
+
+No glassmorphism, no stacked gradients, no neon, no floating robot. The buyer
+portal links the same stylesheet, so it is recognisably the same company.
+
+## Product decisions
+
+Recorded so they are not relitigated by accident:
+
+- **Escrow is tracking only.** Archta never receives, holds, transfers or
+  controls funds; it records a custodian's holding and releases. `terms.html`
+  says Archta is not an escrow provider and the product must keep that true.
+- **Multi-branch is one level: a group above its branches.** Each branch is a
+  self-contained workspace; the parent sees consolidated reporting by
+  permission, never by merging the branches' data.
+- **Branch managers are a full team invite with branch-scoped permissions the
+  owner configures** (base set + whitelisted toggles). They get no cross-branch
+  and no organisation-wide access, and no toggle can grant it.
+- **Forecasts never present an outstanding balance as guaranteed income, and
+  show no confidence figure when data is insufficient** — below the data floor
+  (10 buyers with 3+ completed months) the screen says "Based on contractual
+  schedule only", best = worst = base, and no recovery is estimated.
+- **Every AI output a human can act on is a proposal**, never an autonomous
+  decision (see V2).
+
+## Known gaps
+
+Open, flagged, not solved — keep this list accurate in both directions (add what
+is found, remove what is fixed):
+
+- **Scheduling Agent is not built.** `docs/AI_WORKFORCE.md` lists it; there is no
+  `schedulingAgent.js`.
+- **Self-service password reset is off and email verification is removed**
+  because the Resend account is sandboxed to deliver only to its owner until a
+  domain is verified. See "Sign-up and sign-in" for how to restore reset.
+- **No NDPA erasure path.** A buyer's request to be forgotten needs a manual hard
+  delete outside the application.
+- **No privacy notice or consent in the buyer portal.**
+- **Portal due dates lack the 6pm wording** (`describeDue()` is not used there).
+- **The buyer-portal gaps batch and the security audit are pending.**
+- **Funds held in escrow are not yet excluded from expected collections** in the
+  revenue forecast.
+- **Forecast constants are estimates**, not yet tuned to real data (the accuracy
+  view exists so they can be).
+- **The server-error feed dedupes in memory, per instance**, so it resets on a
+  restart and each instance of a multi-instance deploy writes its own first row.
+- **Scheduled reconciliation calls Paystack once per workspace per morning**,
+  and persists a run row each time (so the 50-row runs list on Reports fills with
+  scheduled runs). A shared platform account makes that one account called
+  N times.
+
+## Before building any feature
+
+1. **Read the services that already own the area first** — the Layout and the
+   Intelligence table above say which. Most features here are an extension of an
+   existing service, a new route on an existing router, or a new section on an
+   existing screen; a parallel service is how this codebase would end up with
+   two definitions of "overdue".
+2. **Extend, do not duplicate.** Reuse the shared definitions (`overdueService`
+   for what is overdue, `money.js` for kobo, `permissions.js` for who may do
+   what, `mapWithConcurrency` for per-org loops, `uniq_re_tasks_open_ai_title`
+   for filing a task once).
+3. **Report what exists before coding**: say what you found, what you will
+   extend, and what a migration is needed for — and use the next free migration
+   number only when a schema change is genuinely required.
+4. Test on staging; never against the production-backed `.env`.
+
+## Maintaining this file
+
+**Any change to behaviour, schema or environment updates CLAUDE.md in the same
+change.** That means a new or altered route, permission, role, migration,
+environment variable, scheduled job, deploy step or test command; a decision
+reversed; a known gap closed or discovered. Where this file and the code
+disagree, the code wins — and the file gets fixed, not left. When you add a
+migration, update "Before first use" and the migration lists in
+`src/test/schema.test.js`; when you change frontend JavaScript or CSS, bump
+`SHELL_CACHE` and update the value recorded under "Service worker".

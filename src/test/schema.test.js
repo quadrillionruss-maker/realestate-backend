@@ -47,7 +47,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -95,7 +95,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -2516,7 +2516,38 @@ function check(name, cond, detail) {
   try {
     await q(`insert into re_client_errors (app, message) values ('not_a_real_app','x')`);
   } catch (err) { badAppRefused = /check/i.test(err.message); }
-  check('re_client_errors.app is limited to the three known frontends', badAppRefused);
+  check('re_client_errors.app is limited to the known sources (three frontends and the server)', badAppRefused);
+
+  // 099 — server-side 5xx errors share the table, tagged app = 'server', and
+  // exactly the row clientErrorService.reportServerError writes (message only,
+  // no stack, no user agent) must be accepted.
+  let serverRowAccepted = false;
+  try {
+    await q(`insert into re_client_errors (organization_id, user_id, app, message, stack, screen, url, user_agent)
+             values ($1, null, 'server', '500: boom', null, 'POST /api/re/payments/:paymentId/record', '/api/re/payments/:paymentId/record', null)`, [userId]);
+    serverRowAccepted = true;
+  } catch (err) { serverRowAccepted = false; }
+  check('099: re_client_errors accepts a server-side row (app = server)', serverRowAccepted);
+
+  const [{ n: serverErrLedger }] = await q(`select count(*)::int as n from schema_migrations where filename = '099_server_errors.sql'`);
+  check('099: applied twice, it is registered in the migrations ledger exactly once', serverErrLedger === 1, String(serverErrLedger));
+
+  // Columns the scheduled reconciliation, feedback read-back and at-risk
+  // changes select or insert by name.
+  const reconPlanCols = await colsOf('re_installment_plans');
+  check('re_installment_plans has reservation_id (reconciliation tasks reach the reservation via payment → schedule → plan)', reconPlanCols.includes('reservation_id'));
+  const feedbackCols = await colsOf('re_ai_feedback');
+  check('re_ai_feedback has the columns getFeedbackSummary selects',
+    ['id', 'organization_id', 'conversation_id', 'question', 'answer', 'feedback', 'created_at'].every((c) => feedbackCols.includes(c)));
+  const convCols = await colsOf('re_ai_conversations');
+  check('re_ai_conversations has question_category (the embed behind ratings by answer type)', convCols.includes('question_category'));
+  const [{ n: feedbackFks }] = await q(
+    `select count(*)::int as n from information_schema.table_constraints tc
+       join information_schema.key_column_usage kcu on kcu.constraint_name = tc.constraint_name
+       join information_schema.constraint_column_usage ccu on ccu.constraint_name = tc.constraint_name
+      where tc.constraint_type = 'FOREIGN KEY' and tc.table_name = 're_ai_feedback' and kcu.column_name = 'conversation_id'
+        and ccu.table_name = 're_ai_conversations'`);
+  check('re_ai_feedback → re_ai_conversations is exactly one foreign key, so the PostgREST embed is unambiguous', feedbackFks === 1, String(feedbackFks));
 
   let blankMessageInErrorTableRefused = false;
   try {

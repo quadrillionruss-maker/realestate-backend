@@ -40,6 +40,7 @@ const salesAgent = require('../services/salesAgent');
 const financeAgent = require('../services/financeAgent');
 const marketIntelAgent = require('../services/marketIntelAgent');
 const { takeSnapshotsForOrg: takeForecastSnapshots } = require('../services/forecastService');
+const { runScheduledForOrg: reconcileOrg } = require('../services/reconciliationService');
 
 const SCHEDULE = env.cron.schedule;
 
@@ -252,6 +253,7 @@ async function runDailyJob() {
   let reminded = 0;
   let healthComputed = 0;
   let warningTasksFiled = 0;
+  let reconciliationTasksFiled = 0;
 
   await mapWithConcurrency(orgIds, ORG_CONCURRENCY, async (orgId) => {
     // Alerts first: a rep should hear that their buyer missed a payment even
@@ -334,11 +336,24 @@ async function runDailyJob() {
     await runAgent(orgId, 'sales', () => salesAgent.run(orgId));
     await runAgent(orgId, 'finance', () => financeAgent.runIfDue(orgId));
     await runAgent(orgId, 'market-intel', () => marketIntelAgent.runIfDue(orgId));
+
+    // Paystack reconciliation — the same check as Reports → Reconciliation,
+    // run daily for a workspace that has a Paystack key (its own or the
+    // platform's), filing one task per mismatch (never twice for the same
+    // one — see reconciliationService.runScheduledForOrg). A workspace with no
+    // key is skipped without a word. Last in this org's turn, and fenced: a
+    // Paystack outage or a bad key costs only this step, for this org.
+    try {
+      const rec = await reconcileOrg(orgId);
+      if (!rec.skipped) reconciliationTasksFiled += rec.filed;
+    } catch (err) {
+      console.error(`[re-daily] reconciliation failed for org ${orgId}:`, err.message);
+    }
   });
 
   console.log(`[re-daily] briefed ${succeeded}/${orgIds.length} org(s), ${alerted} alert(s), ${reminded} reminder(s), `
     + `${renewals.filed} renewal flag(s), health computed for ${healthComputed} project(s) `
-    + `(${warningTasksFiled} new warning task(s) filed)`);
+    + `(${warningTasksFiled} new warning task(s) filed), ${reconciliationTasksFiled} reconciliation task(s) filed`);
 
   // SECTION 9 — deliberately AFTER every org's brief above, not alongside
   // the other platform-wide sweeps near the top of this function: an
@@ -357,7 +372,7 @@ async function runDailyJob() {
 
   return {
     flipped, promises, escalations, renewals, expiry, orgs: orgIds.length, succeeded, alerted, reminded,
-    healthComputed, warningTasksFiled,
+    healthComputed, warningTasksFiled, reconciliationTasksFiled,
   };
 }
 

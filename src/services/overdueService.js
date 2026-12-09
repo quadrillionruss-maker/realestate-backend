@@ -222,7 +222,29 @@ function summarizeOverdue(rows, payments, { now = new Date() } = {}) {
   return { count: out.length, kobo, amount: toNaira(kobo), rows: out };
 }
 
+// summarizeOverdue, once per group — the dashboard's at-risk list needs "what
+// does THIS buyer owe past due" and must get the same answer the Overdue tile
+// and the forecast get, not its own gross sum of amount_due. Each row is
+// summarised by the same function against the same live payments, then folded
+// by key, so per-buyer figures add up to the tile's.
+// keyOf(row) -> group key. Returns Map<key, summarizeOverdue result>.
+function summarizeOverdueBy(rows, payments, keyOf, { now = new Date() } = {}) {
+  const groups = new Map();
+  for (const row of rows || []) {
+    const key = keyOf(row);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  const out = new Map();
+  for (const [key, groupRows] of groups) {
+    const ids = new Set(groupRows.map((r) => r.id));
+    out.set(key, summarizeOverdue(groupRows, (payments || []).filter((p) => ids.has(p.schedule_id)), { now }));
+  }
+  return out;
+}
+
 module.exports = {
+  summarizeOverdueBy,
   markOverdue,
   isOpenPastDue,
   isLiveReceivable,

@@ -147,7 +147,7 @@ async function getForCustomer(orgId, customerId) {
   return data || [];
 }
 
-// GET /analytics/decision-ledger (owner only, routes/analytics.js).
+// GET /analytics/decision-ledger (owner and sales director, routes/analytics.js).
 function withSampleGuard(rows, keyFn, computeFn) {
   const groups = new Map();
   for (const row of rows) {
@@ -176,8 +176,16 @@ async function getAnalytics(orgId) {
   // % of every recommendation a human changed. A single top-level figure,
   // not grouped — omitted below MIN_SAMPLE_SIZE rather than a rate computed
   // from almost nothing.
+  // overridden/followed are exact counts: the rate is rounded to 2dp, so a
+  // screen deriving "followed" from it would drift on a large ledger.
+  const overriddenCount = rows.filter((r) => r.was_override).length;
   const overrideRate = rows.length >= MIN_SAMPLE_SIZE
-    ? { rate: round2(rows.filter((r) => r.was_override).length / rows.length), sample_size: rows.length }
+    ? {
+      rate: round2(overriddenCount / rows.length),
+      sample_size: rows.length,
+      overridden: overriddenCount,
+      followed: rows.length - overriddenCount,
+    }
     : null;
 
   // Did overriding actually perform better or worse — only rows with a
@@ -211,6 +219,7 @@ async function getAnalytics(orgId) {
     override_rate: overrideRate,
     outcome_comparison: outcomeComparison,
     top_override_patterns: topOverridePatterns,
+    total_decisions: rows.length,
     min_sample_size: MIN_SAMPLE_SIZE,
   };
 }

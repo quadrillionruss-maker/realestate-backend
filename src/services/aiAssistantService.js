@@ -531,6 +531,75 @@ async function submitFeedback(orgId, userId, { conversationId = null, question, 
   }
 }
 
+// READ-BACK of the votes above — GET /ai/feedback/summary (owner and sales
+// director). Ratings by answer type (the question_category of the linked
+// re_ai_conversations row; a vote on a fallback answer has no conversation,
+// so it is 'uncategorised') plus the most recent low-rated answers.
+//
+// Counts are always exact; a per-type RATE is only returned once that type has
+// MIN_SAMPLE_SIZE votes (outcomeService's own threshold), same rule the other
+// analytics reads follow, so two thumbs-down never read as "0% satisfaction".
+// Pure aggregation is split out (summarizeFeedback) so it is unit-testable.
+const FEEDBACK_SCAN_LIMIT = 5000;
+const RECENT_LOW_RATED = 10;
+
+function summarizeFeedback(rows, { minSample = 5, recentLimit = RECENT_LOW_RATED } = {}) {
+  const list = rows || [];
+  const byType = new Map();
+  for (const row of list) {
+    const conv = Array.isArray(row.re_ai_conversations) ? row.re_ai_conversations[0] : row.re_ai_conversations;
+    const category = (conv && conv.question_category) || 'uncategorised';
+    const entry = byType.get(category) || { category, total: 0, positive: 0, negative: 0 };
+    entry.total += 1;
+    if (row.feedback === 'positive') entry.positive += 1; else entry.negative += 1;
+    byType.set(category, entry);
+  }
+  const rate = (positive, total) => (total >= minSample ? Math.round((positive / total) * 100) / 100 : null);
+  const positive = list.filter((r) => r.feedback === 'positive').length;
+
+  const clip = (text, max) => {
+    const t = String(text || '');
+    return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+  };
+
+  return {
+    total: list.length,
+    positive,
+    negative: list.length - positive,
+    positive_rate: rate(positive, list.length),
+    by_type: [...byType.values()]
+      .map((e) => ({ ...e, positive_rate: rate(e.positive, e.total) }))
+      .sort((a, b) => b.total - a.total),
+    recent_low_rated: list
+      .filter((r) => r.feedback === 'negative')
+      .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+      .slice(0, recentLimit)
+      .map((r) => {
+        const conv = Array.isArray(r.re_ai_conversations) ? r.re_ai_conversations[0] : r.re_ai_conversations;
+        return {
+          id: r.id,
+          category: (conv && conv.question_category) || 'uncategorised',
+          question: clip(r.question, 240),
+          answer: clip(r.answer, 360),
+          created_at: r.created_at,
+        };
+      }),
+    min_sample_size: minSample,
+  };
+}
+
+async function getFeedbackSummary(orgId) {
+  const { MIN_SAMPLE_SIZE } = require('./outcomeService');
+  const { data, error } = await supabaseAdmin
+    .from('re_ai_feedback')
+    .select('id, feedback, question, answer, created_at, re_ai_conversations(question_category)')
+    .eq('organization_id', orgId)
+    .order('created_at', { ascending: false })
+    .limit(FEEDBACK_SCAN_LIMIT);
+  if (error) throw error;
+  return summarizeFeedback(data, { minSample: MIN_SAMPLE_SIZE });
+}
+
 // ── Proactive insights ─────────────────────────────────────────────────
 // jobs/daily.js, once per org per day, AFTER that org's brief has been
 // generated — reusing overdueAlerts.notifyOverdue's OWN already-computed
@@ -654,6 +723,8 @@ module.exports = {
   NEW_OVERDUE_SURGE_THRESHOLD,
   HIGH_CREDIT_THRESHOLD,
   submitFeedback,
+  getFeedbackSummary,
+  summarizeFeedback,
   // Exported for logic.test.js — pure, no database, directly unit-testable.
   extractConfidenceBlock,
 };

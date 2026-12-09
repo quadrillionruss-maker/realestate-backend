@@ -66,6 +66,14 @@ router.post('/feedback', feedbackLimiter, requirePermission('ai.ask'), async (re
   } catch (e) { next(e); }
 });
 
+// Read-back of the votes: ratings by answer type and the latest low-rated
+// answers, for the Intelligence screen. Owner and Sales Director.
+router.get('/feedback/summary', requirePermission('ai.feedbackSummary'), async (req, res, next) => {
+  try {
+    res.json(await assistant.getFeedbackSummary(req.orgId));
+  } catch (e) { next(e); }
+});
+
 // The chat bubble's own unread indicator — the single most recent
 // undismissed insight, if any. Never more than one at a time is shown
 // (a second daily check only ever fires once nothing is already open —
