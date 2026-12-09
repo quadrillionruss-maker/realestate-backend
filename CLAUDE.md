@@ -739,6 +739,94 @@ remains a proposal, never an autonomous decision.** What changed since v1 is
 how much of the operation now has an agent proposing something at all, not
 who gets to say yes.
 
+## Predictive revenue intelligence
+
+`#/intelligence` answers one question: how much cash can this business
+realistically expect to collect, from which projects, and when can it commit
+it to construction. It is `forecastService.js` extended, not a second service,
+and it is **rules, no AI call** — nothing here needs `OPENAI_API_KEY`.
+
+**Three figures, never merged.** *Scheduled* is what the active plans say falls
+due in a month (a fact about the contract). *Expected* is the probability-
+weighted cash the model thinks will arrive (an estimate; for the current month
+it is cash already collected plus the weighted remainder). *Actual* is real,
+live payments. **Overdue is its own stock** (past due today, net of
+part-payments) and is never inside any future month's scheduled figure;
+*projected recovery* is the estimated share of it collected in the window, and
+sits inside expected. An outstanding balance is never presented as income.
+Excluded everywhere: waived installments, voided payments (`voided_at`),
+superseded plans (only the one active plan per reservation counts), cancelled
+reservations. Reallocation rows are credit moved, not new cash — they reduce
+what an installment still owes but are not counted as collected twice. A cancelled
+reservation's real payments still count as *actual*: the cash did arrive.
+
+**One ledger, many views.** `buildRevenueModel` builds a per-reservation
+ledger in integer kobo; the workspace, project, rep, buyer, own-scope and
+snapshot views are all sums over it, so a project can never disagree with the
+total (asserted to the kobo in `logic.test.js`). Money goes through
+`utils/money.js` (`toKobo`/`toNaira`); leaves are rounded as differences of
+rounded cumulatives.
+
+**The model.** Per-buyer on-time probability reuses the stored behaviour
+signals instead of recomputing them: `creditScoreService.computeFromHistory`
+(default events ÷ resolved installments), capped by the stored credit tier,
+`default_risk_score` and `promise_reliability_score`, and shrunk toward the
+workspace's pooled on-time rate so three good payments never read as
+certainty. The share that misses its date becomes overdue and is recovered by
+an age-decaying hazard (`RECOVERY_BY_AGE`), tilted by the last 90 days of
+`re_action_outcomes` (`paid_within_*` raises it, `no_response` lowers it).
+**The 60% cap is on the cumulative share**, not the monthly rate: across the
+whole window no more than 60% of any overdue balance counts as recovered,
+unless this workspace's own history (20+ samples of late money coming back)
+supports more, to a ceiling of 90%. Scenarios: base; best (every buyer follows
+their best run of three installments, faster recovery); worst (the larger of
+the buyer's and the workspace's miss rate persists, minimal recovery). **The
+constants are documented heuristics, not fitted values** — the accuracy view
+exists so they can be tuned.
+
+**Data sufficiency.** Predictive mode needs 10+ buyers with 3+ completed
+months of resolved history. Below that the same code runs with P(on time)=1
+and no recovery, which is exactly the contractual schedule, labelled "Based on
+contractual schedule only", with no confidence figure and best = worst = base.
+Every answer says how many payments and buyers were used.
+
+**Snapshots and accuracy (`migrations/098_forecast_snapshots.sql`).**
+`re_forecast_snapshots` is one row per workspace + project + period +
+generation day, taken on the first view of each day (`getRevenueForecast` /
+`getRevenueForecastSummary`) and by `jobs/daily.js` on the 1st (Lagos). The
+unique index is what makes "once a day" true under a race: the service inserts
+and reads `23505` as "already taken" (PostgREST cannot upsert onto a partial
+index). **Actual collections are deliberately not stored** — `re_payments` is
+the source of truth and a stored copy would go stale the moment a payment is
+voided. A month's forecast is the **last snapshot taken on or before its first
+day** (anything later is hindsight), and a variance exists only for a
+*completed* period: `isPeriodComplete(period_end, today)` is the single guard.
+The view needs 2+ completed months with a snapshot, and flags "overestimated in
+4 of the last 6".
+
+**Who sees what.** `GET /api/re/reports/revenue-forecast` (3/6/12 months,
+`project_id`), `/revenue-forecast/accuracy`, `/revenue-forecast/summary` (the
+dashboard card). `forecast.read` is owner, directors and Sales Executives;
+`forecast.accuracy` is owner and directors (it reads whole-workspace snapshots,
+from which one rep's slice cannot be rebuilt); a Branch Manager gets both with
+the Branch reporting toggle. A Sales Executive gets the same arithmetic over
+their own reservations only (`salesRepIdsFor`, never `sales_rep_id = userId`)
+and no rep breakdown. Buyer rows and the overdue buyer table need
+`financial.view`. Contractor outflows (net cash to commit to construction)
+need `contractors.manage`. Collections and Documentation hold none of
+`forecast.*`, so Documentation never reaches a naira figure here.
+
+**Reports no longer shows a second forecast of cash.** The owner-only AI sales
+forecast card keeps completion dates, default risks and recommended actions;
+its three projected-collections tiles were replaced by a link to Intelligence,
+so there is one forecast of cash on screen. `GET /reports/forecast` still
+returns `projected_collections_3mo` — nothing displays it.
+
+**Known limits.** The model is built from every live payment in the workspace
+on each cache miss (30s per org, in-process, so per instance); that scales with
+payment count. Nothing is calibrated against outcomes yet. Escrow funds are not
+excluded from expected collections (escrow, migration 096, is untouched).
+
 ## Frontend gotchas that have already bitten once
 
 **`[hidden]` needs the `!important` rule at the top of the stylesheet.** The

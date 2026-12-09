@@ -1,10 +1,11 @@
 const express = require('express');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
-const { lagosToday } = require('../services/overdueService');
+const { lagosToday, overdueThroughDate, isOpenPastDue, isLiveReceivable, summarizeOverdue } = require('../services/overdueService');
 const { describeStage, isAtRisk } = require('../services/escalationService');
 const projectHealth = require('../services/projectHealthService');
 const onboarding = require('../services/onboardingService');
+const simpleImport = require('../services/simpleImportService');
 const router = express.Router();
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -34,6 +35,23 @@ async function documentationDashboard(req) {
       signed: count((r) => r.status === 'signed'),
     },
   };
+}
+
+// Every live (not voided) payment applied to the given installments. Chunked
+// because a long id list overflows the request URL, and paged because a chunk
+// can hold more rows than one response returns — a silent truncation here would
+// overstate what is owed.
+async function livePaymentsFor(orgId, scheduleIds) {
+  const ids = [...new Set(scheduleIds.filter(Boolean))];
+  const out = [];
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    out.push(...await simpleImport.fetchAllPages((from, to) => supabaseAdmin
+      .from('re_payments').select('id, schedule_id, amount')
+      .eq('organization_id', orgId).is('voided_at', null).in('schedule_id', chunk)
+      .order('id').range(from, to)));
+  }
+  return out;
 }
 
 // One endpoint, one fetch, the whole dashboard. The CEO screen is the product's
@@ -82,8 +100,8 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
 
     let scheduleQuery = supabaseAdmin.from('re_installment_schedule')
       .select((projectId || ownOnly)
-        ? 'amount_due, due_date, status, re_installment_plans!inner(re_reservations!inner(sales_rep_id, re_units!inner(project_id)))'
-        : 'amount_due, due_date, status')
+        ? 'id, amount_due, due_date, status, re_installment_plans!inner(status, re_reservations!inner(status, sales_rep_id, re_units!inner(project_id)))'
+        : 'id, amount_due, due_date, status, re_installment_plans(status, re_reservations(status))')
       .eq('organization_id', orgId)
       .in('status', ['pending', 'overdue']);
 
@@ -147,7 +165,16 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
       : [];
 
     const scheduleRows = schedule.data || [];
-    const overdueRows = scheduleRows.filter((s) => s.status === 'overdue');
+    // The Overdue tile is the forecast's overdue figure — same function
+    // (overdueService.summarizeOverdue), so part-payments are subtracted and a
+    // 'pending' row past the 6pm cutoff counts before the sweep has marked it.
+    const throughDate = overdueThroughDate();
+    const pastDueRows = scheduleRows.filter((s) => {
+      const plan = Array.isArray(s.re_installment_plans) ? s.re_installment_plans[0] : s.re_installment_plans;
+      const resv = Array.isArray(plan?.re_reservations) ? plan.re_reservations[0] : plan?.re_reservations;
+      return isLiveReceivable(plan?.status, resv?.status) && isOpenPastDue(s, throughDate);
+    });
+    const overdue = summarizeOverdue(pastDueRows, await livePaymentsFor(orgId, pastDueRows.map((s) => s.id)));
     const unitRows = units.data || [];
     const sum = (rows, key) => rows.reduce((total, row) => total + Number(row[key] || 0), 0);
 
@@ -209,8 +236,8 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
       outstanding_total: sum(scheduleRows, 'amount_due'),
       outstanding_count: scheduleRows.length,
       overdue: {
-        count: overdueRows.length,
-        amount: sum(overdueRows, 'amount_due'),
+        count: overdue.count,
+        amount: overdue.amount,
       },
       due_next_7_days: sum(dueNext7Rows, 'amount_due'),
       due_next_7_days_count: dueNext7Rows.length,

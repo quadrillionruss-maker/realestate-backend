@@ -39,6 +39,7 @@ const documentAgent = require('../services/documentAgent');
 const salesAgent = require('../services/salesAgent');
 const financeAgent = require('../services/financeAgent');
 const marketIntelAgent = require('../services/marketIntelAgent');
+const { takeSnapshotsForOrg: takeForecastSnapshots } = require('../services/forecastService');
 
 const SCHEDULE = env.cron.schedule;
 
@@ -285,6 +286,19 @@ async function runDailyJob() {
       warningTasksFiled += health.warningTasksFiled;
     } catch (err) {
       console.error(`[re-daily] project health sweep failed for org ${orgId}:`, err.message);
+    }
+
+    // Predictive revenue intelligence — the monthly snapshot. The 1st only
+    // (Lagos), after the overdue sweeps above so it records the settled
+    // picture. First view of any other day takes its own; this one exists so
+    // a month's opening forecast is on file even if nobody opened the app that
+    // morning. Idempotent: a second run the same day finds one and stops.
+    if (lagosToday().slice(8, 10) === '01') {
+      try {
+        await takeForecastSnapshots(orgId);
+      } catch (err) {
+        console.error(`[re-daily] forecast snapshot failed for org ${orgId}:`, err.message);
+      }
     }
 
     try {

@@ -64,7 +64,10 @@ const DELETABLE = new Set([
 // additionally documented (migrations/078) as a permanent record, same
 // reasoning as re_audit_log.
 const CHILDREN = {
-  re_projects: [['re_units', 'project_id'], ['re_community_posts', 'project_id']],
+  // re_forecast_snapshots (migrations/098) leave and return with their
+  // project, so the accuracy view compares a forecast that included a
+  // project's installments against actual payments that include them too.
+  re_projects: [['re_units', 'project_id'], ['re_community_posts', 'project_id'], ['re_forecast_snapshots', 'project_id']],
   re_units: [['re_reservations', 'unit_id']],
   re_customers: [
     ['re_reservations', 'customer_id'], ['re_payment_promises', 'customer_id'],

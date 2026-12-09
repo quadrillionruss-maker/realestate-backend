@@ -12,7 +12,9 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { requirePermission, assertPermission } = require('../middleware/rbac');
+const {
+  requirePermission, assertPermission, can, isOwnRecordsOnly, salesRepIdsFor,
+} = require('../middleware/rbac');
 const { lagosToday } = require('../services/overdueService');
 const { toCsv } = require('../utils/csv');
 const { audit } = require('../services/auditService');
@@ -48,6 +50,18 @@ const reconciliationLimiter = rateLimit({
   legacyHeaders: false,
   keyGenerator: (req) => req.userId || req.ip,
   message: { error: 'Too many reconciliation runs. Wait a few minutes and try again.' },
+});
+
+// The revenue forecast reads every payment and installment a workspace has to
+// build its picture, so it gets its own per-user budget — generous enough for
+// the 3/6/12 toggle and a dashboard that refreshes, not for a script.
+const forecastLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.userId || req.ip,
+  message: { error: 'Too many forecast requests. Wait a few minutes and try again.' },
 });
 
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
@@ -110,6 +124,79 @@ router.get('/referrals', requirePermission('reports.referrals'), async (req, res
 router.get('/forecast', requirePermission('reports.forecast'), async (req, res, next) => {
   try {
     const result = await forecast.getOrGenerateForecast(req.orgId, { force: req.query.regenerate === 'true' });
+    res.json(result);
+  } catch (e) { next(e); }
+});
+
+// ── Revenue forecast (Predictive Revenue Intelligence) ──────────────────────
+// Not /forecast: that one is the owner-only AI sales forecast above. These
+// three are the rule-based cash-collections model, behind forecast.read /
+// forecast.accuracy (permissions.js). What differs by caller:
+//   * a Sales Executive gets the same arithmetic over their OWN reservations
+//     only (isOwnRecordsOnly → salesRepIdsFor, the two-step re_sales_reps
+//     lookup — never `sales_rep_id = userId`), and no per-rep breakdown,
+//     since the only rep they would see is themselves;
+//   * buyer names and the per-buyer overdue table need financial.view, checked
+//     here rather than assumed from forecast.read;
+//   * contractor outflows ride along for contractors.manage (the owner) only.
+// Documentation holds none of forecast.read, forecast.accuracy or
+// financial.view, so it never reaches a naira figure here at all.
+async function forecastScope(req) {
+  const ownOnly = isOwnRecordsOnly(req.orgRole);
+  return {
+    repIds: ownOnly ? await salesRepIdsFor(req) : null,
+    includeReps: !ownOnly,
+    includeBuyers: can(req, 'financial.view'),
+  };
+}
+
+function parseProjectId(req, res) {
+  const projectId = req.query.project_id || req.query.projectId || null;
+  if (projectId && !UUID_RE.test(projectId)) {
+    res.status(400).json({ error: 'project_id must be a valid id.' });
+    return { invalid: true };
+  }
+  return { projectId };
+}
+
+router.get('/revenue-forecast', forecastLimiter, requirePermission('forecast.read'), async (req, res, next) => {
+  try {
+    const horizon = req.query.horizon === undefined ? 6 : Number(req.query.horizon);
+    if (!forecast.HORIZONS.includes(horizon)) {
+      return res.status(400).json({ error: `horizon must be one of: ${forecast.HORIZONS.join(', ')}.` });
+    }
+    const { projectId, invalid } = parseProjectId(req, res);
+    if (invalid) return;
+
+    const scope = await forecastScope(req);
+    const result = await forecast.getRevenueForecast(req.orgId, {
+      horizon, projectId, ...scope, includeOutflows: can(req, 'contractors.manage'),
+    });
+    if (result.notFound) return res.status(404).json({ error: 'Project not found' });
+    res.json(result);
+  } catch (e) { next(e); }
+});
+
+// Forecast vs actual per COMPLETED month. Directors only: the snapshots it
+// reads are whole-workspace rows, from which one rep's slice cannot be rebuilt.
+router.get('/revenue-forecast/accuracy', forecastLimiter, requirePermission('forecast.accuracy'), async (req, res, next) => {
+  try {
+    const { projectId, invalid } = parseProjectId(req, res);
+    if (invalid) return;
+    const result = await forecast.getRevenueForecastAccuracy(req.orgId, { projectId });
+    if (result.notFound) return res.status(404).json({ error: 'Project not found' });
+    res.json(result);
+  } catch (e) { next(e); }
+});
+
+// The dashboard card: this month's expected, collected so far, remaining.
+router.get('/revenue-forecast/summary', forecastLimiter, requirePermission('forecast.read'), async (req, res, next) => {
+  try {
+    const { projectId, invalid } = parseProjectId(req, res);
+    if (invalid) return;
+    const scope = await forecastScope(req);
+    const result = await forecast.getRevenueForecastSummary(req.orgId, { repIds: scope.repIds, projectId });
+    if (result.notFound) return res.status(404).json({ error: 'Project not found' });
     res.json(result);
   } catch (e) { next(e); }
 });

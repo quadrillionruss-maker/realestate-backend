@@ -289,6 +289,13 @@ const PERMISSIONS = {
   // FEATURE — buyer satisfaction survey averages/comments. Same DIRECTORS
   // tier as every other report on this screen.
   'reports.satisfaction': DIRECTORS,
+  // FEATURE — Predictive Revenue Intelligence (forecastService's rule-based
+  // cash-collections model, #/intelligence). NOT reports.forecast: that one
+  // is the owner-only AI sales forecast and widening it would widen the AI
+  // card too. forecast.accuracy is the workspace-wide "how right were we"
+  // record built from snapshots of the WHOLE book, so it is directors-only —
+  // a sales rep's own slice of it cannot be reconstructed from those rows.
+  'forecast.accuracy': DIRECTORS,
   // SECTION 6 (feature expansion) — the AI Business Intelligence Assistant.
   // The commissioning spec's own explicit tier: owner and sales_director,
   // the same pair who already see every figure the assistant's context
@@ -415,6 +422,14 @@ const PERMISSIONS = {
   // collections tool or a paperwork one.
   'messages.read': SELLERS,
   'messages.write': SELLERS,
+  // FEATURE — the revenue forecast. A Sales Executive gets it for their OWN
+  // book only (routes/reports.js narrows with isOwnRecordsOnly/salesRepIdsFor
+  // before a single figure is summed). Collections and Documentation are
+  // deliberately absent: Documentation sees no naira figure anywhere, and
+  // Collections works the overdue list, not the sales book's projections.
+  // Buyer-level rows are additionally gated by financial.view inside the
+  // handler, so a role added here later without it never sees one.
+  'forecast.read': SELLERS,
 
   // ── Read surfaces, filtered per role rather than route-gated ─────────────
   // Everyone below sees a DIFFERENT subset of the same endpoint. The route
@@ -524,10 +539,11 @@ const BRANCH_MANAGER_TOGGLES = {
   },
   reporting: {
     label: 'Branch reporting',
-    hint: "This branch's operational reports, CSV exports, the daily brief and the activity log.",
+    hint: "This branch's operational reports, CSV exports, the daily brief, the activity log and the revenue forecast.",
     default: false,
     actions: ['reports.collections', 'reports.rental', 'reports.vat', 'reports.referrals', 'reports.leaderboard',
-      'reports.customExport', 'reports.heatmap', 'reports.satisfaction', 'reports.export', 'brief.read', 'audit.read'],
+      'reports.customExport', 'reports.heatmap', 'reports.satisfaction', 'reports.export', 'brief.read', 'audit.read',
+      'forecast.read', 'forecast.accuracy'],
   },
   commissions: {
     label: 'Commissions',

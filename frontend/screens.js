@@ -188,6 +188,7 @@
     projectFilter = null; showAllDrafts = false;
     draftsSectionOpen = false; tasksSectionOpen = false;
     leaderboardSort = 'total_collected';
+    revHorizon = 6; revScenario = 'base'; revTab = 'project'; revProject = null;
   };
 
   // Mirrors src/services/installmentService.js addMonthsUTC exactly: a lease
@@ -773,6 +774,10 @@
 
         atRiskBanner +
 
+        // The collections forecast card (Intelligence's small version). Filled
+        // after first paint, so the dashboard never waits on — or fails for — it.
+        '<div id="rev-summary-slot"></div>' +
+
         // ZONE 2 — the Morning Brief, full width and dominant. Owner and
         // Sales Director only. Collections and a Sales Executive see their
         // own KPIs above instead; there is nothing strategic here for
@@ -980,6 +985,14 @@
           R.reload();
         });
       });
+
+      if (R.can('forecast.read')) {
+        var revSlot = R.el('rev-summary-slot');
+        api('/reports/revenue-forecast/summary' + scope).then(function (s) {
+          // A re-render may have replaced the dashboard while this was in flight.
+          if (revSlot && revSlot.isConnected) revSlot.innerHTML = revSummaryCard(s);
+        }).catch(function () { /* the card is an extra; its failure is not the dashboard's */ });
+      }
 
       R.onClick(view, '#btn-enable-push', async function () {
         await R.subscribeToPush();
@@ -7654,25 +7667,365 @@
     if (submit) { submit.classList.remove('primary'); submit.classList.add('danger'); }
   }
 
-  // CHAT-2 — #/intelligence. A placeholder until the full Intelligence
-  // screen exists; the assistant itself is already live behind the
-  // bottom-right chat button, so this offers a way into it.
+  /* ══ INTELLIGENCE — predictive revenue ══════════════════════════════════
+     How much cash can this business realistically expect to collect, from
+     which projects, and when can it commit that to construction?
+
+     One forecast, from GET /reports/revenue-forecast (forecastService). Three
+     figures that are never merged: what the schedules CONTRACT (scheduled),
+     what the model EXPECTS to arrive (expected — probability-weighted, so an
+     estimate), and what actually arrived (collected, from real payments).
+     Overdue money is its own stock, shown in its own card. With too little
+     history the server answers from the contractual schedule alone and says
+     so; the notice below the controls is always on screen, in both modes.
+
+     Presentation only. Which rows come back (a Sales Executive's own book, no
+     buyer names without financial.view, no accuracy view for anyone but the
+     owner and directors) is decided by the server; the screen draws what it
+     is given and skips whatever arrives as null. */
+  var revHorizon = 6;
+  var revScenario = 'base';
+  var revTab = 'project';
+  var revProject = null;
+  var REV_SCENARIOS = [['base', 'Base'], ['best', 'Best case'], ['worst', 'Worst case']];
+  var REV_HORIZONS = [3, 6, 12];
+
+  function revMoney(n) { return window.innerWidth < 480 ? nairaShort(n) : naira(n); }
+  function revScenarioLabel(key) {
+    for (var i = 0; i < REV_SCENARIOS.length; i++) if (REV_SCENARIOS[i][0] === key) return REV_SCENARIOS[i][1];
+    return key;
+  }
+  function revPills(attr, items, current) {
+    return items.map(function (it) {
+      return '<button type="button" class="pill' + (it[0] === current ? ' is-on' : '') + '" data-' + attr + '="' + esc(it[0]) + '"' +
+        ' aria-pressed="' + (it[0] === current ? 'true' : 'false') + '">' + esc(it[1]) + '</button>';
+    }).join('');
+  }
+
+  // The data-sufficiency notice. Never hidden, never collapsed: it is what
+  // tells a reader how far to trust every figure under it.
+  function revBasisNotice(f) {
+    var dp = f.data_points;
+    if (!f.data_sufficient) {
+      return '<div class="notice info rev-basis" role="status">' +
+        '<b>' + esc(f.label) + '</b>' +
+        'Predictions switch on once at least ' + dp.buyers_required + ' buyers have ' + dp.months_required +
+        ' or more completed months of payment history. Until then these figures are what your installment schedules say ' +
+        'should arrive, with no allowance for late or missed payments and no estimate of how much overdue money comes back.' +
+        '<div class="rev-basis-counts">Payments used: ' + dp.payments_used + ' · Buyers used: ' + dp.buyers_used +
+          ' of ' + dp.buyers_total + ' on payment plans</div>' +
+      '</div>';
+    }
+    return '<div class="notice info rev-basis" role="status">' +
+      '<b>Predictive estimate</b>' +
+      'Built from ' + R.plural(dp.payments_used, 'payment') + ' across ' + dp.buyers_used + ' of ' + R.plural(dp.buyers_total, 'buyer') +
+      ' with enough history (' + f.reliability.coverage_percent + '% of buyers). ' +
+      'These are estimates from past behaviour, not guaranteed income.' +
+    '</div>';
+  }
+
+  function revTiles(f) {
+    var sc = f.scenarios_available ? revScenario : 'base';
+    var expected = f.totals.expected[sc];
+    var recovery = f.totals.projected_recovery[sc];
+    var level = f.reliability.level;
+    var levelWord = { high: 'High', moderate: 'Moderate', limited: 'Limited', insufficient: 'Schedule only' }[level] || level;
+    return '<div class="grid cols-3 mb-2">' +
+      stat('Expected collections', revMoney(expected), {
+        tone: 'gold',
+        sub: f.data_sufficient
+          ? 'Next ' + f.horizon + ' months, ' + revScenarioLabel(sc).toLowerCase() + ' · of ' + nairaShort(f.totals.scheduled) + ' scheduled'
+          : f.label,
+      }) +
+      stat('Overdue exposure', revMoney(f.overdue.total), {
+        tone: f.overdue.total > 0 ? 'clay' : null,
+        sub: (f.overdue.count ? R.plural(f.overdue.count, 'installment') : 'Nothing overdue') +
+          (f.overdue.total > 0 ? (f.data_sufficient ? ' · est. recovery ' + nairaShort(recovery) : ' · no recovery estimate') : ''),
+      }) +
+      stat('Data reliability', levelWord, {
+        tone: level === 'high' ? 'moss' : (level === 'limited' ? 'clay' : null),
+        sub: f.data_sufficient
+          ? f.reliability.coverage_percent + '% of buyers have enough history'
+          : 'No confidence figure — need ' + f.data_points.buyers_required + ' buyers with ' + f.data_points.months_required + '+ months',
+      }) +
+    '</div>';
+  }
+
+  // Grouped bars, one group per month: scheduled (grey), expected (hollow —
+  // an estimate), collected (solid — a fact). Heights are percentages of the
+  // tallest value on screen, carried as data-h (CSP forbids a style attribute;
+  // R.applyDynamicStyles turns them into heights after render).
+  function revChart(f) {
+    var sc = f.scenarios_available ? revScenario : 'base';
+    var peak = 0;
+    f.months.forEach(function (m) {
+      [m.scheduled, m.expected ? m.expected[sc] : 0, m.actual || 0].forEach(function (v) { if (v > peak) peak = v; });
+    });
+    if (!peak) return R.emptyState('Nothing scheduled in this window', 'Months appear here once installments fall due.', null, 'chart');
+
+    var slot = function (cls, value) {
+      if (value == null || value <= 0) return '<div class="rev-slot"></div>';
+      return '<div class="rev-slot"><div class="rev-bar ' + cls + '" data-h="' + Math.max(2, Math.round((value / peak) * 100)) + '"></div></div>';
+    };
+    var groups = f.months.map(function (m, i) {
+      var abbr = m.label.slice(0, 3);
+      var yearLine = (i === 0 || abbr === 'Jan') ? '<span>' + esc(m.label.slice(-2)) + '</span>' : '';
+      var expected = m.expected ? m.expected[sc] : null;
+      var tip = m.label + ' — scheduled ' + naira(m.scheduled) +
+        (expected != null ? ', expected ' + naira(expected) : '') +
+        (m.actual != null ? ', collected ' + naira(m.actual) + (m.actual_is_partial ? ' so far' : '') : '');
+      return '<div class="rev-month' + (m.status === 'current' ? ' is-current' : '') + '" title="' + esc(tip) + '">' +
+        '<div class="rev-bars">' +
+          slot('sched', m.scheduled) + slot('exp', expected) + slot('act' + (m.actual_is_partial ? ' is-partial' : ''), m.actual) +
+        '</div>' +
+        '<div class="rev-month-label">' + esc(abbr) + yearLine + '</div>' +
+      '</div>';
+    }).join('');
+
+    return '<div class="rev-chart-scroll">' +
+      '<div class="rev-chart' + (f.months.length > 9 ? ' is-wide' : '') + '" role="img" ' +
+        'aria-label="Bars of scheduled, expected and collected cash for each month. The table below lists the same figures.">' +
+        groups + '</div></div>' +
+      '<div class="rev-legend">' +
+        '<span><i class="rev-key sched"></i>Scheduled (contract)</span>' +
+        '<span><i class="rev-key exp"></i>Expected (' + esc(revScenarioLabel(sc).toLowerCase()) + ')</span>' +
+        '<span><i class="rev-key act"></i>Collected (real payments)</span>' +
+      '</div>';
+  }
+
+  function revMonthsTable(f) {
+    var sc = f.scenarios_available ? revScenario : 'base';
+    return table(
+      [{ label: 'Month' }, { label: 'Scheduled', num: true, hideMobile: true }, { label: 'Expected', num: true }, { label: 'Collected', num: true }],
+      f.months,
+      function (m) {
+        var note = m.status === 'current' ? '<div class="cell-meta">so far this month</div>' : (m.status === 'completed' ? '<div class="cell-meta">completed</div>' : '');
+        return '<tr' + (m.status === 'current' ? ' class="is-current"' : '') + '>' +
+          '<td class="cell-primary">' + esc(m.label) + note + '</td>' +
+          '<td class="num hide-mobile mono">' + esc(revMoney(m.scheduled)) + '</td>' +
+          '<td class="num mono">' + (m.expected ? esc(revMoney(m.expected[sc])) : '<span class="page-sub">—</span>') + '</td>' +
+          '<td class="num mono">' + (m.actual != null ? esc(revMoney(m.actual)) : '<span class="page-sub">—</span>') + '</td>' +
+        '</tr>';
+      });
+  }
+
+  function revBreakdown(f) {
+    var sc = f.scenarios_available ? revScenario : 'base';
+    var tabs = [['project', 'By project']];
+    if (f.breakdown.reps) tabs.push(['rep', 'By rep']);
+    if (f.breakdown.buyers) tabs.push(['buyer', 'By buyer']);
+    var tab = tabs.some(function (t) { return t[0] === revTab; }) ? revTab : 'project';
+    var rows = tab === 'project' ? f.breakdown.projects : (tab === 'rep' ? f.breakdown.reps : f.breakdown.buyers);
+    var isBuyer = tab === 'buyer';
+    var cols = [{ label: isBuyer ? 'Buyer' : (tab === 'rep' ? 'Sales rep' : 'Project') },
+      { label: 'Scheduled', num: true, hideMobile: true }, { label: 'Expected', num: true }, { label: 'Overdue', num: true }];
+    if (isBuyer && f.data_sufficient) cols.push({ label: 'On time', num: true, hideMobile: true });
+
+    var body = table(cols, rows, function (r) {
+      var name = isBuyer && r.customer_id
+        ? '<a href="#/customers/' + esc(r.customer_id) + '">' + esc(r.name) + '</a>' : esc(r.name);
+      return '<tr>' +
+        '<td class="cell-primary">' + name + '</td>' +
+        '<td class="num hide-mobile mono">' + esc(revMoney(r.scheduled)) + '</td>' +
+        '<td class="num mono">' + esc(revMoney(r.expected[sc])) + '</td>' +
+        '<td class="num mono' + (r.overdue_exposure > 0 ? ' clay' : '') + '">' + (r.overdue_exposure > 0 ? esc(revMoney(r.overdue_exposure)) : '—') + '</td>' +
+        (isBuyer && f.data_sufficient ? '<td class="num hide-mobile mono">' + (r.on_time_probability_percent == null ? '—' : r.on_time_probability_percent + '%') + '</td>' : '') +
+      '</tr>';
+    }, { emptyTitle: 'Nothing to break down yet' });
+
+    return '<div class="filter-row">' + revPills('rev-tab', tabs, tab) + '</div>' + body +
+      (isBuyer && rows.length >= 50 ? '<div class="page-sub mt-1">Largest 50 buyers by expected collections.</div>' : '') +
+      '<div class="page-sub mt-1">Scheduled and expected cover the next ' + f.horizon + ' months; overdue is the stock as of today.</div>';
+  }
+
+  function revOverdueCard(f) {
+    var o = f.overdue;
+    var sc = f.scenarios_available ? revScenario : 'base';
+    if (!o.count) {
+      return card('Overdue exposure', R.emptyState('Nothing is overdue', 'Every installment that has fallen due has been paid.', null, 'chart'));
+    }
+    var buckets = '<div class="grid cols-4 rev-buckets mb-2">' + o.buckets.map(function (b) {
+      return stat(b.label, nairaShort(b.amount), { sub: b.count ? R.plural(b.count, 'installment') : 'None', tone: b.amount > 0 && b.key !== '1-30' ? 'clay' : null });
+    }).join('') + '</div>';
+    var detail = '';
+    if (o.rows) {
+      detail = table(
+        [{ label: 'Buyer' }, { label: 'Overdue', num: true }, { label: 'Oldest', num: true, hideMobile: true },
+          { label: f.data_sufficient ? 'Est. recovery' : 'Recovery', num: true }],
+        o.rows,
+        function (r) {
+          return '<tr>' +
+            '<td class="cell-primary"><a href="#/customers/' + esc(r.customer_id) + '">' + esc(r.name) + '</a>' +
+              '<div class="cell-meta">' + R.plural(r.installments, 'installment') + '</div></td>' +
+            '<td class="num mono clay">' + esc(revMoney(r.overdue_amount)) + '</td>' +
+            '<td class="num hide-mobile mono">' + r.oldest_age_days + ' days</td>' +
+            '<td class="num mono">' + (r.recovery_percent == null
+              ? '<span class="page-sub" title="Not enough history to estimate">—</span>'
+              : esc(revMoney(r.projected_recovery)) + ' <span class="page-sub">(' + r.recovery_percent + '%)</span>') + '</td>' +
+          '</tr>';
+        });
+    }
+    return card('Overdue exposure',
+      '<p class="page-sub mb-2">Money already past due, shown on its own — it is not inside any month\'s scheduled figure. ' +
+        (f.data_sufficient
+          ? 'Projected recovery is the estimated share of it collected within these ' + f.horizon + ' months (' + esc(revScenarioLabel(sc).toLowerCase()) + '): <b class="mono">' + esc(revMoney(f.totals.projected_recovery[sc])) + '</b>. It is capped, and falls the longer money stays overdue.'
+          : 'No recovery is estimated until there is enough payment history.') + '</p>' +
+      buckets + detail);
+  }
+
+  function revOutflowsCard(f) {
+    var ob = f.outflows;
+    if (!ob) return '';
+    return '<div class="mt-2">' + card('Cash you could commit to construction',
+      '<p class="page-sub mb-2">Base case, cumulative. ' + esc(ob.note) + '</p>' +
+      table(
+        [{ label: 'By end of' }, { label: 'Expected in', num: true }, { label: 'Contractor payments', num: true, hideMobile: true }, { label: 'Net', num: true }],
+        ob.by_month,
+        function (m) {
+          var label = new Date(m.period_start + 'T00:00:00Z').toLocaleDateString('en-GB', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+          return '<tr><td class="cell-primary">' + esc(label) + '</td>' +
+            '<td class="num mono">' + esc(revMoney(m.cumulative_expected_base)) + '</td>' +
+            '<td class="num hide-mobile mono">' + esc(revMoney(m.cumulative_contractor_payments)) + '</td>' +
+            '<td class="num mono' + (m.net_base < 0 ? ' clay' : ' moss') + '">' + esc(revMoney(m.net_base)) + '</td></tr>';
+        })) + '</div>';
+  }
+
+  function revVariance(v, pct) {
+    if (v == null) return '<span class="page-sub">—</span>';
+    var sign = v > 0 ? '+' : '';
+    return '<span class="mono ' + (v < 0 ? 'clay' : (v > 0 ? 'moss' : '')) + '">' + sign + esc(revMoney(v)) +
+      (pct != null ? ' <span class="page-sub rev-pct">(' + sign + pct + '%)</span>' : '') + '</span>';
+  }
+
+  // Forecast vs what actually arrived, completed months only. The server
+  // never sends a variance for a month still in progress, and sends
+  // available:false until there are two completed months with a saved forecast.
+  function revAccuracyCard(acc) {
+    if (!acc || !acc.available) return '';
+    var rows = acc.rows.filter(function (r) { return r.completed && r.has_forecast; });
+    var ov = acc.overestimate;
+    return '<div class="mt-2">' + card('Forecast accuracy',
+      (ov.flagged
+        ? '<div class="notice rev-overestimate" role="status">The model overestimated collections in <b>' + ov.months_over + ' of the last ' + ov.months_compared +
+            '</b> completed months. Treat the base case as optimistic, and lean on the worst case before committing cash.</div>'
+        : '<p class="page-sub mb-2">What the forecast said at the start of each completed month, against what was actually collected. ' +
+            'Overestimated ' + ov.months_over + ' of the last ' + ov.months_compared + '.</p>') +
+      table(
+        [{ label: 'Month' }, { label: 'Forecast', num: true }, { label: 'Collected', num: true }, { label: 'Variance', num: true }],
+        rows,
+        function (r) {
+          return '<tr><td class="cell-primary">' + esc(r.label) +
+              '<div class="cell-meta hide-mobile">' + (r.mode === 'predictive' ? 'predictive' : 'schedule only') + ', saved ' + esc(fmtDate(r.snapshot_date)) + '</div></td>' +
+            '<td class="num mono">' + esc(revMoney(r.forecast.base)) + '</td>' +
+            '<td class="num mono">' + esc(revMoney(r.actual)) + '</td>' +
+            '<td class="num">' + revVariance(r.variance, r.variance_percent) + '</td></tr>';
+        })) + '</div>';
+  }
+
   R.screens.intelligence = {
     render: async function (view) {
       var canAsk = R.can('ai.ask');
+      var askButton = canAsk ? '<button class="btn" type="button" id="btn-open-ai-chat">Ask Archta Intelligence</button>' : '';
+      var wireAsk = function () {
+        R.onClick(view, '#btn-open-ai-chat', function () {
+          var bubble = document.getElementById('ai-chat-bubble');
+          if (bubble) bubble.click();
+        });
+      };
+      var intro = 'How much cash to expect, from which projects, and when you can commit it.';
+
+      if (!R.can('forecast.read')) {
+        view.innerHTML = head('Intelligence', intro, askButton) +
+          card(null, R.emptyState('The revenue forecast is not part of your role',
+            'Ask the workspace owner if you need to see projected collections.'));
+        wireAsk();
+        return;
+      }
+
+      var projectQuery = revProject ? '&project_id=' + encodeURIComponent(revProject) : '';
+      var f;
+      try {
+        var loaded = await Promise.all([
+          api('/reports/revenue-forecast?horizon=' + revHorizon + projectQuery),
+          R.can('forecast.accuracy')
+            ? api('/reports/revenue-forecast/accuracy' + (revProject ? '?project_id=' + encodeURIComponent(revProject) : '')).catch(function () { return null; })
+            : Promise.resolve(null),
+          api('/projects').catch(function () { return []; }),
+        ]);
+        f = loaded[0];
+        var accuracy = loaded[1];
+        var projects = loaded[2] || [];
+      } catch (err) {
+        // A remembered project that has since been deleted: forget it and start again.
+        if (err && err.status === 404 && revProject) { revProject = null; return R.reload(); }
+        throw err;
+      }
+
+      if (!f.has_reservations) {
+        view.innerHTML = head('Intelligence', intro, askButton) +
+          card(null, R.emptyState('Nothing to forecast yet',
+            'Once buyers are on payment plans, this screen shows what they are expected to pay and when.'));
+        wireAsk();
+        return;
+      }
+
+      var controls =
+        '<div class="rev-controls">' +
+          '<div class="filter-row" role="group" aria-label="Forecast window">' +
+            revPills('rev-horizon', REV_HORIZONS.map(function (h) { return [h, h + ' months']; }), revHorizon) + '</div>' +
+          (projects.length > 1
+            ? '<select class="select" id="rev-project" aria-label="Project">' +
+                '<option value="">All projects</option>' +
+                projects.map(function (p) {
+                  return '<option value="' + esc(p.id) + '"' + (revProject === p.id ? ' selected' : '') + '>' + esc(p.name) + '</option>';
+                }).join('') + '</select>'
+            : '') +
+        '</div>';
+
+      var scenarioPills = f.scenarios_available
+        ? '<div class="filter-row rev-scenarios" role="group" aria-label="Scenario">' + revPills('rev-scenario', REV_SCENARIOS, revScenario) + '</div>'
+        : '<span class="page-sub">One projection — the contract</span>';
+
       view.innerHTML =
-        head('Intelligence', 'AI insight across your projects, buyers and collections.') +
-        card(null, R.emptyState(
-          'Intelligence features launching soon',
-          canAsk ? 'In the meantime, ask Archta Intelligence anything about your business.' : null,
-          canAsk ? '<button class="btn primary" type="button" id="btn-open-ai-chat">Ask Archta Intelligence</button>' : null
-        ));
-      R.onClick(view, '#btn-open-ai-chat', function () {
-        var bubble = document.getElementById('ai-chat-bubble');
-        if (bubble) bubble.click();
-      });
+        head('Intelligence', intro, askButton) +
+        controls +
+        revBasisNotice(f) +
+        revTiles(f) +
+        card('Scheduled, expected and collected', '<div class="rev-scenario-row">' + scenarioPills + '</div>' + revChart(f)) +
+        '<div class="mt-2">' + card('Month by month', revMonthsTable(f), { flush: true }) + '</div>' +
+        '<div class="mt-2">' + card('Where it comes from', revBreakdown(f)) + '</div>' +
+        '<div class="mt-2">' + revOverdueCard(f) + '</div>' +
+        revOutflowsCard(f) +
+        revAccuracyCard(accuracy) +
+        '<p class="page-sub mt-2">As of ' + esc(fmtDate(f.as_of)) + '. Estimates from your own payment history under fixed rules — not a promise of income. ' +
+          'Waived installments, voided payments and superseded plans are left out.</p>';
+
+      R.applyDynamicStyles(view);
+      wireAsk();
+
+      R.onClick(view, '[data-rev-horizon]', function (btn) { revHorizon = Number(btn.dataset.revHorizon); R.reload(); });
+      R.onClick(view, '[data-rev-scenario]', function (btn) { revScenario = btn.dataset.revScenario; R.reload(); });
+      R.onClick(view, '[data-rev-tab]', function (btn) { revTab = btn.dataset.revTab; R.reload(); });
+      var projectSelect = R.el('rev-project');
+      if (projectSelect) {
+        projectSelect.addEventListener('change', function () { revProject = projectSelect.value || null; R.reload(); });
+      }
     },
   };
+
+  // The dashboard's small version of the same forecast: this month, three
+  // numbers, a way into the full screen. Nothing at all when the workspace has
+  // no reservations — an empty card is noise.
+  function revSummaryCard(s) {
+    if (!s || !s.has_reservations) return '';
+    return '<div class="mt-2" id="rev-summary-card">' + card('Collections forecast — ' + s.period_label,
+      '<div class="grid cols-3">' +
+        stat('Expected this month', revMoney(s.expected), { sub: s.data_sufficient ? 'An estimate, not guaranteed' : s.label }) +
+        stat('Collected so far', revMoney(s.collected_so_far), { tone: 'moss', sub: 'Recorded payments' }) +
+        stat('Remaining', revMoney(s.remaining), { sub: 'Still expected by month end' }) +
+      '</div>',
+      { actions: '<a class="btn-quiet" href="#/intelligence">Open Intelligence</a>' }) + '</div>';
+  }
 
   R.screens.approvals = {
     render: async function (view, params, query) {
@@ -7862,14 +8215,14 @@
                   ' · ' + esc(fmtDate(forecast.generated_at)) + (forecast.cached ? ' · cached' : '') + '</p>' +
                 '<button class="btn-quiet" id="btn-regenerate-forecast">Regenerate</button>' +
               '</div>' +
-              '<div class="grid cols-3 mb-2">' +
-                stat('Next month', nairaShort(forecast.payload.projected_collections_3mo.month_1), { tone: 'gold' }) +
-                stat('Month 2', nairaShort(forecast.payload.projected_collections_3mo.month_2)) +
-                stat('Month 3', nairaShort(forecast.payload.projected_collections_3mo.month_3)) +
-              '</div>' +
-
-              '<div class="card-section">' +
-                '<p class="page-sub mb-0">' + esc(forecast.payload.projected_collections_3mo.reasoning) + '</p>' +
+              // Projected collections used to be three tiles here, from a
+              // second, separate forecast. Cash now has ONE forecast —
+              // Intelligence — built from payment history, with its schedule,
+              // overdue and actuals kept apart; this card keeps what is not
+              // cash (completion dates, default risk, recommended actions).
+              '<div class="notice info compact mb-2">' +
+                'Projected collections now live in <a href="#/intelligence">Intelligence</a> — one forecast of cash, ' +
+                'built from your payment history and compared against what was actually collected.' +
               '</div>' +
 
               (forecast.payload.project_completions.length

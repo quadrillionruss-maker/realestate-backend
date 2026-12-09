@@ -98,6 +98,9 @@ const SOFT_DELETABLE = new Set([
   // FEATURE — escrow tracking (migrations/096). All three carry deleted_at
   // and cascade from a reservation through softDelete.js's CHILDREN map.
   're_escrow_holdings', 're_escrow_releases', 're_escrow_documents',
+  // FEATURE — revenue forecast snapshots (migrations/098). deleted_at,
+  // cascaded from the project in softDelete.js's CHILDREN map.
+  're_forecast_snapshots',
 ]);
 
 const supabaseAdmin = Object.create(supabaseRaw);

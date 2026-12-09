@@ -32,6 +32,7 @@
 const { supabaseAdmin } = require('../middleware/orgContext');
 const env = require('../config/env');
 const { mapWithConcurrency } = require('../utils/concurrency');
+const { toKobo, toNaira } = require('../utils/money');
 
 const RECOMPUTE_CONCURRENCY = 8;
 
@@ -165,8 +166,68 @@ async function markOverdue(orgId = null) {
   return data?.length || 0;
 }
 
+// ── THE OVERDUE FIGURE — one definition, every consumer ────────────────────
+// The dashboard's "Overdue" tile and the revenue forecast's overdue exposure are
+// the same number or one of them is wrong. They used to differ: the tile summed
+// the gross amount_due of rows the 07:00/18:05 sweep had already flipped to
+// 'overdue', so a ₦120k part-payment on a ₦400k installment still read ₦400k
+// owed, and a 'pending' row past the 6pm cutoff (sweep not yet run) was missed.
+//
+// An installment is overdue money when it is not paid or waived AND is either
+// marked 'overdue' or still 'pending' past its cutoff. What is owed on it is
+// amount_due minus every LIVE payment applied to it (voided ones are never
+// passed in), floored at zero — an overpaid row owes nothing, it does not
+// offset another row. Whether the row belongs at all (an active plan, a
+// reservation that is not cancelled) is isLiveReceivable's question.
+
+// `throughDate` is overdueThroughDate(now): the latest due date whose cutoff has passed.
+function isOpenPastDue(row, throughDate) {
+  if (!row) return false;
+  return row.status === 'overdue'
+    || (row.status === 'pending' && String(row.due_date).slice(0, 10) <= throughDate);
+}
+
+// A superseded plan's rows are history, not receivables; a cancelled
+// reservation's rows are no longer owed.
+function isLiveReceivable(planStatus, reservationStatus) {
+  return planStatus === 'active' && reservationStatus !== 'cancelled';
+}
+
+// Kobo still owed on one installment that is past due; 0 for anything else.
+function overdueKobo(row, paidKobo, throughDate) {
+  if (!row || row.status === 'paid' || row.status === 'waived') return 0;
+  if (!isOpenPastDue(row, throughDate)) return 0;
+  return Math.max(0, toKobo(row.amount_due) - (paidKobo || 0));
+}
+
+// rows: eligible schedule rows [{ id, due_date, amount_due, status }]
+// payments: LIVE payments [{ schedule_id, amount }]
+// Returns { count, kobo, amount (naira), rows: [{ id, due_date, age_days, kobo }] };
+// count is the number of installments that still owe something.
+function summarizeOverdue(rows, payments, { now = new Date() } = {}) {
+  const throughDate = overdueThroughDate(now);
+  const today = lagosToday(now);
+  const paid = new Map();
+  for (const p of payments || []) paid.set(p.schedule_id, (paid.get(p.schedule_id) || 0) + toKobo(p.amount));
+  const out = [];
+  let kobo = 0;
+  for (const row of rows || []) {
+    const owed = overdueKobo(row, paid.get(row.id), throughDate);
+    if (owed <= 0) continue;
+    const due = String(row.due_date).slice(0, 10);
+    const age = Math.max(1, Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${due}T00:00:00Z`)) / 86_400_000));
+    out.push({ id: row.id, due_date: due, age_days: age, kobo: owed });
+    kobo += owed;
+  }
+  return { count: out.length, kobo, amount: toNaira(kobo), rows: out };
+}
+
 module.exports = {
   markOverdue,
+  isOpenPastDue,
+  isLiveReceivable,
+  overdueKobo,
+  summarizeOverdue,
   lagosToday,
   lagosParts,
   overdueThroughDate,

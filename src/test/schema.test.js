@@ -47,7 +47,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -95,7 +95,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -3494,6 +3494,126 @@ function check(name, cond, detail) {
         `insert into team_members (team_id, invited_email, role, status) values ($1,$2,$3,'invited')`, [bmTeam, `${role}-097@example.com`, role]));
       check(`097: existing role ${role} is still accepted`, !ok, ok?.message);
     }
+  }
+
+  // ── Revenue forecast snapshots (migrations/098) ─────────────────────────
+  // What a forecast SAID on a day. "One per workspace + project + period +
+  // day" is the database's rule, not just forecastService's existence check,
+  // so two first-views racing cannot both write — asserted here against the
+  // real engine, together with the soft-delete interplay and the read the
+  // accuracy view actually runs.
+  {
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const snapCols = await colsOf('re_forecast_snapshots');
+    check('098: re_forecast_snapshots has every column forecastService reads and writes',
+      ['id', 'organization_id', 'project_id', 'generated_at', 'generated_on', 'period_start', 'period_end', 'methodology_version',
+        'scheduled_amount', 'expected_amount', 'best_amount', 'worst_amount', 'overdue_exposure', 'projected_recovery',
+        'data_sufficient', 'data_points_used', 'assumptions', 'created_at', 'deleted_at', 'deleted_by']
+        .every((c) => snapCols.includes(c)), snapCols.join(', '));
+
+    const money = await q(
+      `select column_name, numeric_precision as p, numeric_scale as s from information_schema.columns
+        where table_name = 're_forecast_snapshots'
+          and column_name in ('scheduled_amount','expected_amount','best_amount','worst_amount','overdue_exposure','projected_recovery')`);
+    check('098: every naira column is numeric(14,2), like the rest of the product',
+      money.length === 6 && money.every((c) => Number(c.p) === 14 && Number(c.s) === 2), JSON.stringify(money));
+
+    const [{ id: fcProject }] = await q(`insert into re_projects (organization_id, name) values ($1,'Forecast Estate') returning id`, [userId]);
+    const [{ id: fcProject2 }] = await q(`insert into re_projects (organization_id, name) values ($1,'Forecast Estate Two') returning id`, [userId]);
+    const otherFcOrg = '77777777-7777-4777-8777-777777777777';
+    const [{ id: otherFcProject }] = await q(`insert into re_projects (organization_id, name) values ($1,'Other Org Estate') returning id`, [otherFcOrg]);
+
+    const snap = (org, project, day, start = '2026-12-01', end = '2026-12-31', extra = {}) => q(
+      `insert into re_forecast_snapshots
+         (organization_id, project_id, generated_on, period_start, period_end, methodology_version,
+          scheduled_amount, expected_amount, best_amount, worst_amount, data_sufficient)
+       values ($1,$2,$3,$4,$5,'rules-v1',$6,$7,$8,$9,true) returning id`,
+      [org, project, day, start, end, extra.scheduled ?? 100, extra.expected ?? 90, extra.best ?? 95, extra.worst ?? 80]);
+    const countFor = async (org, project) => (await q(
+      `select count(*)::int as n from re_forecast_snapshots where organization_id = $1 and project_id = $2`, [org, project]))[0].n;
+
+    const [first] = await snap(userId, fcProject, '2026-12-09');
+    check('098: a snapshot inserts, with defaults for the optional columns', Boolean(first?.id));
+
+    const dup = await errorOf(() => snap(userId, fcProject, '2026-12-09'));
+    check('098: a second snapshot for the same workspace + project + period + day is refused by the unique index',
+      dup && /uniq_re_forecast_snapshot_day/.test(dup.message), dup?.message);
+
+    // The service inserts every project's periods in one statement; a clash on
+    // any row must refuse the whole statement, which is what lets it read
+    // 23505 as "somebody else already took today's snapshot".
+    const before = await countFor(userId, fcProject2);
+    const batch = await errorOf(() => q(
+      `insert into re_forecast_snapshots (organization_id, project_id, generated_on, period_start, period_end, methodology_version, data_sufficient)
+       values ($1,$2,'2026-12-09','2027-01-01','2027-01-31','rules-v1',true),
+              ($1,$3,'2026-12-09','2026-12-01','2026-12-31','rules-v1',true)`, [userId, fcProject2, fcProject]));
+    check('098: a batch containing one duplicate writes none of its rows',
+      batch && /uniq_re_forecast_snapshot_day/.test(batch.message) && (await countFor(userId, fcProject2)) === before,
+      batch?.message);
+
+    const variants = [
+      ['a different day', () => snap(userId, fcProject, '2026-12-10')],
+      ['a different period', () => snap(userId, fcProject, '2026-12-09', '2027-01-01', '2027-01-31')],
+      ['a different project', () => snap(userId, fcProject2, '2026-12-09')],
+      ['a different workspace', () => snap(otherFcOrg, otherFcProject, '2026-12-09')],
+    ];
+    for (const [label, run] of variants) {
+      const err = await errorOf(run);
+      check(`098: ${label} is a different snapshot`, !err, err?.message);
+    }
+
+    await q(`update re_forecast_snapshots set deleted_at = now() where id = $1`, [first.id]);
+    const replacement = await errorOf(() => snap(userId, fcProject, '2026-12-09'));
+    check('098: a soft-deleted snapshot does not block its replacement (the index carries deleted_at is null)',
+      !replacement, replacement?.message);
+
+    const negative = await errorOf(() => snap(userId, fcProject, '2026-12-11', '2026-12-01', '2026-12-31', { expected: -1 }));
+    check('098: a negative amount is refused', negative && /check/i.test(negative.message), negative?.message);
+    const backwards = await errorOf(() => snap(userId, fcProject, '2026-12-12', '2026-12-31', '2026-12-01'));
+    check('098: a period that ends before it starts is refused',
+      backwards && /re_forecast_snapshots_period_order|check/i.test(backwards.message), backwards?.message);
+    const unmarked = await errorOf(() => q(
+      `insert into re_forecast_snapshots (organization_id, project_id, generated_on, period_start, period_end, methodology_version)
+       values ($1,$2,'2026-12-13','2026-12-01','2026-12-31','rules-v1')`, [userId, fcProject]));
+    check('098: data_sufficient must be stated — a snapshot cannot leave its basis unsaid',
+      unmarked && /null value|not-null/i.test(unmarked.message), unmarked?.message);
+
+    // The accuracy read: for a month, the LAST snapshot taken on or before
+    // its first day. One taken mid-month is hindsight and must not win.
+    await snap(userId, fcProject2, '2026-09-20', '2026-10-01', '2026-10-31', { expected: 777 });
+    await snap(userId, fcProject2, '2026-10-01', '2026-10-01', '2026-10-31', { expected: 150 });
+    await snap(userId, fcProject2, '2026-10-15', '2026-10-01', '2026-10-31', { expected: 90 });
+    const [baseline] = await q(
+      `select generated_on::text as d from re_forecast_snapshots
+        where organization_id = $1 and period_start = $2 and generated_on <= $2 and deleted_at is null
+        order by generated_on desc limit 1`, [userId, '2026-10-01']);
+    check('098: the baseline for a month is its last snapshot on or before the first day',
+      baseline && baseline.d === '2026-10-01', JSON.stringify(baseline));
+
+    // A project that is deleted for good takes its snapshots with it, which is
+    // what lets admin_wipe_organization (migrations/039) clear a workspace.
+    const [{ id: doomed }] = await q(`insert into re_projects (organization_id, name) values ($1,'Doomed Estate') returning id`, [userId]);
+    await snap(userId, doomed, '2026-12-09');
+    await q(`delete from re_projects where id = $1`, [doomed]);
+    check('098: deleting a project removes its snapshots (ON DELETE CASCADE)', (await countFor(userId, doomed)) === 0);
+
+    const [grants] = await q(
+      `select has_table_privilege('service_role','public.re_forecast_snapshots','select,insert,update') as rw,
+              has_table_privilege('service_role','public.re_forecast_snapshots','delete') as del,
+              has_table_privilege('anon','public.re_forecast_snapshots','select') as anon_r,
+              has_table_privilege('anon','public.re_forecast_snapshots','insert') as anon_w,
+              has_table_privilege('authenticated','public.re_forecast_snapshots','select') as auth_r,
+              has_table_privilege('authenticated','public.re_forecast_snapshots','insert') as auth_w`);
+    check('098: service_role reads, inserts and updates but holds no delete; anon/authenticated nothing',
+      grants.rw && !grants.del && !grants.anon_r && !grants.anon_w && !grants.auth_r && !grants.auth_w, JSON.stringify(grants));
+
+    const [rlsRow] = await q(`select relrowsecurity as on from pg_class where relname = 're_forecast_snapshots'`);
+    const [{ n: snapPolicies }] = await q(`select count(*)::int as n from pg_policies where tablename = 're_forecast_snapshots'`);
+    check('098: RLS is enabled with no policies — deny by default', rlsRow.on && snapPolicies === 0,
+      `rls=${rlsRow.on} policies=${snapPolicies}`);
+
+    const [{ n: ledger }] = await q(`select count(*)::int as n from schema_migrations where filename = '098_forecast_snapshots.sql'`);
+    check('098: applied three times, it is registered in the migrations ledger exactly once', ledger === 1, String(ledger));
   }
 
   // ── Embed hints that name a constraint ──────────────────────────────────

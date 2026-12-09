@@ -368,6 +368,8 @@ function fakeSupabaseStore(tables, uniques = {}) {
     let patch = null;
     let insertRows = null;
     let limitN = null;
+    let rangeN = null;
+    let orderBy = null;
     const run = () => {
       if (insertRows) {
         const created = insertRows.map((r) => ({ id: r.id || `fake-${table}-${nextId++}`, deleted_at: null, ...r }));
@@ -394,6 +396,13 @@ function fakeSupabaseStore(tables, uniques = {}) {
       }
       let rows = rowsOf(table).filter((row) => filters.every((f) => f(row)));
       if (patch) rows.forEach((row) => Object.assign(row, patch));
+      // Only when a test asked for an order: most callers never do, and the
+      // seeded array order is what their assertions were written against.
+      if (orderBy) {
+        const [col, asc] = orderBy;
+        rows = rows.slice().sort((a, b) => (val(a, col) < val(b, col) ? -1 : val(a, col) > val(b, col) ? 1 : 0) * (asc ? 1 : -1));
+      }
+      if (rangeN) rows = rows.slice(rangeN[0], rangeN[1] + 1);
       if (limitN != null) rows = rows.slice(0, limitN);
       return { data: rows.map((row) => ({ ...row })), error: null };
     };
@@ -409,7 +418,8 @@ function fakeSupabaseStore(tables, uniques = {}) {
       gte: (c, v) => { filters.push((row) => val(row, c) !== null && val(row, c) >= v); return b; },
       lte: (c, v) => { filters.push((row) => val(row, c) !== null && val(row, c) <= v); return b; },
       limit: (n) => { limitN = n; return b; },
-      order: () => b,
+      range: (from, to) => { rangeN = [from, to]; return b; },
+      order: (col, opts) => { if (opts && opts.ascending === false) orderBy = [col, false]; return b; },
       maybeSingle: async () => { const r = run(); return r.error ? r : { data: r.data[0] || null, error: null }; },
       single: async () => { const r = run(); return r.error ? r : { data: r.data[0] || null, error: null }; },
       then: (resolve, reject) => Promise.resolve().then(run).then(resolve, reject),
@@ -5525,6 +5535,879 @@ test('no items at all — clean, not a division-by-zero artifact', () => {
   assert.deepStrictEqual(summarizeReconciliation([]), { matchedCount: 0, unmatchedCount: 0, status: 'clean' });
 });
 
+// ── Predictive revenue intelligence (forecastService, migrations/098) ──────
+// The model is pure — flat rows in, a per-reservation ledger out — so almost
+// everything here runs with no database. The loader, the snapshot writer and
+// the accuracy read go through the in-memory store above; the routes go
+// through a real Express app with the service stubbed, because what they own
+// is the gating and the scoping, not the arithmetic.
+async function runRevenueForecastTests() {
+  section('Predictive revenue intelligence — model, exclusions, sufficiency, snapshots, accuracy, role gating');
+  const fc = require('../services/forecastService');
+  const express = require('express');
+  const { SOFT_DELETABLE, supabaseRaw } = require('../middleware/orgContext');
+  const { CHILDREN } = require('../services/softDelete');
+  const NOW = new Date('2026-12-09T10:00:00Z'); // 11:00 Lagos — before the 18:00 cutoff
+  const AMOUNT = 100000;
+
+  // Month `offset` from December 2026, due on the 5th.
+  const dueFor = (offset) => {
+    const idx = 2026 * 12 + 11 + offset;
+    return `${Math.floor(idx / 12)}-${String((idx % 12) + 1).padStart(2, '0')}-05`;
+  };
+
+  // `buyers` monthly-plan buyers: `historyMonths` completed installments paid on
+  // time, this month's paid on the 4th (or overdue for `overdueBuyers`), then
+  // six pending ones. Two projects, two reps.
+  function makeBook({ buyers = 12, historyMonths = 4, overdueBuyers = [], waived = [] } = {}) {
+    const reservations = [];
+    const payments = [];
+    for (let b = 0; b < buyers; b += 1) {
+      const schedule = [];
+      for (let o = -historyMonths; o <= 6; o += 1) {
+        const id = `s-${b}-${o}`;
+        const due = dueFor(o);
+        let status = 'pending';
+        let paid_at = null;
+        if (o < 0) { status = 'paid'; paid_at = `${due}T09:00:00Z`; }
+        else if (o === 0) { status = overdueBuyers.includes(b) ? 'overdue' : 'paid'; if (status === 'paid') paid_at = '2026-12-04T09:00:00Z'; }
+        if (waived.some(([wb, wo]) => wb === b && wo === o)) status = 'waived';
+        if (status === 'paid') payments.push({ id: `p-${id}`, schedule_id: id, amount: AMOUNT, paid_at, reallocated_from_payment_id: null });
+        schedule.push({ id, due_date: due, amount_due: AMOUNT, status, paid_at });
+      }
+      reservations.push({
+        id: `r-${b}`, status: 'confirmed', customer_id: `c-${b}`, sales_rep_id: b % 2 ? 'rep-2' : 'rep-1',
+        project_id: b < buyers / 2 ? 'pA' : 'pB', default_risk_score: null, escalation_stage: 'none',
+        plans: [{ id: `pl-${b}`, status: 'active', schedule }],
+      });
+    }
+    return {
+      reservations, payments, outcomes: [],
+      customers: Array.from({ length: buyers }, (_, i) => ({ id: `c-${i}`, full_name: `Buyer ${i}`, credit_score: 100, promise_reliability_score: null })),
+      projects: [{ id: 'pA', name: 'Alpha' }, { id: 'pB', name: 'Beta' }],
+      reps: [{ id: 'rep-1', name: 'Rep One' }, { id: 'rep-2', name: 'Rep Two' }],
+    };
+  }
+  const build = (book) => fc.buildRevenueModel(book, { now: NOW });
+  const view = (book, opts = {}) => fc.assembleRevenueForecast(build(book), { horizon: 6, ...opts });
+  const month = (result, label) => result.months.find((m) => m.label === label);
+  const cents = (n) => Math.round(n * 100);
+
+  // ── The three figures ───────────────────────────────────────────────────
+  test('scheduled, expected and actual are three separate figures; overdue is its own stock', () => {
+    const r = view(makeBook({ overdueBuyers: [0, 1] }));
+    const dec = month(r, 'Dec 2026');
+    assert.strictEqual(dec.scheduled, 12 * AMOUNT, 'contracted: every installment due in December, paid or not');
+    assert.strictEqual(dec.actual, 10 * AMOUNT, 'actual: only the ten that really paid');
+    assert.strictEqual(dec.actual_is_partial, true);
+    assert.strictEqual(r.overdue.total, 2 * AMOUNT, 'overdue exposure is reported on its own');
+    assert.ok(dec.expected.base > dec.actual, 'expected includes the weighted recovery of the two overdue');
+    assert.strictEqual(cents(dec.expected.base), cents(dec.actual + dec.expected_parts.recovery),
+      'this month: collected to date + weighted remainder, nothing else');
+    const jan = month(r, 'Jan 2027');
+    assert.strictEqual(jan.actual, null, 'a month that has not happened has no actual');
+    assert.strictEqual(jan.scheduled, 12 * AMOUNT);
+    assert.ok(jan.expected_parts.on_schedule > 0 && jan.expected_parts.on_schedule < jan.scheduled,
+      'expected is a probability-weighted estimate of the contract, never the contract itself');
+  });
+
+  test('completed months carry scheduled and actual but no expected (that comes from the snapshot, not the present)', () => {
+    const r = view(makeBook());
+    const nov = month(r, 'Nov 2026');
+    assert.strictEqual(nov.status, 'completed');
+    assert.strictEqual(nov.expected, null);
+    assert.strictEqual(nov.actual, 12 * AMOUNT);
+  });
+
+  test('every view is a sum over one ledger: project, rep and buyer totals equal the workspace total to the kobo', () => {
+    const r = view(makeBook({ overdueBuyers: [0, 3, 7] }));
+    const total = cents(r.totals.expected.base);
+    assert.strictEqual(r.breakdown.projects.reduce((n, p) => n + cents(p.expected.base), 0), total);
+    assert.strictEqual(r.breakdown.reps.reduce((n, p) => n + cents(p.expected.base), 0), total);
+    assert.strictEqual(r.breakdown.buyers.reduce((n, p) => n + cents(p.expected.base), 0), total);
+    assert.strictEqual(r.breakdown.projects.reduce((n, p) => n + cents(p.overdue_exposure), 0), cents(r.overdue.total));
+  });
+
+  test('scenarios are ordered worst <= base <= best for every month and every project', () => {
+    const r = view(makeBook({ overdueBuyers: [0, 1, 2] }));
+    for (const m of r.months.filter((x) => x.expected)) {
+      assert.ok(m.expected.worst <= m.expected.base && m.expected.base <= m.expected.best, `${m.label}: ${JSON.stringify(m.expected)}`);
+    }
+    for (const p of r.breakdown.projects) assert.ok(p.expected.worst <= p.expected.base && p.expected.base <= p.expected.best);
+  });
+
+  // ── Exclusions ──────────────────────────────────────────────────────────
+  test('exclusion: a waived installment is neither scheduled, expected nor overdue', () => {
+    const base = view(makeBook({ overdueBuyers: [0] }));
+    const waivedFuture = view(makeBook({ overdueBuyers: [0], waived: [[1, 1]] }));
+    assert.strictEqual(month(base, 'Jan 2027').scheduled - month(waivedFuture, 'Jan 2027').scheduled, AMOUNT);
+    assert.ok(month(waivedFuture, 'Jan 2027').expected.base < month(base, 'Jan 2027').expected.base);
+    const waivedOverdue = view(makeBook({ overdueBuyers: [0], waived: [[0, 0]] }));
+    assert.strictEqual(base.overdue.total, AMOUNT);
+    assert.strictEqual(waivedOverdue.overdue.total, 0, 'a waived overdue installment is not owed any more');
+    assert.strictEqual(waivedOverdue.overdue.projected_recovery, 0);
+  });
+
+  test('exclusion: only the ACTIVE plan counts — a superseded plan adds no scheduled, expected or overdue money', () => {
+    const baseline = view(makeBook({ overdueBuyers: [0] }));
+    const book = makeBook({ overdueBuyers: [0] });
+    // What a restructure leaves behind: a not-yet-due row on the old schedule
+    // and a waived one. Neither is a receivable any more.
+    book.reservations[0].plans.push({
+      id: 'old-plan', status: 'superseded',
+      schedule: [
+        { id: 'old-1', due_date: '2027-02-05', amount_due: 500000, status: 'pending', paid_at: null },
+        { id: 'old-2', due_date: '2026-11-05', amount_due: 500000, status: 'waived', paid_at: null },
+      ],
+    });
+    const withOld = view(book);
+    assert.deepStrictEqual(withOld.totals, baseline.totals);
+    assert.strictEqual(withOld.overdue.total, baseline.overdue.total);
+    assert.strictEqual(month(withOld, 'Feb 2027').scheduled, month(baseline, 'Feb 2027').scheduled);
+  });
+
+  test('exclusion: a cancelled reservation forecasts nothing, and does not count as a buyer', () => {
+    const baseline = view(makeBook());
+    const book = makeBook();
+    book.reservations.push({
+      id: 'r-x', status: 'cancelled', customer_id: 'c-x', sales_rep_id: 'rep-1', project_id: 'pA',
+      default_risk_score: null, escalation_stage: 'none',
+      plans: [{ id: 'pl-x', status: 'active', schedule: [{ id: 's-x', due_date: '2027-01-05', amount_due: 900000, status: 'pending', paid_at: null }] }],
+    });
+    const r = view(book);
+    assert.strictEqual(month(r, 'Jan 2027').scheduled, month(baseline, 'Jan 2027').scheduled);
+    assert.strictEqual(r.data_points.buyers_total, baseline.data_points.buyers_total);
+  });
+
+  test('exclusion: a reallocated payment is credit moved, not new cash — it reduces what is owed but is not "actual" again', () => {
+    const baseline = view(makeBook());
+    const book = makeBook();
+    book.payments.push({ id: 'moved', schedule_id: 's-0-1', amount: 60000, paid_at: '2026-12-02T09:00:00Z', reallocated_from_payment_id: 'orig' });
+    const r = view(book);
+    assert.strictEqual(month(r, 'Dec 2026').actual, month(baseline, 'Dec 2026').actual, 'cash is counted once');
+    assert.ok(month(r, 'Jan 2027').expected.base < month(baseline, 'Jan 2027').expected.base, 'but the installment it was applied to is now 60k lighter');
+    assert.strictEqual(month(r, 'Jan 2027').scheduled, month(baseline, 'Jan 2027').scheduled, 'the contract itself did not change');
+  });
+
+  test('a part-paid installment is netted: the cash is actual, only the balance is expected, and the contract is unchanged', () => {
+    const baseline = view(makeBook());
+    const book = makeBook();
+    book.payments.push({ id: 'part', schedule_id: 's-0-1', amount: 40000, paid_at: '2026-12-03T09:00:00Z', reallocated_from_payment_id: null });
+    const r = view(book);
+    assert.strictEqual(month(r, 'Dec 2026').actual, month(baseline, 'Dec 2026').actual + 40000);
+    assert.strictEqual(month(r, 'Jan 2027').scheduled, month(baseline, 'Jan 2027').scheduled);
+    assert.ok(month(r, 'Jan 2027').expected.base < month(baseline, 'Jan 2027').expected.base);
+
+    const overdueBook = makeBook({ overdueBuyers: [0] });
+    overdueBook.payments.push({ id: 'part2', schedule_id: 's-0-0', amount: 30000, paid_at: '2026-12-06T09:00:00Z', reallocated_from_payment_id: null });
+    assert.strictEqual(view(overdueBook).overdue.total, AMOUNT - 30000, 'overdue exposure is net of what has been paid against it');
+  });
+
+  await testAsync('exclusion: a voided payment never reaches the model — the loader drops it at the query, so its installment is still owed in full', async () => {
+    const tables = {
+      re_projects: [{ id: 'pA', name: 'Alpha', organization_id: 'org-v' }],
+      re_sales_reps: [],
+      re_customers: [{ id: 'c-1', organization_id: 'org-v', full_name: 'Buyer', credit_score: 100, promise_reliability_score: null }],
+      re_reservations: [{
+        id: 'r-1', organization_id: 'org-v', status: 'confirmed', customer_id: 'c-1', sales_rep_id: null, default_risk_score: null,
+        escalation_stage: 'none', re_units: { project_id: 'pA' },
+        re_installment_plans: [{ id: 'pl-1', status: 'active', deleted_at: null, re_installment_schedule: [
+          { id: 's-1', due_date: '2027-01-05', amount_due: 100000, status: 'pending', paid_at: null, deleted_at: null },
+          { id: 's-gone', due_date: '2027-02-05', amount_due: 700000, status: 'pending', paid_at: null, deleted_at: '2026-12-01T00:00:00Z' },
+        ] }],
+      }],
+      re_payments: [
+        { id: 'live', organization_id: 'org-v', schedule_id: 's-1', amount: 25000, paid_at: '2026-12-02T09:00:00Z', voided_at: null, reallocated_from_payment_id: null },
+        { id: 'voided', organization_id: 'org-v', schedule_id: 's-1', amount: 75000, paid_at: '2026-12-03T09:00:00Z', voided_at: '2026-12-04T00:00:00Z', reallocated_from_payment_id: null },
+        { id: 'other-org', organization_id: 'org-z', schedule_id: 's-1', amount: 999, paid_at: '2026-12-03T09:00:00Z', voided_at: null, reallocated_from_payment_id: null },
+      ],
+      re_action_outcomes: [],
+    };
+    const input = await withFakeStore(tables, () => fc.loadRevenueInputs('org-v', { now: NOW }));
+    assert.deepStrictEqual(input.payments.map((p) => p.id), ['live'], 'voided and other-org rows are not loaded');
+    assert.strictEqual(input.reservations[0].plans[0].schedule.length, 1, 'an installment stamped deleted_at is dropped even though embedded rows are unfiltered');
+    const r = fc.assembleRevenueForecast(fc.buildRevenueModel(input, { now: NOW }), { horizon: 3 });
+    assert.strictEqual(month(r, 'Dec 2026').actual, 25000, 'the voided 75k is not cash collected');
+    assert.strictEqual(month(r, 'Jan 2027').scheduled, 100000);
+  });
+
+  // ── Probability pieces ──────────────────────────────────────────────────
+  test('on-time probability: thin history is pulled toward the workspace rate; weak stored signals cap it; scenarios stay ordered', () => {
+    const prior = 0.9;
+    const none = fc.onTimeProbability({ totalDue: 0, defaultEvents: 0 }, prior);
+    assert.ok(Math.abs(none.base - prior) < 1e-9, 'no history reads as the workspace rate, not 100%');
+    const three = fc.onTimeProbability({ totalDue: 3, defaultEvents: 0 }, prior);
+    assert.ok(three.base < 1 && three.base > prior, 'three clean payments raise it but do not make it certain');
+    const long = fc.onTimeProbability({ totalDue: 30, defaultEvents: 0 }, prior);
+    assert.ok(long.base > three.base, 'more evidence, more weight on the buyer');
+
+    const risky = fc.onTimeProbability({ totalDue: 30, defaultEvents: 0 }, prior, { creditScore: 20 });
+    assert.ok(risky.base <= fc.REVENUE_MODEL.SIGNAL_CAPS.credit_tier.at_risk, 'a stored At-risk credit tier caps a clean history');
+    const unreliable = fc.onTimeProbability({ totalDue: 30, defaultEvents: 0 }, prior, { promiseReliability: 30 });
+    assert.ok(unreliable.base <= fc.REVENUE_MODEL.SIGNAL_CAPS.promise_reliability.cap);
+
+    for (const h of [{ totalDue: 0, defaultEvents: 0 }, { totalDue: 8, defaultEvents: 3 }, { totalDue: 30, defaultEvents: 0 }]) {
+      const p = fc.onTimeProbability(h, prior, { bestWindowRate: 1 });
+      assert.ok(p.worst <= p.base && p.base <= p.best, JSON.stringify(h));
+      assert.ok(p.worst >= 0 && p.best <= 1);
+    }
+    const leaky = fc.onTimeProbability({ totalDue: 30, defaultEvents: 0 }, 0.7);
+    assert.ok(leaky.worst <= 0.7 + 1e-9, 'worst case: a spotless buyer in a leaky workspace still carries the workspace miss rate');
+  });
+
+  test('recovery decays with age, is capped at 60%, and only a proven history lifts the cap', () => {
+    const h = (age, o) => fc.recoveryHazard(age, o);
+    assert.strictEqual(h(10), 0.6);
+    assert.ok(h(10) > h(45) && h(45) > h(75) && h(75) > h(120) && h(120) > h(400), 'older money is harder to get');
+    assert.strictEqual(h(10, { adj: 1.3 }), 0.6, 'even a buyer who always pays after a nudge cannot push past the cap');
+    assert.ok(Math.abs(h(10, { adj: 1.3, cap: 0.9 }) - 0.78) < 1e-9, 'unless the workspace history has earned a higher cap');
+    assert.ok(h(10, { mult: fc.REVENUE_MODEL.RECOVERY_MULT.worst }) < h(10) / 2, 'worst case: minimal recovery');
+  });
+
+  test('the recovery cap rises above 60% only with 20+ samples of this workspace recovering late money', () => {
+    const lateBook = (late, stillOverdue) => {
+      const book = makeBook({ buyers: 12, historyMonths: 4 });
+      let n = 0;
+      for (const r of book.reservations) for (const row of r.plans[0].schedule) {
+        if (row.status === 'paid' && n < late) { row.paid_at = `${row.due_date.slice(0, 8)}20T09:00:00Z`; n += 1; }
+      }
+      book.reservations.slice(0, stillOverdue).forEach((r) => { const row = r.plans[0].schedule.find((x) => x.id.endsWith('-0')); row.status = 'overdue'; row.paid_at = null; });
+      return book;
+    };
+    assert.strictEqual(build(lateBook(2, 1)).workspace.recovery_cap, 0.6, 'a handful of samples proves nothing');
+    const proven = build(lateBook(40, 1)).workspace;
+    assert.ok(proven.recovery_cap > 0.6 && proven.recovery_cap <= 0.9, `cap ${proven.recovery_cap} with history ${JSON.stringify(proven.recovery_history)}`);
+  });
+
+  test('the 60% cap is on the CUMULATIVE share: however long the window, no overdue balance counts as more than 60% recovered', () => {
+    const book = makeBook({ overdueBuyers: [0, 1, 2] }); // fresh debts: the fastest-recovering case there is
+    for (const horizon of [3, 6, 12]) {
+      const r = fc.assembleRevenueForecast(build(book), { horizon, includeBuyers: true });
+      for (const row of r.overdue.rows) {
+        assert.ok(row.recovery_percent <= 60, `${horizon}mo: ${row.recovery_percent}%`);
+      }
+      assert.ok(r.overdue.projected_recovery <= r.overdue.total * 0.6 + 0.01, `${horizon}mo: ${r.overdue.projected_recovery} of ${r.overdue.total}`);
+      for (const s of ['base', 'best', 'worst']) {
+        assert.ok(r.totals.projected_recovery[s] <= r.overdue.total * 0.6 + 0.01, `${horizon}mo ${s}`);
+      }
+    }
+    const twelve = fc.assembleRevenueForecast(build(book), { horizon: 12, includeBuyers: true });
+    assert.ok(twelve.overdue.rows.every((x) => x.recovery_percent > 40), 'and the cap is reached, not merely respected — the estimate is not zero');
+  });
+
+  test('the cap lifts, to at most 90%, only when this workspace has proven it recovers late money', () => {
+    const lateBook = (late) => {
+      const book = makeBook({ buyers: 12, historyMonths: 4 });
+      let n = 0;
+      for (const r of book.reservations) for (const row of r.plans[0].schedule) {
+        if (row.status === 'paid' && n < late) { row.paid_at = `${row.due_date.slice(0, 8)}20T09:00:00Z`; n += 1; }
+      }
+      const first = book.reservations[0].plans[0].schedule.find((x) => x.id.endsWith('-0'));
+      first.status = 'overdue'; first.paid_at = null;
+      book.payments = book.payments.filter((p) => p.schedule_id !== first.id);
+      return book;
+    };
+    const pct = (book) => fc.assembleRevenueForecast(build(book), { horizon: 12, includeBuyers: true }).overdue.rows[0].recovery_percent;
+    assert.ok(pct(lateBook(2)) <= 60);
+    const proven = pct(lateBook(40));
+    assert.ok(proven > 60 && proven <= 90, `${proven}%`);
+  });
+
+  test('action outcomes tilt recovery: a recent "paid within 7d" raises it, "no_response" lowers it, both bounded', () => {
+    assert.ok(fc.outcomeAdjustment(['paid_within_7d']) > 1);
+    assert.ok(fc.outcomeAdjustment(['paid_within_24h', 'paid_within_7d']) > fc.outcomeAdjustment(['paid_within_7d']));
+    assert.ok(fc.outcomeAdjustment(['no_response']) < 1);
+    assert.strictEqual(fc.outcomeAdjustment([]), 1);
+    assert.strictEqual(fc.outcomeAdjustment(Array(10).fill('no_response')), fc.outcomeAdjustment(['no_response', 'no_response']), 'two data points are as far as it goes');
+    assert.ok(fc.outcomeAdjustment(Array(10).fill('paid_within_7d')) <= 1.3);
+
+    // A debt 126 days old (due 5 Aug): far enough down the decay curve that the
+    // 60% ceiling is not what limits it, so the tilt is visible.
+    const recoveryOf = (outcomes) => {
+      const book = makeBook({ overdueBuyers: [1, 2] });
+      const row = book.reservations[0].plans[0].schedule.find((s) => s.due_date === dueFor(-4));
+      row.status = 'overdue'; row.paid_at = null;
+      book.payments = book.payments.filter((p) => p.schedule_id !== row.id);
+      book.outcomes = outcomes;
+      return fc.assembleRevenueForecast(build(book), { horizon: 6, includeBuyers: true }).overdue.rows.find((x) => x.customer_id === 'c-0').projected_recovery;
+    };
+    const recent = '2026-12-01T09:00:00Z';
+    const neutral = recoveryOf([]);
+    assert.ok(neutral > 0);
+    assert.ok(recoveryOf([{ customer_id: 'c-0', outcome_type: 'no_response', outcome_recorded_at: recent }]) < neutral);
+    assert.ok(recoveryOf([{ customer_id: 'c-0', outcome_type: 'paid_within_7d', outcome_recorded_at: recent }]) > neutral);
+    // Older than the 90-day window: ignored.
+    assert.strictEqual(recoveryOf([{ customer_id: 'c-0', outcome_type: 'no_response', outcome_recorded_at: '2026-06-01T09:00:00Z' }]), neutral);
+  });
+
+  test('a default_risk_score at the stored HIGH threshold lowers that deal\'s expected cash', () => {
+    const baseline = view(makeBook());
+    const risky = makeBook();
+    risky.reservations.forEach((r) => { r.default_risk_score = 85; });
+    assert.ok(view(risky).totals.expected.base < baseline.totals.expected.base);
+  });
+
+  // ── Data sufficiency ────────────────────────────────────────────────────
+  test('sufficiency: 10 buyers with 3+ completed months → predictive; counts of buyers and payments are returned', () => {
+    const r = view(makeBook({ buyers: 10, historyMonths: 3 }));
+    assert.strictEqual(r.data_sufficient, true);
+    assert.strictEqual(r.mode, 'predictive');
+    assert.strictEqual(r.label, null);
+    assert.strictEqual(r.data_points.buyers_used, 10);
+    assert.strictEqual(r.data_points.buyers_total, 10);
+    assert.strictEqual(r.data_points.payments_used, 10 * (3 + 1), 'every real payment from those buyers: 3 completed + this month\'s');
+    assert.strictEqual(r.data_points.installments_observed, 10 * (3 + 1), 'resolved installments those buyers have behind them');
+    assert.strictEqual(r.scenarios_available, true);
+    assert.notStrictEqual(r.reliability.coverage_percent, null);
+  });
+
+  test('sufficiency: 9 buyers is not enough, however long their history', () => {
+    const r = view(makeBook({ buyers: 9, historyMonths: 8 }));
+    assert.strictEqual(r.data_sufficient, false);
+    assert.strictEqual(r.mode, 'schedule_only');
+  });
+
+  test('sufficiency: 10 buyers with only 2 completed months is not enough', () => {
+    const r = view(makeBook({ buyers: 10, historyMonths: 2 }));
+    assert.strictEqual(r.data_sufficient, false);
+  });
+
+  test('fallback: schedule-only mode is labelled, shows no confidence figure, and projects the contract and nothing more', () => {
+    const r = view(makeBook({ buyers: 6, historyMonths: 6, overdueBuyers: [0, 1] }));
+    assert.strictEqual(r.data_sufficient, false);
+    assert.strictEqual(r.label, 'Based on contractual schedule only');
+    assert.strictEqual(r.reliability.coverage_percent, null, 'no confidence percentage');
+    assert.strictEqual(r.reliability.level, 'insufficient');
+    assert.strictEqual(r.scenarios_available, false);
+    assert.deepStrictEqual([r.data_points.buyers_used, r.data_points.payments_used, r.data_points.installments_observed], [0, 0, 0]);
+    for (const m of r.months.filter((x) => x.status === 'future')) {
+      assert.strictEqual(m.expected.base, m.scheduled, `${m.label}: expected is the schedule`);
+      assert.strictEqual(m.expected.best, m.expected.base);
+      assert.strictEqual(m.expected.worst, m.expected.base);
+    }
+    assert.strictEqual(r.overdue.total, 2 * AMOUNT, 'overdue money is still reported …');
+    assert.strictEqual(r.overdue.projected_recovery, 0, '… but not guessed at');
+    for (const row of r.overdue.rows) assert.strictEqual(row.recovery_percent, null, 'no estimate is not a 0% estimate');
+    assert.strictEqual(month(r, 'Dec 2026').expected.base, month(r, 'Dec 2026').actual, 'this month: what was collected, since nothing remains scheduled');
+    for (const b of r.breakdown.buyers) assert.strictEqual(b.on_time_probability_percent, null);
+  });
+
+  test('the summary card says the same thing and carries the same label; it is hidden when there are no reservations', () => {
+    const sufficient = fc.assembleRevenueSummary(build(makeBook({ overdueBuyers: [0] })), {});
+    assert.strictEqual(sufficient.has_reservations, true);
+    assert.strictEqual(sufficient.period_label, 'Dec 2026');
+    assert.strictEqual(sufficient.collected_so_far, 11 * AMOUNT);
+    assert.strictEqual(cents(sufficient.expected), cents(sufficient.collected_so_far + sufficient.remaining));
+    assert.ok(sufficient.remaining >= 0);
+    const thin = fc.assembleRevenueSummary(build(makeBook({ buyers: 3 })), {});
+    assert.strictEqual(thin.label, 'Based on contractual schedule only');
+    const empty = fc.assembleRevenueSummary(build({ reservations: [], payments: [], customers: [], projects: [], reps: [] }), {});
+    assert.strictEqual(empty.has_reservations, false);
+    assert.strictEqual(empty.expected, 0);
+  });
+
+  test('the summary honours the dashboard project filter, and a rep\'s own scope on top of it', () => {
+    const model = build(makeBook({ overdueBuyers: [0] }));
+    const all = fc.assembleRevenueSummary(model, {});
+    const inA = fc.assembleRevenueSummary(model, { projectId: 'pA' });
+    const inB = fc.assembleRevenueSummary(model, { projectId: 'pB' });
+    assert.strictEqual(cents(inA.expected) + cents(inB.expected), cents(all.expected), 'the projects add up to the workspace');
+    assert.strictEqual(cents(inA.collected_so_far) + cents(inB.collected_so_far), cents(all.collected_so_far));
+    const mineInA = fc.assembleRevenueSummary(model, { projectId: 'pA', repIds: ['rep-2'] });
+    assert.ok(mineInA.expected < inA.expected && mineInA.expected > 0);
+    assert.strictEqual(fc.assembleRevenueSummary(model, { projectId: 'nowhere' }).has_reservations, false);
+  });
+
+  // ── Snapshots ───────────────────────────────────────────────────────────
+  test('snapshot rows: one per project per month for the current month and the next two, in naira, with reproducible assumptions', () => {
+    const model = build(makeBook({ overdueBuyers: [0] }));
+    const rows = fc.buildSnapshotRows(model, 'org-1', { generatedAt: NOW });
+    assert.strictEqual(rows.length, 2 * fc.REVENUE_MODEL.SNAPSHOT_PERIODS);
+    assert.deepStrictEqual([...new Set(rows.map((r) => r.period_start))], ['2026-12-01', '2027-01-01', '2027-02-01']);
+    for (const r of rows) {
+      assert.strictEqual(r.organization_id, 'org-1');
+      assert.strictEqual(r.generated_on, '2026-12-09');
+      assert.strictEqual(r.methodology_version, 'rules-v1');
+      assert.strictEqual(r.data_sufficient, true);
+      assert.strictEqual(r.data_points_used, 12);
+      for (const k of ['scheduled_amount', 'expected_amount', 'best_amount', 'worst_amount', 'overdue_exposure', 'projected_recovery']) {
+        assert.strictEqual(typeof r[k], 'number', k);
+        assert.strictEqual(cents(r[k]) / 100, r[k], `${k} is whole kobo`);
+      }
+      assert.ok(r.worst_amount <= r.expected_amount && r.expected_amount <= r.best_amount);
+      assert.ok(r.assumptions.constants && r.assumptions.pooled_on_time_rate > 0, 'enough to reproduce the calculation');
+    }
+    const dec = rows.filter((r) => r.period_start === '2026-12-01');
+    const wholeBook = view(makeBook({ overdueBuyers: [0] }));
+    assert.strictEqual(dec.reduce((n, r) => n + cents(r.expected_amount), 0), cents(month(wholeBook, 'Dec 2026').expected.base),
+      'the workspace month is exactly the sum of its project rows');
+  });
+
+  test('snapshot rows: an empty project leaves nothing to remember, and an insufficient workspace is stamped data_sufficient=false', () => {
+    const book = makeBook({ buyers: 4 });
+    book.projects.push({ id: 'pEmpty', name: 'Nothing here' });
+    const rows = fc.buildSnapshotRows(build(book), 'org-1', { generatedAt: NOW });
+    assert.ok(rows.every((r) => r.project_id !== 'pEmpty'));
+    assert.ok(rows.length > 0 && rows.every((r) => r.data_sufficient === false && r.data_points_used === 0));
+  });
+
+  await testAsync('snapshot uniqueness: the first view of the day takes one, every later view that day takes none', async () => {
+    const tables = {};
+    const uniques = { re_forecast_snapshots: [['organization_id', 'project_id', 'period_start', 'generated_on']] };
+    const model = build(makeBook());
+    const first = await withFakeStore(tables, () => fc.takeSnapshotsIfDue('org-1', model), uniques);
+    assert.strictEqual(first.taken, true);
+    const count = tables.re_forecast_snapshots.length;
+    assert.strictEqual(count, 6);
+    const second = await withFakeStore(tables, () => fc.takeSnapshotsIfDue('org-1', model), uniques);
+    assert.deepStrictEqual(second, { taken: false, reason: 'already_taken_today' });
+    assert.strictEqual(tables.re_forecast_snapshots.length, count, 'no duplicate rows');
+    const otherOrg = await withFakeStore(tables, () => fc.takeSnapshotsIfDue('org-2', model), uniques);
+    assert.strictEqual(otherOrg.taken, true, 'another workspace is unaffected');
+  });
+
+  await testAsync('snapshot uniqueness: two requests racing past the existence check — the loser is refused by the index and treated as "already taken"', async () => {
+    const original = supabaseRaw.from;
+    supabaseRaw.from = () => ({
+      select: () => ({ is: () => ({ eq: () => ({ eq: () => ({ limit: async () => ({ data: [], error: null }) }) }) }) }),
+      insert: async () => ({ error: { code: '23505', message: 'duplicate key value violates unique constraint "uniq_re_forecast_snapshot_day"' } }),
+    });
+    try {
+      const result = await fc.takeSnapshotsIfDue('org-1', build(makeBook()));
+      assert.deepStrictEqual(result, { taken: false, reason: 'already_taken_today' });
+    } finally { supabaseRaw.from = original; }
+  });
+
+  await testAsync('snapshot uniqueness: any other insert error is not swallowed', async () => {
+    const original = supabaseRaw.from;
+    supabaseRaw.from = () => ({
+      select: () => ({ is: () => ({ eq: () => ({ eq: () => ({ limit: async () => ({ data: [], error: null }) }) }) }) }),
+      insert: async () => ({ error: { code: '42501', message: 'permission denied for table re_forecast_snapshots' } }),
+    });
+    try {
+      await assert.rejects(fc.takeSnapshotsIfDue('org-1', build(makeBook())), (e) => e.code === '42501');
+    } finally { supabaseRaw.from = original; }
+  });
+
+  test('snapshots are soft-deletable and leave and return with their project', () => {
+    assert.ok(SOFT_DELETABLE.has('re_forecast_snapshots'), 'reads are filtered live');
+    assert.ok(CHILDREN.re_projects.some(([t, col]) => t === 're_forecast_snapshots' && col === 'project_id'));
+  });
+
+  // ── Accuracy ────────────────────────────────────────────────────────────
+  test('isPeriodComplete: a month is complete only once its last day is behind us', () => {
+    assert.strictEqual(fc.isPeriodComplete('2026-11-30', '2026-12-01'), true);
+    assert.strictEqual(fc.isPeriodComplete('2026-12-31', '2026-12-31'), false, 'its last day is today: not yet');
+    assert.strictEqual(fc.isPeriodComplete('2026-12-31', '2026-12-09'), false);
+    assert.strictEqual(fc.isPeriodComplete('2026-12-31', '2027-01-01'), true);
+  });
+
+  function accuracyInput(spec, today = '2026-12-09') {
+    const periods = spec.map((s) => ({ start: s.start, end: s.end, label: s.start.slice(0, 7), offset: 0 }));
+    const baselineByPeriod = new Map(spec.filter((s) => s.forecast != null).map((s) => [s.start, {
+      expected: s.forecast, best: s.forecast * 1.1, worst: s.forecast * 0.9, scheduled: s.forecast, data_sufficient: true, generated_on: s.start,
+    }]));
+    const actualByPeriod = new Map(spec.map((s) => [s.start, s.actual]));
+    return { today, periods, baselineByPeriod, actualByPeriod };
+  }
+
+  test('no variance on an incomplete period: the month in progress gets neither a variance nor an actual, even when handed both', () => {
+    const out = fc.buildAccuracyRows(accuracyInput([
+      { start: '2026-12-01', end: '2026-12-31', forecast: 1000000, actual: 400000 }, // still running
+      { start: '2026-11-01', end: '2026-11-30', forecast: 1000000, actual: 900000 },
+    ]));
+    const dec = out.rows.find((r) => r.period_start === '2026-12-01');
+    assert.strictEqual(dec.completed, false);
+    assert.strictEqual(dec.variance, null);
+    assert.strictEqual(dec.variance_percent, null);
+    assert.strictEqual(dec.overestimated, null);
+    assert.strictEqual(dec.actual, null, 'and the partial actual is not shown as if it were final');
+    assert.strictEqual(out.completed_months_with_forecast, 1, 'it does not count toward the accuracy record');
+    assert.strictEqual(out.overestimate.months_over, 1);
+    const nov = out.rows.find((r) => r.period_start === '2026-11-01');
+    assert.strictEqual(nov.variance, -100000);
+    assert.strictEqual(nov.variance_percent, -10);
+    assert.strictEqual(nov.overestimated, true);
+  });
+
+  test('accuracy: forecast, actual and variance per completed month; underestimates and exact hits are not overestimates; no snapshot means no variance', () => {
+    const out = fc.buildAccuracyRows(accuracyInput([
+      { start: '2026-11-01', end: '2026-11-30', forecast: 1000000, actual: 1200000 },
+      { start: '2026-10-01', end: '2026-10-31', forecast: 1000000, actual: 1000000 },
+      { start: '2026-09-01', end: '2026-09-30', forecast: null, actual: 700000 },
+    ]));
+    const [nov, oct, sep] = out.rows;
+    assert.strictEqual(nov.variance, 200000);
+    assert.strictEqual(nov.overestimated, false);
+    assert.strictEqual(oct.variance, 0);
+    assert.strictEqual(oct.overestimated, false);
+    assert.strictEqual(sep.has_forecast, false);
+    assert.strictEqual(sep.variance, null);
+    assert.strictEqual(sep.actual, 700000, 'a completed month still shows what really happened');
+    assert.strictEqual(out.available, true);
+  });
+
+  test('accuracy view needs 2+ completed months with a forecast', () => {
+    assert.strictEqual(fc.buildAccuracyRows(accuracyInput([{ start: '2026-11-01', end: '2026-11-30', forecast: 100, actual: 90 }])).available, false);
+    assert.strictEqual(fc.buildAccuracyRows(accuracyInput([
+      { start: '2026-11-01', end: '2026-11-30', forecast: 100, actual: 90 },
+      { start: '2026-10-01', end: '2026-10-31', forecast: 100, actual: 90 },
+    ])).available, true);
+  });
+
+  test('overestimate flag: raised at 4 of the last 6 completed months, not at 3', () => {
+    const months = (overs) => {
+      const spec = [];
+      for (let i = 0; i < 6; i += 1) {
+        const m = 11 - i; // Nov … Jun
+        const start = `2026-${String(m).padStart(2, '0')}-01`;
+        const end = `2026-${String(m).padStart(2, '0')}-${m === 11 || m === 9 || m === 6 ? '30' : '31'}`;
+        spec.push({ start, end, forecast: 1000, actual: i < overs ? 800 : 1200 });
+      }
+      return fc.buildAccuracyRows(accuracyInput(spec)).overestimate;
+    };
+    assert.deepStrictEqual([months(3).months_over, months(3).flagged], [3, false]);
+    assert.deepStrictEqual([months(4).months_over, months(4).flagged], [4, true]);
+    assert.strictEqual(months(6).flagged, true);
+    assert.strictEqual(months(0).flagged, false);
+  });
+
+  await testAsync('accuracy read: the forecast for a month is the last snapshot taken ON OR BEFORE its first day — later ones are hindsight', async () => {
+    const org = 'org-acc';
+    const snap = (generated_on, period_start, expected, extra = {}) => ({
+      organization_id: org, project_id: 'pA', period_start, period_end: period_start, generated_on, deleted_at: null,
+      scheduled_amount: expected, expected_amount: expected, best_amount: expected, worst_amount: expected,
+      overdue_exposure: 0, projected_recovery: 0, data_sufficient: true, ...extra,
+    });
+    const tables = {
+      re_projects: [{ id: 'pA', name: 'Alpha', organization_id: org }],
+      re_sales_reps: [], re_customers: [{ id: 'c-1', organization_id: org, full_name: 'B', credit_score: 100, promise_reliability_score: null }],
+      re_reservations: [{
+        id: 'r-1', organization_id: org, status: 'confirmed', customer_id: 'c-1', sales_rep_id: null, default_risk_score: null, escalation_stage: 'none',
+        re_units: { project_id: 'pA' },
+        re_installment_plans: [{ id: 'pl', status: 'active', deleted_at: null, re_installment_schedule: [
+          { id: 's-oct', due_date: '2026-10-05', amount_due: 100000, status: 'paid', paid_at: '2026-10-06T09:00:00Z', deleted_at: null },
+          { id: 's-nov', due_date: '2026-11-05', amount_due: 100000, status: 'paid', paid_at: '2026-11-07T09:00:00Z', deleted_at: null },
+        ] }],
+      }],
+      re_payments: [
+        { id: 'p1', organization_id: org, schedule_id: 's-oct', amount: 100000, paid_at: '2026-10-06T09:00:00Z', voided_at: null, reallocated_from_payment_id: null },
+        { id: 'p2', organization_id: org, schedule_id: 's-nov', amount: 100000, paid_at: '2026-11-07T09:00:00Z', voided_at: null, reallocated_from_payment_id: null },
+      ],
+      re_action_outcomes: [],
+      re_forecast_snapshots: [
+        snap('2026-09-20', '2026-10-01', 777777),   // older than the first-of-month one: loses to it
+        snap('2026-10-01', '2026-10-01', 150000),   // the baseline for October
+        snap('2026-10-15', '2026-10-01', 90000),    // taken mid-month: hindsight, ignored
+        snap('2026-11-01', '2026-11-01', 100000),
+        snap('2026-12-01', '2026-12-01', 500000),   // December is still running: never compared
+      ],
+    };
+    const out = await withFakeStore(tables, () => fc.getRevenueForecastAccuracy(org, { fresh: true, now: NOW }));
+    const oct = out.rows.find((r) => r.period_start === '2026-10-01');
+    const nov = out.rows.find((r) => r.period_start === '2026-11-01');
+    assert.strictEqual(oct.forecast.base, 150000);
+    assert.strictEqual(oct.snapshot_date, '2026-10-01');
+    assert.strictEqual(oct.actual, 100000);
+    assert.strictEqual(oct.variance, -50000);
+    assert.strictEqual(oct.overestimated, true);
+    assert.strictEqual(nov.variance, 0);
+    assert.strictEqual(out.rows.find((r) => r.period_start === '2026-12-01'), undefined, 'the current month is not in the record at all');
+    assert.strictEqual(out.completed_months_with_forecast, 2);
+    assert.strictEqual(out.available, true);
+  });
+
+  await testAsync('accuracy read: a project filter narrows both the forecast and the actual to that project; an unknown project is not found', async () => {
+    const org = 'org-acc2';
+    const tables = {
+      re_projects: [{ id: 'pA', name: 'A', organization_id: org }],
+      re_sales_reps: [], re_customers: [], re_reservations: [], re_payments: [], re_action_outcomes: [], re_forecast_snapshots: [],
+    };
+    const res = await withFakeStore(tables, () => fc.getRevenueForecastAccuracy(org, { fresh: true, now: NOW, projectId: 'nope' }));
+    assert.deepStrictEqual(res, { notFound: true });
+  });
+
+  // ── Role gating ─────────────────────────────────────────────────────────
+  test('permissions: forecast.read is owner/director/sales executive; forecast.accuracy is owner/director; Collections and Documentation have neither', () => {
+    const matrix = {
+      owner: [true, true], sales_director: [true, true], sales_rep: [true, false], collections: [false, false], documentation: [false, false],
+    };
+    for (const [role, [read, accuracy]] of Object.entries(matrix)) {
+      assert.strictEqual(canAccess(role, 'forecast.read'), read, `${role} forecast.read`);
+      assert.strictEqual(canAccess(role, 'forecast.accuracy'), accuracy, `${role} forecast.accuracy`);
+    }
+    assert.strictEqual(canAccess('documentation', 'financial.view'), false, 'the content gate Documentation never passes');
+    assert.strictEqual(canAccess('sales_director', 'reports.forecast'), false, 'the owner-only AI forecast did not widen');
+    assert.strictEqual(canAccess('branch_manager', 'forecast.read', null), false, 'a branch manager gets it only when the owner switches on Branch reporting');
+    assert.strictEqual(canAccess('branch_manager', 'forecast.read', { reporting: true }), true);
+    assert.strictEqual(canAccess('branch_manager', 'forecast.accuracy', { reporting: true }), true);
+  });
+
+  async function withReportsApp(role, fn) {
+    const app = express();
+    app.use((req, _res, next) => { req.orgId = 'org-1'; req.userId = 'u-1'; req.orgRole = role; req.orgBranchPermissions = null; next(); });
+    app.use('/', reportsRouter);
+    app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
+    const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    try { return await fn(`http://127.0.0.1:${server.address().port}`); } finally { server.close(); }
+  }
+
+  await testAsync('role gating over HTTP: Documentation and Collections are refused on all three routes, before any figure is computed', async () => {
+    const calls = [];
+    const saved = { f: fc.getRevenueForecast, a: fc.getRevenueForecastAccuracy, s: fc.getRevenueForecastSummary };
+    fc.getRevenueForecast = async (...a) => { calls.push(a); return {}; };
+    fc.getRevenueForecastAccuracy = async (...a) => { calls.push(a); return {}; };
+    fc.getRevenueForecastSummary = async (...a) => { calls.push(a); return {}; };
+    try {
+      for (const role of ['documentation', 'collections']) {
+        await withReportsApp(role, async (base) => {
+          for (const path of ['/revenue-forecast', '/revenue-forecast/accuracy', '/revenue-forecast/summary']) {
+            const res = await fetch(base + path);
+            assert.strictEqual(res.status, 403, `${role} ${path}`);
+            assert.strictEqual((await res.json()).code, 'forbidden');
+          }
+        });
+      }
+      assert.strictEqual(calls.length, 0, 'the service was never reached');
+    } finally { Object.assign(fc, { getRevenueForecast: saved.f, getRevenueForecastAccuracy: saved.a, getRevenueForecastSummary: saved.s }); }
+  });
+
+  await testAsync('role gating over HTTP: a Sales Executive is scoped to their own re_sales_reps rows, gets no rep breakdown, no accuracy view and no contractor outflows', async () => {
+    const calls = {};
+    const saved = { f: fc.getRevenueForecast, a: fc.getRevenueForecastAccuracy, s: fc.getRevenueForecastSummary };
+    fc.getRevenueForecast = async (org, opts) => { calls.forecast = opts; return { ok: true }; };
+    fc.getRevenueForecastAccuracy = async () => { calls.accuracy = true; return {}; };
+    fc.getRevenueForecastSummary = async (org, opts) => { calls.summary = opts; return { ok: true }; };
+    const tables = { re_sales_reps: [{ id: 'rep-mine', organization_id: 'org-1', user_id: 'u-1' }, { id: 'rep-theirs', organization_id: 'org-1', user_id: 'u-9' }] };
+    try {
+      await withFakeStore(tables, () => withReportsApp('sales_rep', async (base) => {
+        assert.strictEqual((await fetch(`${base}/revenue-forecast?horizon=3`)).status, 200);
+        assert.strictEqual((await fetch(`${base}/revenue-forecast/summary`)).status, 200);
+        assert.strictEqual((await fetch(`${base}/revenue-forecast/accuracy`)).status, 403, 'accuracy is built from whole-workspace snapshots');
+      }));
+      assert.deepStrictEqual(calls.forecast.repIds, ['rep-mine'], 'resolved through re_sales_reps.user_id, never sales_rep_id = userId');
+      assert.strictEqual(calls.forecast.includeReps, false);
+      assert.strictEqual(calls.forecast.includeBuyers, true, 'they hold financial.view');
+      assert.strictEqual(calls.forecast.includeOutflows, false);
+      assert.strictEqual(calls.forecast.horizon, 3);
+      assert.deepStrictEqual(calls.summary.repIds, ['rep-mine']);
+      assert.strictEqual(calls.accuracy, undefined);
+    } finally { Object.assign(fc, { getRevenueForecast: saved.f, getRevenueForecastAccuracy: saved.a, getRevenueForecastSummary: saved.s }); }
+  });
+
+  await testAsync('role gating over HTTP: an owner sees the whole book plus contractor outflows; a director the whole book without them; bad input is a 400', async () => {
+    const seen = {};
+    const saved = { f: fc.getRevenueForecast, a: fc.getRevenueForecastAccuracy };
+    fc.getRevenueForecast = async (org, opts) => { seen.last = opts; return { ok: true }; };
+    fc.getRevenueForecastAccuracy = async (org, opts) => { seen.accuracy = opts; return { ok: true }; };
+    try {
+      await withReportsApp('owner', async (base) => {
+        assert.strictEqual((await fetch(`${base}/revenue-forecast`)).status, 200);
+        assert.strictEqual(seen.last.repIds, null);
+        assert.strictEqual(seen.last.includeReps, true);
+        assert.strictEqual(seen.last.includeOutflows, true);
+        assert.strictEqual(seen.last.horizon, 6, 'defaults to six months');
+        assert.strictEqual((await fetch(`${base}/revenue-forecast?horizon=12&project_id=0f8fad5b-d9cb-469f-a165-70867728950e`)).status, 200);
+        assert.strictEqual(seen.last.projectId, '0f8fad5b-d9cb-469f-a165-70867728950e');
+        assert.strictEqual((await fetch(`${base}/revenue-forecast?horizon=12&projectId=0f8fad5b-d9cb-469f-a165-70867728950e`)).status, 200, 'projectId is accepted as an alias');
+        assert.strictEqual((await fetch(`${base}/revenue-forecast?horizon=5`)).status, 400, 'only 3, 6 or 12');
+        assert.strictEqual((await fetch(`${base}/revenue-forecast?horizon=abc`)).status, 400);
+        assert.strictEqual((await fetch(`${base}/revenue-forecast?project_id=not-a-uuid`)).status, 400);
+        assert.strictEqual((await fetch(`${base}/revenue-forecast/accuracy`)).status, 200);
+        assert.strictEqual((await fetch(`${base}/revenue-forecast/summary?project_id=not-a-uuid`)).status, 400);
+        assert.strictEqual((await fetch(`${base}/revenue-forecast/accuracy?project_id=not-a-uuid`)).status, 400);
+      });
+      await withReportsApp('sales_director', async (base) => {
+        assert.strictEqual((await fetch(`${base}/revenue-forecast`)).status, 200);
+        assert.strictEqual(seen.last.repIds, null);
+        assert.strictEqual(seen.last.includeOutflows, false, 'contractor outflows are owner-only (contractors.manage)');
+        assert.strictEqual((await fetch(`${base}/revenue-forecast/accuracy`)).status, 200);
+      });
+    } finally { Object.assign(fc, { getRevenueForecast: saved.f, getRevenueForecastAccuracy: saved.a }); }
+  });
+
+  test('own-records scope: a Sales Executive\'s figures are the same arithmetic over only their reservations', () => {
+    const model = build(makeBook({ overdueBuyers: [0, 1] }));
+    const own = fc.assembleRevenueForecast(model, { horizon: 6, repIds: ['rep-2'], includeReps: false });
+    const all = fc.assembleRevenueForecast(model, { horizon: 6 });
+    assert.strictEqual(own.scope, 'own');
+    assert.strictEqual(all.scope, 'workspace');
+    assert.strictEqual(own.breakdown.reps, null, 'the only rep they could see is themselves');
+    assert.ok(own.breakdown.buyers.every((b) => Number(b.customer_id.slice(2)) % 2 === 1), 'only rep-2\'s buyers');
+    assert.strictEqual(own.breakdown.buyers.length, 6);
+    const rep2 = all.breakdown.reps.find((r) => r.rep_id === 'rep-2');
+    assert.strictEqual(cents(own.totals.expected.base), cents(rep2.expected.base), 'identical to what the director sees on that rep\'s row');
+    assert.strictEqual(own.overdue.total, AMOUNT, 'only their own overdue buyer (c-1); c-0 is rep-1\'s');
+    assert.strictEqual(own.overdue.rows.length, 1);
+    assert.strictEqual(own.data_points.buyers_total, 6, 'the evidence is described from their own seat, not the company head-count');
+    assert.ok(own.totals.scheduled < all.totals.scheduled);
+  });
+
+  test('own-records scope: a rep with no re_sales_reps row sees nothing at all — and the dashboard card hides itself', () => {
+    const model = build(makeBook());
+    const none = fc.assembleRevenueForecast(model, { horizon: 6, repIds: [], includeReps: false });
+    assert.strictEqual(none.totals.scheduled, 0);
+    assert.strictEqual(none.totals.expected.base, 0);
+    assert.strictEqual(none.has_reservations, false);
+    assert.deepStrictEqual(none.breakdown.buyers, []);
+    assert.strictEqual(fc.assembleRevenueSummary(model, { repIds: [] }).has_reservations, false);
+  });
+
+  test('buyer-level data needs financial.view: without it there are no buyer rows and no buyer names anywhere in the answer', () => {
+    const model = build(makeBook({ overdueBuyers: [0, 1] }));
+    const r = fc.assembleRevenueForecast(model, { horizon: 6, includeBuyers: false });
+    assert.strictEqual(r.breakdown.buyers, null);
+    assert.strictEqual(r.overdue.rows, null);
+    assert.ok(!JSON.stringify(r).includes('Buyer 0') && !JSON.stringify(r).includes('c-0'), 'no buyer name or id leaks through any other field');
+    assert.ok(r.breakdown.projects.length > 0, 'project-level figures are still there');
+    assert.ok(r.overdue.buckets.some((b) => b.amount > 0), 'and the overdue buckets, which name nobody');
+  });
+
+  test('contractor outflows (owner only) are netted against expected collections, month by month', () => {
+    const model = build(makeBook());
+    const none = fc.assembleRevenueForecast(model, { horizon: 3 });
+    assert.strictEqual(none.outflows, null);
+    const r = fc.assembleRevenueForecast(model, {
+      horizon: 3,
+      outflows: [
+        { amount: 300000, due_date: '2026-11-20', status: 'overdue' }, // already late: due now
+        { amount: 500000, due_date: '2027-01-15', status: 'pending' },
+        { amount: 900000, due_date: '2028-01-15', status: 'pending' }, // beyond the horizon
+      ],
+    });
+    assert.deepStrictEqual(r.outflows.by_month.map((m) => m.contractor_payments_due), [300000, 500000, 0]);
+    const [dec, jan] = r.outflows.by_month;
+    assert.strictEqual(cents(dec.net_base), cents(dec.cumulative_expected_base - 300000));
+    assert.strictEqual(cents(jan.cumulative_contractor_payments), cents(800000));
+    assert.match(r.outflows.note, /cash on hand/i, 'it says what it leaves out');
+  });
+
+  test('a snapshot is taken from the WHOLE workspace even when the caller is scoped to one rep', () => {
+    const model = build(makeBook());
+    const rows = fc.buildSnapshotRows(model, 'org-1', { generatedAt: NOW });
+    const decTotal = rows.filter((r) => r.period_start === '2026-12-01').reduce((n, r) => n + cents(r.expected_amount), 0);
+    assert.strictEqual(decTotal, cents(month(fc.assembleRevenueForecast(model, { horizon: 3 }), 'Dec 2026').expected.base));
+    assert.ok(decTotal > cents(month(fc.assembleRevenueForecast(model, { horizon: 3, repIds: ['rep-1'] }), 'Dec 2026').expected.base));
+  });
+
+  // ── One overdue figure: dashboard tile === forecast ─────────────────────
+  section('Overdue — one shared function behind the dashboard tile and the forecast');
+  const overdueSvc = require('../services/overdueService');
+  const { supabaseAdmin } = require('../middleware/orgContext');
+  const dashboardRouter = require('../routes/dashboard');
+  const clock = new Date();
+  const through = overdueSvc.overdueThroughDate(clock);
+  const shift = (iso, days) => new Date(Date.parse(`${iso}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+
+  // Seven installments, each its own reservation/plan, chosen so every rule matters.
+  const ROWS = [
+    { id: 'A', due: shift(through, -30), amount: 400000, status: 'overdue', plan: 'active', resv: 'confirmed', note: 'part-paid 120k -> owes 280k' },
+    { id: 'B', due: through, amount: 100000, status: 'pending', plan: 'active', resv: 'confirmed', note: 'pending but past the 6pm cutoff (sweep not run) -> owes 100k' },
+    { id: 'C', due: shift(through, 2), amount: 90000, status: 'pending', plan: 'active', resv: 'confirmed', note: 'not yet due -> 0' },
+    { id: 'D', due: shift(through, -10), amount: 200000, status: 'overdue', plan: 'active', resv: 'confirmed', note: 'a VOIDED 50k payment must not reduce it -> owes 200k' },
+    { id: 'E', due: shift(through, -40), amount: 300000, status: 'overdue', plan: 'superseded', resv: 'confirmed', note: 'superseded plan -> 0' },
+    { id: 'F', due: shift(through, -40), amount: 500000, status: 'overdue', plan: 'active', resv: 'cancelled', note: 'cancelled reservation -> 0' },
+    { id: 'G', due: shift(through, -20), amount: 50000, status: 'overdue', plan: 'active', resv: 'confirmed', note: 'fully covered by part-payments -> 0' },
+    { id: 'H', due: shift(through, -20), amount: 70000, status: 'waived', plan: 'active', resv: 'confirmed', note: 'waived -> 0' },
+  ];
+  const PAYMENTS = [
+    { id: 'p1', schedule_id: 'A', amount: 70000, voided_at: null },
+    { id: 'p2', schedule_id: 'A', amount: 50000, voided_at: null },
+    { id: 'p3', schedule_id: 'D', amount: 50000, voided_at: '2026-12-01T00:00:00Z' },
+    { id: 'p4', schedule_id: 'G', amount: 30000, voided_at: null },
+    { id: 'p5', schedule_id: 'G', amount: 20000, voided_at: null },
+  ];
+  const EXPECTED_KOBO = (280000 + 100000 + 200000) * 100;
+
+  const rowsForDashboard = ROWS.filter((r) => r.status !== 'paid').map((r) => ({
+    id: r.id, due_date: r.due, amount_due: r.amount, status: r.status,
+    re_installment_plans: { status: r.plan, re_reservations: { status: r.resv } },
+  }));
+  const forecastBook = {
+    reservations: ROWS.map((r) => ({
+      id: `r-${r.id}`, status: r.resv, customer_id: `c-${r.id}`, sales_rep_id: null, project_id: 'pA',
+      default_risk_score: null, escalation_stage: 'none',
+      plans: [{ id: `pl-${r.id}`, status: r.plan, schedule: [{ id: r.id, due_date: r.due, amount_due: r.amount, status: r.status, paid_at: null }] }],
+    })),
+    payments: PAYMENTS.filter((p) => !p.voided_at).map((p) => ({ ...p, reallocated_from_payment_id: null, paid_at: '2026-12-01T00:00:00Z' })),
+    outcomes: [], customers: ROWS.map((r) => ({ id: `c-${r.id}`, full_name: r.id, credit_score: 100, promise_reliability_score: null })),
+    projects: [{ id: 'pA', name: 'Alpha' }], reps: [],
+  };
+
+  test('summarizeOverdue: net of part-payments, past-cutoff pending included, voided/waived/superseded/cancelled/covered excluded', () => {
+    const eligible = rowsForDashboard.filter((r) => overdueSvc.isLiveReceivable(r.re_installment_plans.status, r.re_installment_plans.re_reservations.status));
+    const live = PAYMENTS.filter((p) => !p.voided_at);
+    const out = overdueSvc.summarizeOverdue(eligible, live, { now: clock });
+    assert.strictEqual(out.kobo, EXPECTED_KOBO, ROWS.map((r) => `${r.id}: ${r.note}`).join(' | '));
+    assert.strictEqual(out.amount, 580000);
+    assert.strictEqual(out.count, 3, 'A, B and D still owe something');
+    assert.deepStrictEqual(out.rows.map((r) => r.id).sort(), ['A', 'B', 'D']);
+  });
+
+  test('overdueKobo never goes negative on an overpaid row, and the 6pm boundary is the shared cutoff', () => {
+    assert.strictEqual(overdueSvc.overdueKobo({ status: 'overdue', due_date: through, amount_due: 1000 }, 150000, through), 0);
+    assert.strictEqual(overdueSvc.overdueKobo({ status: 'pending', due_date: through, amount_due: 1000 }, 0, through), 100000);
+    assert.strictEqual(overdueSvc.overdueKobo({ status: 'pending', due_date: shift(through, 1), amount_due: 1000 }, 0, through), 0);
+    // 11:00 Lagos: today's installment is still inside its working day; 19:00 it is not.
+    const morning = overdueSvc.summarizeOverdue([{ id: 'x', due_date: '2026-12-09', amount_due: 1000, status: 'pending' }], [], { now: new Date('2026-12-09T10:00:00Z') });
+    const evening = overdueSvc.summarizeOverdue([{ id: 'x', due_date: '2026-12-09', amount_due: 1000, status: 'pending' }], [], { now: new Date('2026-12-09T18:30:00Z') });
+    assert.strictEqual(morning.count, 0);
+    assert.strictEqual(evening.count, 1);
+  });
+
+  test('the forecast reports the same overdue exposure as summarizeOverdue for the same book', () => {
+    const model = fc.buildRevenueModel(forecastBook, { now: clock });
+    const r = fc.assembleRevenueForecast(model, { horizon: 3 });
+    assert.strictEqual(Math.round(r.overdue.total * 100), EXPECTED_KOBO);
+  });
+
+  await testAsync('GET /dashboard: the Overdue tile equals the forecast overdue exposure, to the kobo, on the same book', async () => {
+    const savedFrom = supabaseAdmin.from;
+    const seenPaymentQueries = [];
+    supabaseAdmin.from = (table) => {
+      const q = { table, select: '', ins: {}, nots: [], range: null };
+      const chain = {
+        select(cols) { q.select = cols; return chain; },
+        in(col, vals) { q.ins[col] = vals; return chain; },
+        is(col, v) { q.nots.push([col, v]); return chain; },
+        range(a, b) { q.range = [a, b]; return chain; },
+        maybeSingle() { return Promise.resolve({ data: null, error: null }); },
+        then(resolve, reject) { return Promise.resolve(settle()).then(resolve, reject); },
+      };
+      for (const m of ['eq', 'gte', 'lte', 'order', 'limit', 'or', 'neq']) chain[m] = () => chain;
+      function settle() {
+        if (table === 're_installment_schedule') return { data: rowsForDashboard.filter((r) => (q.ins.status || ['pending', 'overdue']).includes(r.status)), error: null };
+        if (table === 're_payments' && q.select.startsWith('id, schedule_id')) {
+          seenPaymentQueries.push(q);
+          const voidedFiltered = q.nots.some(([c, v]) => c === 'voided_at' && v === null);
+          let rows = PAYMENTS.filter((p) => (q.ins.schedule_id || []).includes(p.schedule_id) && (!voidedFiltered || !p.voided_at));
+          if (q.range) rows = rows.slice(q.range[0], q.range[1] + 1);
+          return { data: rows, error: null };
+        }
+        return { data: [], error: null };
+      }
+      return chain;
+    };
+    try {
+      const app = express();
+      app.use((req, _res, next) => { req.orgId = 'org-1'; req.userId = 'u-1'; req.orgRole = 'collections'; req.orgBranchPermissions = null; next(); });
+      app.use('/', dashboardRouter);
+      app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
+      const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+      let body;
+      try { body = await (await fetch(`http://127.0.0.1:${server.address().port}/`)).json(); } finally { server.close(); }
+
+      assert.strictEqual(Math.round(body.overdue.amount * 100), EXPECTED_KOBO, JSON.stringify(body.overdue));
+      assert.strictEqual(body.overdue.count, 3);
+      const forecast = fc.assembleRevenueForecast(fc.buildRevenueModel(forecastBook, { now: clock }), { horizon: 3 });
+      assert.strictEqual(Math.round(body.overdue.amount * 100), Math.round(forecast.overdue.total * 100), 'tile and forecast agree');
+      assert.ok(seenPaymentQueries.length > 0 && seenPaymentQueries.every((q) => q.nots.some(([c, v]) => c === 'voided_at' && v === null)),
+        'payments are read with voided rows excluded at the source');
+      assert.ok(seenPaymentQueries.every((q) => !(q.ins.schedule_id || []).includes('C')), 'only past-due installments have their payments fetched');
+    } finally { supabaseAdmin.from = savedFrom; }
+  });
+}
+
 (async () => {
   // Each of these swaps supabaseAdmin.from for the duration of its own
   // suite and restores it afterward (see each function's own withFake*
@@ -5542,6 +6425,7 @@ test('no items at all — clean, not a division-by-zero artifact', () => {
   await runImportPagingTests();
   await runEscrowTests();
   await runBranchManagerTests();
+  await runRevenueForecastTests();
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

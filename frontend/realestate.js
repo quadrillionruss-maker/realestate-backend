@@ -1601,7 +1601,7 @@
   // map (owner, sales_director, and no role at all — a solo account) means
   // "everything", since neither role has a restricted list in the spec.
   var NAV_BY_ROLE = {
-    sales_rep: ['dashboard', 'customers', 'reservations', 'payments', 'escrow', 'commissions', 'projects', 'units'],
+    sales_rep: ['dashboard', 'customers', 'reservations', 'payments', 'escrow', 'commissions', 'projects', 'units', 'intelligence'],
     collections: ['dashboard', 'at-risk', 'payments', 'escrow', 'customers', 'tasks'],
     documentation: ['dashboard', 'documents', 'customers', 'reservations', 'escrow'],
   };
@@ -1614,7 +1614,7 @@
     dashboard: 'dashboard.read', customers: 'customers.read', reservations: 'reservations.read',
     payments: 'payments.read', escrow: 'escrow.read', 'at-risk': 'atRisk.read', tasks: 'tasks.read',
     logs: 'logs.read', projects: 'inventory.read', units: 'inventory.read', documents: 'documents.read',
-    commissions: 'commissions.read', reports: 'reports.collections', settings: 'team.read',
+    commissions: 'commissions.read', reports: 'reports.collections', intelligence: 'forecast.read', settings: 'team.read',
   };
 
   function applyNavForRole(role) {
