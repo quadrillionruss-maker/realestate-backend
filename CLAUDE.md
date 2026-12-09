@@ -38,13 +38,13 @@ src/
   routes/                  thin HTTP layer, one file per resource; routes/index.js mounts the /api/re set
     auth.js                register / login / google / reset — NOT authenticated
     webhooks.js            Paystack, verified by HMAC — NOT authenticated
-    portal.js              the buyer's own view — portal token, not staff token
+    portal.js              the buyer's own view — portal token, not staff token (also /consent, /erasure-request)
     sign.js                buyer e-signature links — document-scoped token, not staff token
     admin.js               platform-operator dashboard — ADMIN_SECRET bearer, not a staff token
     recycle.js             delete / restore / bin — the only delete path there is
     …and, behind authenticate → orgContext: ai, analytics, approvals, attendance, audit, brief,
     campaigns, clientErrors, commissions, community, contractorPayments, customers, dashboard,
-    documents, escrow, financingRequests, group, handover, hardshipRequests, imports, legalCases,
+    documents, erasure, escrow, financingRequests, group, handover, hardshipRequests, imports, legalCases,
     logs, payments, projects, promises, push, reports, reservations, salesReps,
     scheduledMessages, search, settings, tasks, units
   services/                all business logic and provider adapters
@@ -71,7 +71,8 @@ src/
     documents              documentService, documentStorage, pdfAdapter
     platform               adminService, auditService, undoService, softDelete, backupService,
                            brandingService, onboardingService, featureUsageService,
-                           clientErrorService, simpleImportService
+                           clientErrorService, simpleImportService,
+                           erasureService, ndprPolicy (pure: consent version, erasure routing, retention)
   jobs/daily.js            07:00 brief + agents + reconciliation, 18:05 post-cutoff sweep, hourly
                            scheduled messages and campaigns (Africa/Lagos)
   templates/               allocation letter, deed of assignment, demand letter, financing letter,
@@ -492,6 +493,7 @@ degrades:
 | `OPENAI_API_KEY` | Brief still runs, rule-based, marked `generated_by: 'fallback'` |
 | `PAYSTACK_SECRET_KEY` | Payment links 503; the webhook 503s — for any workspace that hasn't set its own Paystack keys. Bank transfers still work |
 | `CREDENTIALS_ENCRYPTION_KEY` | A workspace cannot save its own Paystack or Resend keys (those two Settings forms 503) — the platform fallback keeps working exactly as before |
+| `ERASURE_RETENTION_YEARS` | Defaults to 6. **A placeholder, pending legal advice** — see "NDPR / NDPA" below |
 | `ALLOWED_ORIGINS` | No *additional* browser origin is allowed — `server.js` hardcodes the canonical production frontend origin (`PRODUCTION_ORIGINS`) as always-allowed with `credentials: true`, regardless of this variable |
 
 Three deployment gotchas, all covered in `render.yaml`:
@@ -549,7 +551,7 @@ receipt and escrow download with "Failed to fetch".
 
 1. Run every file in `migrations/`, **in numeric order**, in the Supabase SQL
    editor — `001_phase1_schema.sql` through the highest-numbered file present
-   (`099_server_errors.sql` as of this writing). Order matters: later files
+   (`101_anonymise_deletes_pdfs.sql` as of this writing). Order matters: later files
    alter constraints and functions earlier ones created. `001` is
    self-contained — it creates the identity tables (`users`, `teams`,
    `team_members`) as well as the domain ones, so an empty project is all it
@@ -560,7 +562,7 @@ receipt and escrow download with "Failed to fetch".
 
    **Render deploys code, not schema. Apply new migrations to production by
    hand, before deploying the code that needs them.** Migrations
-   **094 – 099** are in that position and must be applied to production
+   **094 – 101** are in that position and must be applied to production
    manually, in order, first:
 
    | | adds | code that needs it |
@@ -571,6 +573,8 @@ receipt and escrow download with "Failed to fetch".
    | `097_branch_manager_role` | `branch_manager` role + `branch_permissions` | inviting and running branch managers |
    | `098_forecast_snapshots` | `re_forecast_snapshots` | forecast snapshots and the accuracy view |
    | `099_server_errors` | allows `app = 'server'` in `re_client_errors` | server errors in the admin feed (refused and swallowed until applied) |
+| `101_anonymise_deletes_pdfs` | `re_anonymise_buyer` also clears every storage path and returns them | the end-of-retention deletion of a buyer's stored PDFs (until applied, `anonymiseDue` finds no paths to remove) |
+| `100_ndpr_compliance` | consent + erasure columns on `re_customers`, the `erasure` approval type, the erasure functions, and a complete `admin_wipe_organization` | the buyer portal itself (`GET /portal/me` selects the new columns), erasure, campaign marketing opt-out |
 
    If the API returns `42501: permission denied for table re_projects`, the
    tables exist but `service_role` holds no privileges on them — re-run the
@@ -662,7 +666,9 @@ idempotency, then asserts every column the application SELECTs by name exists,
 and that the database itself refuses a double allocation, a replayed Paystack
 reference, a second commission accrual for one payment, a second open promise
 on one installment, a second receipt for one payment, an escrow over-release and
-the other rules listed under "Rules the database enforces". **A new migration
+the other rules listed under "Rules the database enforces" — and, run as `service_role`,
+the NDPR erasure functions and the admin wipe's coverage of every
+`organization_id` table. **A new migration
 file must be added to both file lists in `src/test/schema.test.js`.**
 
 `npm test` covers what must not silently break: schedules summing to the exact
@@ -710,6 +716,11 @@ assumption needs an explicit filter.
 
 ## Data retention, and what that means for a buyer's own data
 
+**Superseded in part by "NDPR / NDPA — consent and erasure" below**, which is
+the answer to the gap this section used to describe. What is written here about
+soft delete is still true of every ordinary delete; erasure is the one separate,
+owner-approved path that really removes data.
+
 "Nothing is ever deleted" (above) is a data-integrity guarantee — a receipt or
 an allocation letter must survive to settle a dispute years later — and it has
 a direct consequence: `re_customers` rows, once created, are retained
@@ -717,14 +728,10 @@ indefinitely. A "delete" from the product's own UI is a soft delete; the row,
 its name, phone and email stay in the database and in every backup, restorable
 by design.
 
-**There is currently no automated path that honours a buyer's request to be
-forgotten.** A developer operating in Nigeria is subject to the NDPA (Nigeria
-Data Protection Act) the same way a GDPR-covered business is subject to the
-right to erasure — and today, satisfying that request means someone with
-direct database access running a deliberate hard delete against `supabaseRaw`,
-outside the application entirely. That is a manual, one-off operation, not a
-feature — treat it as an open gap, not a solved problem, until an actual
-erasure path is built.
+A developer operating in Nigeria is subject to the NDPA (Nigeria Data
+Protection Act) the same way a GDPR-covered business is subject to the right to
+erasure. That path now exists (below); until it is used, `re_customers` rows
+are still retained indefinitely.
 
 **Logs are a second place PII can end up, separately from the database.**
 `re_notifications` intentionally records every email/SMS attempt including its
@@ -743,6 +750,109 @@ code that logs a caught driver error.
 `re_client_errors` as `app = 'server'`, with the message only — never a raw
 driver error or row data. Requires migrations/099; until it is applied the feed
 stays as it was and Render's log stream remains the only record.
+
+## NDPR / NDPA — consent and erasure
+
+`migrations/100_ndpr_compliance.sql`, `erasureService.js`, `ndprPolicy.js`
+(pure, unit-tested), `routes/erasure.js`. **The wording of `privacy.html` and
+`terms.html` was not touched** — legal text is changed by whoever owns it.
+
+**Consent.** On a buyer's first portal visit, and again whenever
+`ndprPolicy.PRIVACY_NOTICE_VERSION` changes, `portal.js` shows an
+acknowledgement screen *instead of* the account (link to `privacy.html`, a
+checkbox, Continue). `POST /portal/consent` must name the version it was shown;
+it records `re_customers.consent_given_at / consent_notice_version /
+consent_source` (columns, not a table) and a name-free audit entry. The
+portal footer and a "Your data" card link to the policy. The gate is a
+frontend gate; the API does not refuse a buyer who has not acknowledged.
+**Bump the version string when privacy.html changes in substance.**
+
+**The flow.** Buyer asks from the portal (`POST /portal/erasure-request`) →
+a pending `erasure` row in `re_approval_requests` → the owner approves or
+rejects **with a reason** through the usual `POST /approvals/:id/approve|reject`
+(`decision_reason`; a rejection's reason is shown to the buyer) → the owner opens
+the **preview** (`GET /erasure/:id/preview`) → the owner carries it out
+(`POST /erasure/:id/execute`, body `{confirm: true}`). Approving erases
+nothing. All of it is `erasure.review`: **owner only**, and never a branch
+manager's. A director sees that a request exists in the approvals queue and
+nothing more.
+
+**Two outcomes, chosen by the data (`ndprPolicy.decideMode`).**
+- **Hard delete** — the buyer has no payments (live, voided or soft-deleted),
+  documents (receipts, letters, deeds), escrow holdings or legal cases. The
+  buyer, their reservations and everything under them are deleted, units they
+  held are released, snag photos are removed from Storage after the database
+  commit. (Escrow holdings and legal cases are retained records too — a
+  conservative reading of the owner's rule, which named payments, receipts and
+  letters.)
+- **Partial erasure, then anonymisation** — anything else. Immediately: personal
+  free text is scrubbed everywhere it lives (messages, activities, hardship and
+  financing text, promise notes, scheduled messages — unsent ones cancelled —,
+  community posts, portal notifications, survey comments, notifications, AI
+  conversations and feedback, insights, briefs, tasks, agent logs, ledger
+  entries), every portal link is revoked (`portal_token_version` bump),
+  `marketing_opt_out` and `whatsapp_opt_out` are set (`campaignService`
+  honours the first on every channel). **Identity (name, phone, email) stays on
+  the financial record and existing receipt / allocation-letter PDFs are never
+  regenerated, redacted or removed during retention.** `jobs/daily.js` → `erasureService.anonymiseDue`
+  then runs `re_anonymise_buyer` once `erasure_anonymise_after` has passed:
+  name "Erased buyer", phone and email cleared, payer name cleared on their
+  payments, **and their stored files deleted** — receipts, allocation letters and
+  every other `re_documents` file, escrow custodian files, snag photos. The
+  function clears each storage path in the same transaction and returns the
+  paths (migrations/101); `anonymiseDue` removes the objects from the private
+  bucket *after* that commit and logs any Storage refuses (`files_failed` in the
+  audit entry; the paths are ids, not personal data). The document rows stay, and
+  a download of a cleared one answers "not generated". Amounts, dates and
+  references never change.
+
+**The retention period is a placeholder pending legal advice.**
+`ERASURE_RETENTION_YEARS` (default 6, `config/env.js`) counted from the buyer's
+most recent financial record (`ndprPolicy.RETENTION_BASIS`); both the number and
+the starting point are untested assumptions. Nothing hard-codes it: the date is
+computed in Node and passed to SQL. The preview says "a placeholder pending
+legal advice" wherever it shows the period.
+
+**The erasing is SQL, not Node.** `re_hard_delete_buyer`, `re_erase_buyer_partial`,
+`re_anonymise_buyer`, `re_buyer_scrub` (and `re_buyer_scrub_preview`, which runs
+the scrub and rolls it back, so the preview's counts are the real ones) are one
+transaction each and run under `npm run test:schema`. They are SECURITY DEFINER
+with execute granted to `service_role` only, because `service_role` has no
+update/delete on several tables they touch. The hard delete re-checks the
+footprint inside its own transaction; the preview may be hours old.
+
+**The audit log keeps every entry.** A buyer's name, email and phone inside a
+summary, metadata or undo snapshot become "buyer #<first 8 of the id>"; an undo
+snapshot that held them is dropped and the entry stops being reversible. The
+erasure's own entries carry counts and a mode, never a name (asserted in
+`logic.test.js`).
+
+**What the scrub cannot do** — and the preview says so: text not linked to a
+buyer by a record is found by the buyer's full name, email and phone *as stored*
+(names under 4 characters are ignored); a first-name-only mention is missed.
+Backups and snapshots are not edited. Copies already sent to the buyer, and what
+a payment processor holds, are out of reach.
+
+**Execution is claimed first** (`re_approval_requests.executed_at`), so two
+clicks cannot run it twice; a failure releases the claim. `execution_result`
+holds counts only.
+
+## Admin workspace wipe
+
+`admin_wipe_organization` (migrations/039, replaced in 100) clears **every**
+table carrying `organization_id`. The 039 version left 17 behind
+(`re_decision_ledger`, `re_ai_feedback`, `re_ai_conversations`,
+`re_ai_proactive_insights`, `re_approval_requests`, `re_reconciliation_runs` and
+`_items`, `re_subscriptions`, `re_feature_events`, `re_client_errors`,
+`re_recovery_playbook`, `re_developer_dna`, both template tables, `re_push_*`,
+`re_sessions`): a foreign key either did not exist, was SET NULL, was nullable,
+or cascaded from `users` only. It is SECURITY DEFINER and revoked from
+`public`/`anon` (039 left it executable by anyone who could reach PostgREST).
+**`schema.test.js` "wipe guard" reads the catalogue** and fails if a table with
+an `organization_id` column is neither named in the function nor reached by a
+NOT NULL ON DELETE CASCADE chain from one that is, then checks no table holds a
+row for the wiped workspace. A new org-scoped table therefore means a line in
+that function.
 
 ## Due dates are 18:00 Africa/Lagos
 
@@ -1239,7 +1349,7 @@ Because the shell is cache-first, **a deployed fix is invisible to anyone with
 the old cache until the version changes**: bump `SHELL_CACHE` in the same change
 as *any* edit to application JavaScript or CSS (`realestate.js`, `screens.js`,
 `realestate.css`, `portal.*`, the HTML shells). The current value is
-**`archta-shell-v8`**; `DATA_CACHE` (`archta-data-v1`) changes only if the
+**`archta-shell-v9`**; `DATA_CACHE` (`archta-data-v1`) changes only if the
 cached data shapes do. Old caches are deleted on activate.
 
 ## Frontend gotchas that have already bitten once
@@ -1319,6 +1429,11 @@ Recorded so they are not relitigated by accident:
   schedule only", best = worst = base, and no recovery is estimated.
 - **Every AI output a human can act on is a proposal**, never an autonomous
   decision (see V2).
+- **Erasure is hard delete for a buyer with no financial records, otherwise
+  partial now and anonymised after a retention period** (placeholder, pending
+  legal advice). During retention no receipt or letter is regenerated, redacted
+  or removed; when it ends the stored PDFs are deleted. The
+  audit log keeps every entry with names replaced.
 
 ## Known gaps
 
@@ -1330,11 +1445,21 @@ is found, remove what is fixed):
 - **Self-service password reset is off and email verification is removed**
   because the Resend account is sandboxed to deliver only to its owner until a
   domain is verified. See "Sign-up and sign-in" for how to restore reset.
-- **No NDPA erasure path.** A buyer's request to be forgotten needs a manual hard
-  delete outside the application.
-- **No privacy notice or consent in the buyer portal.**
+- **The erasure retention period is a placeholder** (6 years from the last
+  financial record) pending legal advice, and `privacy.html` §5 still describes
+  erasure as manual and records as kept indefinitely. Its wording was not changed;
+  someone must reconcile it with the product.
+- **Anonymisation does not clear `re_documents.signature_data` / `signed_ip`** —
+  the signature image and IP captured when a buyer signed a document. The PDFs
+  and their paths are deleted at the end of retention; these two columns are not.
+- **The erasure scrub finds free text by full name, email and phone as stored**;
+  first-name mentions and unstored phone formats are missed. Backups are not edited.
+- **No staff-initiated erasure request.** Only the portal creates one; a buyer who
+  asks by phone has to be pointed at the portal.
+- **The portal consent gate is not enforced by the API.** A buyer who has not
+  acknowledged the notice is stopped by the page, not by the server.
 - **Portal due dates lack the 6pm wording** (`describeDue()` is not used there).
-- **The buyer-portal gaps batch and the security audit are pending.**
+- **The buyer-portal gaps batch and the security audit are pending.** (The missing privacy notice and consent are closed — see NDPR / NDPA.)
 - **Funds held in escrow are not yet excluded from expected collections** in the
   revenue forecast.
 - **Forecast constants are estimates**, not yet tuned to real data (the accuracy

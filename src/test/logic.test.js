@@ -687,7 +687,7 @@ async function runBranchManagerTests() {
       'reports.investor', 'reports.forecast', 'reports.reconciliation', 'analytics.outcomes', 'analytics.developerDna',
       'payments.waive', 'recycle.delete', 'recycle.restore', 'workspace.delete', 'approvals.view', 'ai.ask',
       'campaigns.send', 'imports.write', 'audit.export', 'commissions.markPaid', 'financing.manage', 'legal.manage',
-      'analytics.decisionLedger', 'ai.feedbackSummary'];
+      'analytics.decisionLedger', 'ai.feedbackSummary', 'erasure.review'];
     for (const toggles of TOGGLE_SETS) {
       for (const a of neverEver) assert.strictEqual(perms.canAccess('branch_manager', a, toggles), false, `${a} with ${JSON.stringify(toggles)}`);
     }
@@ -6499,6 +6499,210 @@ async function runRevenueForecastTests() {
 }
 
 // ── Scheduled reconciliation, server errors in the admin feed, gating ───────
+// ── NDPR / NDPA: consent, erasure routing, retention (ndprPolicy.js) ──────
+async function runNdprTests() {
+  const fs = require('fs');
+  const path = require('path');
+  const permissions = require('../services/permissions');
+  const policy = require('../services/ndprPolicy');
+  const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+
+  section('NDPR — who may erase');
+
+  test('erasure.review is the owner and nobody else, whatever a branch manager\'s toggles say', () => {
+    assert.strictEqual(permissions.canAccess('owner', 'erasure.review'), true);
+    for (const role of ['sales_director', 'sales_rep', 'collections', 'documentation']) {
+      assert.strictEqual(permissions.canAccess(role, 'erasure.review'), false, role);
+    }
+    const allOn = Object.fromEntries(Object.keys(permissions.BRANCH_MANAGER_TOGGLES).map((k) => [k, true]));
+    assert.strictEqual(permissions.canAccess('branch_manager', 'erasure.review', allOn), false);
+    assert.ok(permissions.BRANCH_MANAGER_NEVER.has('erasure.review'));
+  });
+
+  test('every erasure route is gated by erasure.review, and the approval queue routes erasure to it', () => {
+    const routes = read('routes/erasure.js');
+    const handlers = routes.match(/router\.(get|post)\(/g) || [];
+    const gated = routes.match(/requirePermission\('erasure\.review'\)/g) || [];
+    assert.strictEqual(handlers.length, 3);
+    assert.strictEqual(gated.length, 3);
+    const approvals = require('../services/approvalService');
+    assert.strictEqual(approvals.REQUEST_TYPE_PERMISSION.erasure, 'erasure.review');
+    assert.strictEqual(approvals.APPROVER_ROLE_BY_TYPE.erasure, 'owner');
+    assert.ok(/request_type === 'erasure'/.test(read('routes/approvals.js')));
+  });
+
+  test('executing requires an explicit confirmation in the body', () => {
+    assert.ok(/req\.body\?\.confirm !== true/.test(read('routes/erasure.js')));
+  });
+
+  section('NDPR — consent');
+
+  test('consent is current only for the current notice version', () => {
+    assert.strictEqual(policy.consentIsCurrent({ consent_given_at: null, consent_notice_version: null }), false);
+    assert.strictEqual(policy.consentIsCurrent({ consent_given_at: '2026-01-01', consent_notice_version: 'old' }), false);
+    assert.strictEqual(policy.consentIsCurrent({ consent_given_at: '2026-01-01', consent_notice_version: policy.PRIVACY_NOTICE_VERSION }), true);
+    assert.strictEqual(policy.consentIsCurrent(null), false);
+  });
+
+  test('the portal consent route refuses a version it does not serve', () => {
+    const src = read('routes/portal.js');
+    assert.ok(/req\.body\?\.notice_version !== PRIVACY_NOTICE_VERSION/.test(src));
+    assert.ok(/router\.post\('\/consent', privacyLimiter/.test(src));
+    assert.ok(/router\.post\('\/erasure-request', privacyLimiter/.test(src));
+  });
+
+  test('the legal pages are not edited by this feature: privacy.html still says what it said', () => {
+    const privacy = fs.readFileSync(path.join(__dirname, '../../frontend/privacy.html'), 'utf8');
+    assert.ok(privacy.includes('There is currently no self-service'));
+    assert.ok(privacy.includes('[privacy contact email — placeholder]'));
+  });
+
+  section('NDPR — erasure routing and retention');
+
+  const none = { financial: { payments: 0, documents: 0, escrow_holdings: 0, legal_cases: 0, last_record_at: null }, related: { reservations: 2, installment_plans: 2, installment_rows: 24 } };
+  const withPayment = { financial: { payments: 3, documents: 0, escrow_holdings: 0, legal_cases: 0, last_record_at: '2025-03-15T10:00:00Z' }, related: { reservations: 1 } };
+
+  test('a buyer with no payments, documents, escrow or legal cases is hard deleted', () => {
+    assert.strictEqual(policy.decideMode(none), 'hard_delete');
+  });
+
+  test('any one of payments, documents, escrow holdings or a legal case makes it partial', () => {
+    for (const key of ['payments', 'documents', 'escrow_holdings', 'legal_cases']) {
+      assert.strictEqual(policy.decideMode({ financial: { ...none.financial, [key]: 1 } }), 'partial', key);
+    }
+    assert.strictEqual(policy.decideMode(null), 'hard_delete');
+  });
+
+  test('retention ends N whole years after the last financial record', () => {
+    assert.strictEqual(policy.retentionUntil('2025-03-15T10:00:00Z', 6), '2031-03-15');
+    assert.strictEqual(policy.retentionUntil('2025-03-15T10:00:00Z', 0), '2025-03-15');
+  });
+
+  test('29 February plus a non-leap number of years is 28 February, not 1 March', () => {
+    assert.strictEqual(policy.retentionUntil('2024-02-29T00:00:00Z', 1), '2025-02-28');
+    assert.strictEqual(policy.retentionUntil('2024-02-29T00:00:00Z', 4), '2028-02-29');
+  });
+
+  test('with no record date the clock starts today', () => {
+    assert.strictEqual(policy.retentionUntil(null, 6, new Date('2026-12-09T12:00:00Z')), '2032-12-09');
+  });
+
+  test('the retention period is configurable and defaults to 6 whole years', () => {
+    const env = require('../config/env');
+    assert.ok(Number.isInteger(env.erasure.retentionYears));
+    assert.ok(env.erasure.retentionYears >= 0 && env.erasure.retentionYears <= 50);
+    assert.ok(/ERASURE_RETENTION_YEARS/.test(fs.readFileSync(path.join(__dirname, '../../.env.example'), 'utf8')));
+    assert.ok(/PENDING LEGAL ADVICE/i.test(read('config/env.js')));
+  });
+
+  section('NDPR — the owner\'s preview');
+
+  const scrub = { messages: 4, activities: 2, notifications: 6, audit_entries: 9, ai_conversations: 0 };
+
+  test('a hard-delete preview lists what is deleted, what is scrubbed, and retains nothing', () => {
+    const p = policy.buildPreview({ footprint: none, scrub, years: 6 });
+    assert.strictEqual(p.mode, 'hard_delete');
+    assert.strictEqual(p.irreversible, true);
+    assert.deepStrictEqual(p.retained, []);
+    assert.strictEqual(p.retention.until, null);
+    assert.ok(p.delete_now.some((r) => r.key === 'reservations' && r.count === 2));
+    assert.ok(p.delete_now.some((r) => r.key === 'buyer'));
+    assert.ok(p.erase_now.some((r) => r.key === 'notifications' && r.count === 6));
+    assert.ok(!p.erase_now.some((r) => r.key === 'ai_conversations'), 'zero-count rows are not listed');
+  });
+
+  test('a partial preview says what is erased now, what is kept and until when, and what happens afterwards', () => {
+    const p = policy.buildPreview({ footprint: withPayment, scrub, years: 6 });
+    assert.strictEqual(p.mode, 'partial');
+    assert.strictEqual(p.retention.until, '2031-03-15');
+    assert.strictEqual(p.retention.pending_legal_advice, true);
+    assert.ok(p.erase_now.some((r) => r.key === 'portal_links'));
+    assert.ok(p.erase_now.some((r) => r.key === 'marketing'));
+    assert.ok(p.retained.some((r) => r.key === 'payments' && r.count === 3 && r.until === '2031-03-15'));
+    assert.ok(p.retained.some((r) => r.key === 'identity' && r.until === '2031-03-15'));
+    assert.ok(p.afterwards.some((line) => line.includes('2031-03-15') && /Erased buyer/.test(line)));
+    assert.ok(p.afterwards.some((line) => /no receipt or letter is regenerated, redacted or removed/.test(line)), 'nothing is touched during retention');
+    assert.ok(p.afterwards.some((line) => line.includes('stored PDFs') && /deleted from storage/.test(line)), 'PDFs are deleted when retention ends');
+    assert.deepStrictEqual(p.delete_now, []);
+  });
+
+  test('every preview states what the scrub cannot find', () => {
+    for (const footprint of [none, withPayment]) {
+      const p = policy.buildPreview({ footprint, scrub, years: 6 });
+      assert.ok(p.limitations.some((l) => /first name/.test(l)));
+      assert.ok(p.limitations.some((l) => /[Bb]ackups/.test(l)));
+    }
+  });
+
+  section('NDPR — wiring');
+
+  test('the daily job anonymises buyers past retention, fenced so a failure costs only that step', () => {
+    const src = read('jobs/daily.js');
+    assert.ok(/anonymiseDue\(\)\.catch/.test(src));
+  });
+
+  test('anonymising deletes the stored files after the database commit, and reports what storage refused', () => {
+    const src = read('services/erasureService.js');
+    const rpcAt = src.indexOf("rpc('re_anonymise_buyer'");
+    const removeAt = src.indexOf('removePrivateObjects(outcome.storage_paths');
+    assert.ok(rpcAt > 0 && removeAt > rpcAt, 'objects are removed only after re_anonymise_buyer returns');
+    assert.ok(/files_failed/.test(src));
+    assert.ok(/re_anonymise_buyer/.test(fs.readFileSync(path.join(__dirname, '../../migrations/101_anonymise_deletes_pdfs.sql'), 'utf8')));
+  });
+
+  test('the end-of-retention step clears the captured signature and IP, and partial erasure does not', () => {
+    const m102 = fs.readFileSync(path.join(__dirname, '../../migrations/102_anonymise_clears_signatures.sql'), 'utf8');
+    const m100 = fs.readFileSync(path.join(__dirname, '../../migrations/100_ndpr_compliance.sql'), 'utf8');
+    // 102 replaces re_anonymise_buyer and nulls both columns inside it …
+    const fn = m102.slice(m102.indexOf('create or replace function re_anonymise_buyer'));
+    assert.ok(/update re_documents set signature_data = null, signed_ip = null/.test(fn));
+    assert.ok(/signatures_cleared/.test(fn));
+    // … after the retention guard, so nothing is cleared early.
+    assert.ok(fn.indexOf("'retention period has not ended'") < fn.indexOf('signature_data = null'));
+    // It keeps the facts of signing: signed_at, signature_type and status are never written.
+    assert.ok(!/signed_at\s*=|signature_type\s*=|status\s*=/.test(fn.slice(fn.indexOf('signature_data = null'), fn.indexOf('signature_data = null') + 400)));
+    // Partial erasure and the scrub never touch them.
+    const partial = m100.slice(m100.indexOf('create or replace function re_erase_buyer_partial'), m100.indexOf('create or replace function re_anonymise_buyer'));
+    assert.ok(partial.length > 100 && !/signature_data|signed_ip/.test(partial));
+    assert.ok(!/signature_data|signed_ip/.test(m100.slice(m100.indexOf('create or replace function re_buyer_scrub('), m100.indexOf('create or replace function re_buyer_scrub_preview'))));
+    // The service reports it, and the preview says so.
+    assert.ok(/signature/i.test(read('services/ndprPolicy.js')));
+    assert.ok(/signatures_cleared/.test(read('services/erasureService.js')));
+  });
+
+  test('the signing IP is also removed from the signing audit entry — the key only, only after the retention guard, never during retention', () => {
+    const m102 = fs.readFileSync(path.join(__dirname, '../../migrations/102_anonymise_clears_signatures.sql'), 'utf8');
+    const m100 = fs.readFileSync(path.join(__dirname, '../../migrations/100_ndpr_compliance.sql'), 'utf8');
+    const fn = m102.slice(m102.indexOf('create or replace function re_anonymise_buyer'));
+    const at = fn.indexOf("metadata = metadata - 'signed_ip'");
+    assert.ok(at > 0, 'the key is removed, not the whole metadata and not the entry');
+    assert.ok(fn.indexOf("'retention period has not ended'") < at);
+    const stmt = fn.slice(fn.lastIndexOf('update re_audit_log', at), fn.indexOf('get diagnostics n_audit_ips'));
+    assert.ok(/action = 'document\.signed'/.test(stmt) && /entity_type = 're_documents'/.test(stmt));
+    assert.ok(/organization_id = p_org/.test(stmt) && /r\.customer_id = p_customer/.test(stmt), 'scoped to this buyer\'s documents in this workspace');
+    assert.ok(!/delete from re_audit_log|summary\s*=/.test(stmt), 'the entry and its summary stay');
+    assert.ok(/audit_ips_cleared/.test(fn) && /audit_ips_cleared/.test(read('services/erasureService.js')));
+    // Nothing before anonymisation touches it: the scrub only redacts names.
+    const scrub = m100.slice(m100.indexOf('create or replace function re_buyer_scrub('), m100.indexOf('create or replace function re_buyer_scrub_preview'));
+    assert.ok(!/signed_ip/.test(scrub));
+  });
+
+  test('erasure writes no name, phone or email into the audit log', () => {
+    const src = read('services/erasureService.js');
+    const auditBlocks = src.match(/audit(System)?\(\s*(req,\s*)?\{[\s\S]*?\n\s*\}\);/g) || [];
+    assert.ok(auditBlocks.length >= 4);
+    for (const block of auditBlocks) {
+      assert.ok(!/full_name|\.email|\.phone|buyer\.name/.test(block), block.slice(0, 120));
+    }
+  });
+
+  test('campaigns skip a buyer who has opted out of marketing, on every channel', () => {
+    const src = read('services/campaignService.js');
+    assert.ok(/customer\.marketing_opt_out/.test(src));
+    assert.strictEqual((src.match(/marketing_opt_out/g) || []).length >= 4, true);
+  });
+}
+
 async function runIntelligenceAdditionsTests() {
   section('Scheduled reconciliation — scoping and task idempotency');
   const recon = require('../services/reconciliationService');
@@ -6897,6 +7101,7 @@ async function runIntelligenceAdditionsTests() {
   await runBranchManagerTests();
   await runRevenueForecastTests();
   await runIntelligenceAdditionsTests();
+  await runNdprTests();
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

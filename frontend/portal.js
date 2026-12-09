@@ -315,6 +315,112 @@
     return '<div class="star-row" data-star-group="' + fieldName + '">' + stars + '</div>';
   }
 
+  // NDPR — shown INSTEAD of the account until the buyer has acknowledged the
+  // current privacy notice (first sign-in, and again whenever the notice
+  // version changes). It links to the Privacy Policy page as it stands; nothing
+  // here restates or paraphrases its terms.
+  function renderPrivacyGate(account) {
+    var developer = account.developer || {};
+    var version = account.privacy.notice_version;
+    el('portal-foot').innerHTML = '<a href="./privacy.html" target="_blank" rel="noopener">Privacy Policy</a>';
+    el('portal-view').innerHTML =
+      '<div class="card"><div class="card-body">' +
+        '<div class="serif portal-empty-title mb-1">Before you continue</div>' +
+        '<p class="muted fs-13-5 lh-loose mb-2">' + esc(developer.company_name || 'Your developer') +
+          ' keeps your account on Archta. Please read the Privacy Policy. It explains how your personal data is used ' +
+          'and what your rights are, including the right to ask for it to be erased.</p>' +
+        '<p class="mb-2"><a href="./privacy.html" target="_blank" rel="noopener" id="privacy-link">Read the Privacy Policy</a></p>' +
+        '<label class="flex-row gap-14 fs-13-5 mb-2" for="privacy-ack">' +
+          '<input type="checkbox" id="privacy-ack"> <span>I have read the Privacy Policy.</span></label>' +
+        '<button class="btn primary" type="button" id="privacy-continue" disabled>Continue</button>' +
+        '<p class="field-error hidden" id="privacy-error" role="alert"></p>' +
+      '</div></div>';
+
+    el('privacy-ack').addEventListener('change', function () {
+      el('privacy-continue').disabled = !el('privacy-ack').checked;
+    });
+    el('privacy-continue').addEventListener('click', async function () {
+      var button = el('privacy-continue');
+      var errorEl = el('privacy-error');
+      errorEl.classList.add('hidden');
+      button.disabled = true;
+      button.classList.add('is-working');
+      try {
+        await api('/consent', { method: 'POST', body: JSON.stringify({ notice_version: version }) });
+        load();
+      } catch (err) {
+        errorEl.textContent = err.message;
+        errorEl.classList.remove('hidden');
+        button.disabled = false;
+        button.classList.remove('is-working');
+      }
+    });
+  }
+
+  // NDPR — "Your data": where a buyer asks for their personal data to be
+  // erased. It only sends a request to the developer; what is erased and what
+  // must be kept is decided by the developer, who tells the buyer which.
+  function privacyCard(account) {
+    var e = account.erasure || { state: 'none' };
+    var inner;
+    if (e.state === 'pending') {
+      inner = '<p class="muted fs-13-5 lh-loose">You asked for your personal data to be erased on ' +
+        esc(fmtDate(e.requested_at)) + '. Your developer is reviewing your request.</p>';
+    } else if (e.state === 'approved') {
+      inner = '<p class="muted fs-13-5 lh-loose">Your request was approved and will be carried out shortly. ' +
+        'Some records, such as payments and receipts, may have to be kept; your developer can tell you which.</p>';
+    } else {
+      inner =
+        (e.state === 'rejected'
+          ? '<div class="notice mb-2">Your last request was not approved' + (e.reason ? ': ' + esc(e.reason) : '.') + '</div>'
+          : '') +
+        '<p class="muted fs-13-5 lh-loose mb-2">You can ask your developer to erase your personal data. ' +
+          'Some records, such as payments and receipts, may have to be kept by law. Your developer decides, and tells you which.</p>' +
+        '<button class="btn" type="button" id="btn-erasure-ask">Ask for my data to be erased</button>' +
+        '<div class="hidden" id="erasure-confirm">' +
+          '<p class="fs-13-5 lh-loose mb-2"><b>Send this request?</b> Once it is approved and carried out it cannot be undone, ' +
+            'and this link will stop working.</p>' +
+          '<button class="btn danger" type="button" id="btn-erasure-send">Send request</button> ' +
+          '<button class="btn-quiet" type="button" id="btn-erasure-cancel">Cancel</button>' +
+        '</div>' +
+        '<p class="field-error hidden" id="erasure-error" role="alert"></p>';
+    }
+    return '<div class="card mt-2" id="privacy-card"><div class="card-body">' +
+      '<div class="stat-label">Your data</div>' + '<div class="mt-8px">' + inner + '</div>' +
+      '<p class="page-sub mt-1"><a href="./privacy.html" target="_blank" rel="noopener">Privacy Policy</a></p>' +
+    '</div></div>';
+  }
+
+  function wirePrivacy() {
+    var ask = el('btn-erasure-ask');
+    if (!ask) return;
+    ask.addEventListener('click', function () {
+      ask.classList.add('hidden');
+      el('erasure-confirm').classList.remove('hidden');
+    });
+    el('btn-erasure-cancel').addEventListener('click', function () {
+      el('erasure-confirm').classList.add('hidden');
+      ask.classList.remove('hidden');
+    });
+    el('btn-erasure-send').addEventListener('click', async function () {
+      var button = el('btn-erasure-send');
+      var errorEl = el('erasure-error');
+      errorEl.classList.add('hidden');
+      button.disabled = true;
+      button.classList.add('is-working');
+      try {
+        await api('/erasure-request', { method: 'POST', body: JSON.stringify({}) });
+        toast('Your request was sent.', 'ok');
+        load();
+      } catch (err) {
+        errorEl.textContent = err.message;
+        errorEl.classList.remove('hidden');
+        button.disabled = false;
+        button.classList.remove('is-working');
+      }
+    });
+  }
+
   function renderSurvey(account, reservationId) {
     var reservation = account.reservations.filter(function (r) { return r.id === reservationId; })[0];
     if (!reservation) {
@@ -412,6 +518,10 @@
       return fail(err.message);
     }
 
+    // NDPR — nothing of the account is shown until the current privacy notice
+    // has been acknowledged.
+    if (account.privacy && !account.privacy.acknowledged) return renderPrivacyGate(account);
+
     // SECTION 18 — the whole page becomes the survey when this fragment is
     // present, rather than one more card jammed into the normal scroll: a
     // buyer who was texted a survey link is answering ONE question set, not
@@ -471,7 +581,8 @@
         ? 'Questions about your account? Contact ' + esc(developer.company_name || 'your developer') +
           ' on ' + reach.map(esc).join(' or ') + '.<br>'
         : '') +
-      'This page is personal to you — please do not forward the link.';
+      'This page is personal to you — please do not forward the link.' +
+      '<br><a href="./privacy.html" target="_blank" rel="noopener">Privacy Policy</a>';
 
     var nextDue = s.next_due;
     var tenancy = s.tenancy;
@@ -647,10 +758,13 @@
               '<button class="btn brass" id="btn-post-community">Post</button>' +
             '</div>' +
           '</div>'
-        : '');
+        : '') +
+
+      privacyCard(account);
 
     applyDynamicStyles(el('portal-view'));
     wire();
+    wirePrivacy();
     if (account.reservations.length) loadMessages(account.reservations[0].id);
     if (activeProjectId) { loadCommunity(); loadReferralLeaderboard(); }
     if (justPaidSchedule) watchForConfirmation(account);

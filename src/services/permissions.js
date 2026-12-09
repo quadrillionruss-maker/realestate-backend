@@ -155,6 +155,14 @@ const PERMISSIONS = {
   // own REQUEST_TYPE_PERMISSION map — so a sales_director cannot approve a
   // financing or bulk_waive request just because they can see the list.
   'approvals.view': DIRECTORS,
+  // NDPR/NDPA erasure (migrations/100). Deciding a buyer's request to be
+  // erased, previewing it and carrying it out are ONE owner-only permission:
+  // the act is irreversible and removes records a director may be relying on,
+  // and a branch manager reaches it through neither toggle nor base set
+  // (BRANCH_MANAGER_NEVER takes every owner-only action automatically).
+  // approvals.view still lets a director SEE that a request exists; the row
+  // carries no buyer detail.
+  'erasure.review': OWNER,
   // SECTION 1 (feature expansion) — outcome-database analytics (recovery
   // rates by action type, best day/channel to contact, promise reliability
   // by credit band). Same owner-only tier as reports.forecast just above:

@@ -41,6 +41,7 @@ const financeAgent = require('../services/financeAgent');
 const marketIntelAgent = require('../services/marketIntelAgent');
 const { takeSnapshotsForOrg: takeForecastSnapshots } = require('../services/forecastService');
 const { runScheduledForOrg: reconcileOrg } = require('../services/reconciliationService');
+const { anonymiseDue } = require('../services/erasureService');
 
 const SCHEDULE = env.cron.schedule;
 
@@ -370,9 +371,22 @@ async function runDailyJob() {
     console.log(`[re-daily] flagged ${expiry.filed} expired unsigned document(s)`);
   }
 
+  // NDPR — a buyer who was partially erased because they have financial
+  // records is anonymised here once their retention period has ended
+  // (ERASURE_RETENTION_YEARS, a placeholder pending legal advice). Platform-
+  // wide like the sweep above, bounded per run, and fenced: a failure costs
+  // only this step.
+  const anonymised = await anonymiseDue().catch((err) => {
+    console.error('[re-daily] buyer anonymisation failed:', err.message);
+    return { due: 0, anonymised: 0, failed: 0 };
+  });
+  if (anonymised.due) {
+    console.log(`[re-daily] anonymised ${anonymised.anonymised}/${anonymised.due} buyer(s) past their retention period`);
+  }
+
   return {
     flipped, promises, escalations, renewals, expiry, orgs: orgIds.length, succeeded, alerted, reminded,
-    healthComputed, warningTasksFiled, reconciliationTasksFiled,
+    healthComputed, warningTasksFiled, reconciliationTasksFiled, anonymised,
   };
 }
 

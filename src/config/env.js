@@ -65,6 +65,18 @@ const env = {
       parseInt(process.env.PORTAL_TOKEN_TTL_DAYS || '60', 10) || 60)),
   },
 
+  // NDPR / NDPA erasure. PLACEHOLDER, PENDING LEGAL ADVICE: how many whole
+  // years after a buyer's most recent financial record their identity fields
+  // (name, phone, email) are kept before the daily job anonymises them. Not a
+  // legal determination — it exists so the mechanism can run and be tested.
+  // Whole years, 0–50; anything else falls back to 6. See ndprPolicy.js.
+  erasure: {
+    retentionYears: (() => {
+      const n = parseInt(process.env.ERASURE_RETENTION_YEARS || '6', 10);
+      return Number.isInteger(n) && n >= 0 && n <= 50 ? n : 6;
+    })(),
+  },
+
   // Transactional email. Absent → notifications are recorded as 'skipped'
   // rather than failing the request that triggered them.
   resend: {

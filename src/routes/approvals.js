@@ -21,6 +21,7 @@ const { requirePermission, assertPermission } = require('../middleware/rbac');
 const approvals = require('../services/approvalService');
 const hardship = require('../services/hardshipService');
 const financing = require('../services/financingService');
+const erasure = require('../services/erasureService');
 const router = express.Router();
 
 router.get('/pending', requirePermission('approvals.view'), async (req, res, next) => {
@@ -39,6 +40,14 @@ async function decide(req, res, next, { rejecting }) {
 
     const permission = approvals.REQUEST_TYPE_PERMISSION[row.request_type];
     if (!permission || !assertPermission(req, res, permission)) return;
+
+    // A buyer's NDPR erasure request. Approving authorises it and erases
+    // nothing — the owner carries it out separately, after the preview
+    // (routes/erasure.js). Both decisions need a reason.
+    if (row.request_type === 'erasure') {
+      const result = await erasure.decide(req, row, { approve: !rejecting, reason: req.body?.reason ?? req.body?.rejection_reason });
+      return res.json(result);
+    }
 
     if (row.request_type === 'hardship') {
       const result = await hardship.reviewRequest(req, row.entity_id, rejecting ? 'denied' : 'approved');

@@ -37,6 +37,8 @@ const { getMilestonesForProjects, currentMilestoneSummary } = require('./constru
 const { isEligible: isFinancingEligible } = require('./financingService');
 const { portalNoticeFor } = require('./projectHealthService');
 const { createSignedUrl } = require('./documentStorage');
+const { auditSystem } = require('./auditService');
+const { PRIVACY_NOTICE_VERSION, PRIVACY_NOTICE_PATH, consentIsCurrent } = require('./ndprPolicy');
 
 const PORTAL_AUDIENCE = 're-portal';
 
@@ -96,7 +98,7 @@ async function verifyPortalToken(token) {
 
   const { data: customer, error } = await supabaseAdmin
     .from('re_customers')
-    .select('id, organization_id, full_name, email, phone, portal_token_version, referral_code, referral_credit_balance, credit_score')
+    .select('id, organization_id, full_name, email, phone, portal_token_version, referral_code, referral_credit_balance, credit_score, consent_given_at, consent_notice_version, erasure_partial_at, anonymised_at')
     .eq('id', claims.cid)
     .maybeSingle();
   if (error) throw error;
@@ -112,6 +114,44 @@ async function verifyPortalToken(token) {
   }
 
   return customer;
+}
+
+// The privacy notice the buyer must acknowledge before using the page
+// (NDPR). `acknowledged` is true only for the CURRENT version, so changing
+// PRIVACY_NOTICE_VERSION asks everyone again on their next visit.
+function privacyState(customer) {
+  return {
+    notice_version: PRIVACY_NOTICE_VERSION,
+    notice_url: PRIVACY_NOTICE_PATH,
+    acknowledged: consentIsCurrent(customer),
+    acknowledged_at: customer.consent_given_at || null,
+  };
+}
+
+// Records that the buyer read and acknowledged the current notice. Idempotent:
+// a second call for the same version changes nothing, so a double-tap does not
+// move the timestamp. The audit entry names no one — a short id and a version.
+async function recordConsent(customer) {
+  if (consentIsCurrent(customer)) return privacyState(customer);
+
+  const stamp = new Date().toISOString();
+  const { error } = await supabaseAdmin
+    .from('re_customers')
+    .update({ consent_given_at: stamp, consent_notice_version: PRIVACY_NOTICE_VERSION, consent_source: 'portal' })
+    .eq('id', customer.id)
+    .eq('organization_id', customer.organization_id);
+  if (error) throw error;
+
+  await auditSystem({
+    orgId: customer.organization_id,
+    actorKind: 'buyer',
+    action: 'consent.recorded',
+    entityType: 're_customers',
+    entityId: customer.id,
+    summary: `Buyer #${String(customer.id).slice(0, 8)} acknowledged privacy notice ${PRIVACY_NOTICE_VERSION}`,
+    metadata: { notice_version: PRIVACY_NOTICE_VERSION, source: 'portal' },
+  });
+  return privacyState({ ...customer, consent_given_at: stamp, consent_notice_version: PRIVACY_NOTICE_VERSION });
 }
 
 // Everything the buyer's page shows, in one read. Scoped by the customer id
@@ -509,6 +549,8 @@ module.exports = {
   portalUrl,
   verifyPortalToken,
   loadPortalAccount,
+  privacyState,
+  recordConsent,
   assertOwnsSchedule,
   assertOwnsReservation,
   assertOwnsDocument,

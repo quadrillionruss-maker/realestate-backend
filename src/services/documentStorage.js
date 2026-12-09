@@ -257,8 +257,22 @@ async function uploadUserAvatar(userId, buffer, contentType) {
   return { path, url: data.publicUrl };
 }
 
+// Permanent removal from the private bucket. Used by exactly one caller — the
+// owner-approved erasure of a buyer who has no financial records
+// (erasureService) — and by nothing that handles an ordinary delete, which is a
+// soft delete and leaves the file where it is. Best effort by design: a
+// storage failure must not undo a database erasure that already committed, so
+// it returns what could not be removed for the caller to report.
+async function removePrivateObjects(paths) {
+  const unique = [...new Set((paths || []).filter(Boolean))];
+  if (!unique.length) return { removed: 0, failed: [] };
+  const { data, error } = await supabaseAdmin.storage.from(BUCKET).remove(unique);
+  if (error) return { removed: 0, failed: unique, error: error.message };
+  return { removed: (data || []).length, failed: [] };
+}
+
 module.exports = {
-  BUCKET, SIGNED_URL_TTL_SECONDS, ensureBucket, uploadPdf, createSignedUrl, uploadPrivateMedia,
+  BUCKET, SIGNED_URL_TTL_SECONDS, ensureBucket, uploadPdf, createSignedUrl, uploadPrivateMedia, removePrivateObjects,
   MEDIA_BUCKET, MEDIA_TYPES, MAX_MEDIA_BYTES, uploadMedia,
   PUBLIC_ASSETS_BUCKET, LOGO_TYPES, MAX_LOGO_BYTES, uploadTeamLogo, uploadUserAvatar,
   detectSignature,

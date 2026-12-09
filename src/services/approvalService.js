@@ -21,6 +21,7 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 // director (hardship.review, reservations.restructure) approve a financing
 // or bulk-waive request (both owner-only).
 const REQUEST_TYPE_PERMISSION = {
+  erasure: 'erasure.review',
   hardship: 'hardship.review',
   financing: 'financing.manage',
   restructure: 'reservations.restructure',
@@ -34,6 +35,7 @@ const REQUEST_TYPE_PERMISSION = {
 // in this product), so this is "who is this waiting on", not "who is
 // excluded".
 const APPROVER_ROLE_BY_TYPE = {
+  erasure: 'owner',
   hardship: 'sales_director',
   financing: 'owner',
   restructure: 'sales_director',
@@ -110,6 +112,32 @@ async function closeForEntity(orgId, entityType, entityId, { status, userId = nu
   }
 }
 
+// A request whose RECORDING is the point (a buyer's erasure request from the
+// portal): unlike recordRequest above, a failure here must reach the caller —
+// telling a buyer "your request was received" when no row was written would be
+// a compliance failure, not a lost metric. Returns the row, or throws; a
+// duplicate pending request surfaces as { code: '23505' } from the partial
+// unique index.
+async function openRequest(orgId, { requestType, entityType, entityId, requestedBy = null }) {
+  const role = APPROVER_ROLE_BY_TYPE[requestType];
+  const { data, error } = await supabaseAdmin
+    .from('re_approval_requests')
+    .insert({
+      organization_id: orgId,
+      request_type: requestType,
+      entity_type: entityType,
+      entity_id: entityId,
+      requested_by: requestedBy,
+      current_approver_role: role,
+      status: 'pending',
+      approval_chain: [role],
+    })
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
 // ── Direct-action flows (restructure, bulk-waive) — written already
 // resolved ────────────────────────────────────────────────────────────────
 // See migrations/092's own header for why: neither has a separate pending
@@ -171,6 +199,7 @@ module.exports = {
   REQUEST_TYPE_PERMISSION,
   APPROVER_ROLE_BY_TYPE,
   recordRequest,
+  openRequest,
   closeForEntity,
   recordResolved,
   listPending,

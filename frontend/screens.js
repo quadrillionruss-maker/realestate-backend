@@ -7632,17 +7632,107 @@
    * queue, not a second copy of either screen's own rich detail.
    */
   var APPROVAL_TYPE_PERMISSION = {
+    erasure: 'erasure.review',
     hardship: 'hardship.review',
     financing: 'financing.manage',
     restructure: 'reservations.restructure',
     bulk_waive: 'payments.waive',
   };
   var APPROVAL_TYPE_LABELS = {
-    hardship: 'Payment pause', financing: 'Bank financing', restructure: 'Plan restructure',
+    erasure: 'Data erasure', hardship: 'Payment pause', financing: 'Bank financing', restructure: 'Plan restructure',
     bulk_waive: 'Bulk waive', payment_plan_modification: 'Payment plan modification',
     joint_sale: 'Joint sale', undo_action: 'Undo action',
   };
   var APPROVER_ROLE_LABELS = { owner: 'Owner', sales_director: 'Sales Director' };
+
+  /* ── Data-erasure requests (NDPR) ──────────────────────────────────────────
+   * A buyer asks from the portal; the owner decides here, with a reason, reads
+   * a preview of exactly what would go and what would stay, and only then
+   * carries it out. Approving erases nothing. Owner only ('erasure.review');
+   * the server re-checks, this only decides what is drawn. */
+  var ERASURE_STATUS_LABELS = { pending: 'Awaiting your decision', approved: 'Approved, not yet erased' };
+
+  function erasureDecisionModal(row, approve) {
+    var buyer = row.buyer.full_name || row.buyer.reference;
+    var m = R.modal({
+      title: (approve ? 'Approve' : 'Reject') + ' erasure request',
+      body:
+        '<p class="muted lh-loose">' + esc(buyer) + (approve
+          ? '. Approving records your decision and erases nothing yet. You will see a preview of exactly what would be erased and what must be kept before anything happens.'
+          : '. The buyer sees your reason in their portal.') + '</p>' +
+        '<div class="field"><label for="er-reason">Reason (required)</label>' +
+          '<textarea class="textarea" id="er-reason" name="reason" rows="3" required minlength="3" maxlength="1000"></textarea></div>',
+      submitLabel: approve ? 'Approve' : 'Reject',
+      onSubmit: async function (form, close) {
+        var v = R.values(form);
+        await api.post('/approvals/' + row.id + (approve ? '/approve' : '/reject'), { reason: v.reason || '' });
+        close();
+        toast(approve ? 'Approved. Review the preview before erasing.' : 'Rejected.', 'ok');
+        R.reload();
+      },
+    });
+    if (!approve) {
+      var submit = m.root.querySelector('[type="submit"]');
+      if (submit) { submit.classList.remove('primary'); submit.classList.add('danger'); }
+    }
+  }
+
+  function erasureListHtml(items, empty) {
+    if (!items || !items.length) return '<p class="page-sub">' + esc(empty) + '</p>';
+    return '<ul class="er-list">' + items.map(function (i) {
+      return '<li><span>' + esc(i.label) + (i.reason ? '<span class="er-why">' + esc(i.reason) + '</span>' : '') +
+        (i.until ? '<span class="er-why">Kept until ' + esc(fmtDate(i.until)) + '</span>' : '') + '</span>' +
+        '<span class="mono">' + (i.count > 1 ? esc(String(i.count)) : '') + '</span></li>';
+    }).join('') + '</ul>';
+  }
+
+  function erasurePreviewHtml(p, canExecute) {
+    var partial = p.mode === 'partial';
+    return '<div class="notice ' + (partial ? 'info' : '') + '">' + esc(p.headline) + '</div>' +
+      '<p class="mt-2"><b>' + esc(p.buyer.full_name) + '</b> <span class="muted">(' + esc(p.buyer.reference) + ')</span></p>' +
+      '<div class="er-section"><div class="er-h">Erased now</div>' +
+        erasureListHtml(p.erase_now, 'No personal text was found to erase.') + '</div>' +
+      (p.delete_now.length
+        ? '<div class="er-section"><div class="er-h">Permanently deleted</div>' + erasureListHtml(p.delete_now, '') + '</div>'
+        : '') +
+      (p.retained.length
+        ? '<div class="er-section"><div class="er-h">Kept, and why</div>' + erasureListHtml(p.retained, '') +
+            '<p class="page-sub">The retention period (' + esc(String(p.retention.years)) + ' years from ' + esc(p.retention.basis) +
+            ') is a placeholder pending legal advice.</p></div>'
+        : '') +
+      '<div class="er-section"><div class="er-h">What happens afterwards</div><ul class="er-plain">' +
+        p.afterwards.map(function (line) { return '<li>' + esc(line) + '</li>'; }).join('') + '</ul></div>' +
+      '<div class="er-section"><div class="er-h">What this cannot do</div><ul class="er-plain">' +
+        p.limitations.map(function (line) { return '<li>' + esc(line) + '</li>'; }).join('') + '</ul></div>' +
+      (canExecute
+        ? '<label class="er-confirm"><input type="checkbox" required> ' +
+            'I have read this. I understand it cannot be undone.</label>'
+        : '<p class="notice info mt-2">Approve the request first. Erasing is a separate step.</p>');
+  }
+
+  async function erasurePreviewModal(row) {
+    var preview;
+    try { preview = await api('/erasure/' + row.id + '/preview'); }
+    catch (err) { toast(err.message, 'err'); return; }
+    var canExecute = row.status === 'approved';
+    var m = R.modal({
+      title: 'Erasure preview',
+      wide: true,
+      body: erasurePreviewHtml(preview, canExecute),
+      submitLabel: canExecute ? (preview.mode === 'hard_delete' ? 'Delete permanently' : 'Erase now') : '',
+      cancelLabel: canExecute ? 'Cancel' : 'Close',
+      onSubmit: async function (form, close) {
+        var result = await api.post('/erasure/' + row.id + '/execute', { confirm: true });
+        close();
+        toast(result.mode === 'hard_delete'
+          ? 'The buyer was permanently deleted.'
+          : 'Personal text erased. Their identity stays until ' + fmtDate(result.retention_until) + '.', 'ok');
+        R.reload();
+      },
+    });
+    var submit = m.root.querySelector('[type="submit"]');
+    if (submit) { submit.classList.remove('primary'); submit.classList.add('danger'); }
+  }
 
   async function rejectApprovalModal(row) {
     var m = R.modal({
@@ -8136,9 +8226,37 @@
   R.screens.approvals = {
     render: async function (view, params, query) {
       var pending = await api('/approvals/pending');
+      // Erasure requests have their own section for the owner (the decision
+      // needs a reason, and approving is not the end: there is a preview and a
+      // separate, irreversible step). Anyone else still sees them below as
+      // "Needs Owner".
+      var canErase = R.can('erasure.review');
+      var erasureQueue = canErase ? await api('/erasure/queue') : [];
+      if (canErase) pending = pending.filter(function (r) { return r.request_type !== 'erasure'; });
+      var erasureById = {};
+      erasureQueue.forEach(function (r) { erasureById[r.id] = r; });
 
       view.innerHTML =
         head('Approvals', 'Every pending request across the product, in one queue.') +
+        (erasureQueue.length
+          ? '<div class="mb-2">' + card('Data-erasure requests', table(
+              [{ label: 'Buyer' }, { label: 'Requested' }, { label: 'Status' }, { label: '' }],
+              erasureQueue,
+              function (r) {
+                return '<tr>' +
+                  '<td class="cell-primary">' + esc(r.buyer.full_name || r.buyer.reference) + '</td>' +
+                  '<td class="muted">' + esc(fmtDate(r.requested_at)) + '</td>' +
+                  '<td>' + esc(ERASURE_STATUS_LABELS[r.status] || r.status) +
+                    (r.decision_reason ? '<div class="page-sub">' + esc(r.decision_reason) + '</div>' : '') + '</td>' +
+                  '<td class="right">' + (r.status === 'pending'
+                    ? '<button class="btn-quiet" data-erasure-preview="' + esc(r.id) + '">Preview</button>' +
+                      '<button class="btn-quiet" data-erasure-reject="' + esc(r.id) + '">Reject</button>' +
+                      '<button class="btn sm primary" data-erasure-approve="' + esc(r.id) + '">Approve</button>'
+                    : '<button class="btn sm danger" data-erasure-preview="' + esc(r.id) + '">Review and erase</button>') +
+                  '</td></tr>';
+              }
+            ), { flush: true }) + '</div>'
+          : '') +
         card(null, table(
           [{ label: 'Type' }, { label: 'Requested' }, { label: 'Waiting on' }, { label: '' }],
           pending,
@@ -8179,6 +8297,9 @@
       R.onClick(view, '[data-reject-approval]', function (button) {
         rejectApprovalModal(pendingById[button.dataset.rejectApproval]);
       });
+      R.onClick(view, '[data-erasure-approve]', function (button) { erasureDecisionModal(erasureById[button.dataset.erasureApprove], true); });
+      R.onClick(view, '[data-erasure-reject]', function (button) { erasureDecisionModal(erasureById[button.dataset.erasureReject], false); });
+      R.onClick(view, '[data-erasure-preview]', function (button) { erasurePreviewModal(erasureById[button.dataset.erasurePreview]); });
     },
   };
 

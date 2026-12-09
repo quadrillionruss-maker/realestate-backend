@@ -47,7 +47,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -95,7 +95,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -3170,6 +3170,331 @@ function check(name, cond, detail) {
   } catch (err) { badGeneratedByOnSummaryRefused = /check/i.test(err.message); }
   check('re_project_summaries.generated_by is limited to model|fallback', badGeneratedByOnSummaryRefused);
 
+  // ── NDPR erasure (migrations/100) ───────────────────────────────────────
+  // Everything below calls the erasure functions AS service_role, the role the
+  // API actually connects as: the functions are SECURITY DEFINER because that
+  // role holds no update on some of the tables they rewrite and no delete on
+  // re_approval_requests, and a test run as the superuser would never notice.
+  {
+    const erOrg = '77777777-7777-4777-8777-777777777777';
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const failure = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+
+    const [{ id: eProject }] = await q(`insert into re_projects (organization_id, name) values ($1,'Erasure Estate') returning id`, [erOrg]);
+    const mkUnit = async (no) => (await q(
+      `insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,$3,5000000,'reserved') returning id`,
+      [erOrg, eProject, no]))[0].id;
+    const mkBuyer = async (name, email, phone) => (await q(
+      `insert into re_customers (organization_id, full_name, email, phone) values ($1,$2,$3,$4) returning id`,
+      [erOrg, name, email, phone]))[0].id;
+    const mkReservation = async (unitId, customerId) => (await q(
+      `insert into re_reservations (organization_id, unit_id, customer_id) values ($1,$2,$3) returning id`,
+      [erOrg, unitId, customerId]))[0].id;
+    const mkSchedule = async (reservationId) => {
+      const [{ id: plan }] = await q(
+        `insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date)
+         values ($1,$2,1000000,2,'2026-01-01') returning id`, [erOrg, reservationId]);
+      const [{ id: sched }] = await q(
+        `insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due)
+         values ($1,$2,1,'2026-02-01',500000) returning id`, [erOrg, plan]);
+      return { plan, sched };
+    };
+
+    const hardId = await mkBuyer('Chinedu Okafor', 'Chinedu.Okafor@example.com', '08031234567');
+    const partialId = await mkBuyer('Amaka Eze', 'amaka@example.com', '+2348099887766');
+    const controlId = await mkBuyer('Bola Adeyemi', 'bola@example.com', '08055551111');
+    const hardUnit = await mkUnit('ER-H');
+    const partialUnit = await mkUnit('ER-P');
+    const controlUnit = await mkUnit('ER-C');
+    const hardRes = await mkReservation(hardUnit, hardId);
+    const partialRes = await mkReservation(partialUnit, partialId);
+    await mkReservation(controlUnit, controlId);
+    const hardSched = await mkSchedule(hardRes);          // a plan, but no money
+    const partialSched = await mkSchedule(partialRes);
+    await q(`insert into re_payments (organization_id, schedule_id, amount, method, payer_name)
+             values ($1,$2,500000,'bank_transfer','Amaka Eze')`, [erOrg, partialSched.sched]);
+
+    // Stored files that belong to the partial buyer (migrations/101): a receipt
+    // and a signed letter, an escrow custodian's file and a snag photo.
+    await q(`insert into re_documents (organization_id, reservation_id, doc_type, status, storage_path, signed_storage_path, file_url)
+             values ($1,$2,'receipt','generated','er/receipt-1.pdf',null,'https://example.test/r1'),
+                    ($1,$2,'allocation_letter','signed','er/letter-1.pdf','er/letter-1-signed.pdf',null)`, [erOrg, partialRes]);
+    // Signed documents (migrations/102): a drawn signature with its IP on the
+    // letter, a typed one on a superseded version whose PDF is already gone,
+    // and the control buyer's own signed document, which must never be touched.
+    await q(`update re_documents set signed_at = now(), signature_type = 'drawn', signature_data = 'data:image/png;base64,AAAA', signed_ip = '102.89.0.7'
+             where reservation_id = $1 and doc_type = 'allocation_letter'`, [partialRes]);
+    await q(`insert into re_documents (organization_id, reservation_id, doc_type, status, signed_at, signature_type, signature_data, signed_ip)
+             values ($1,$2,'subscriber_agreement','superseded', now(), 'typed', 'Amaka Eze', '102.89.0.8')`, [erOrg, partialRes]);
+    await q(`insert into re_documents (organization_id, reservation_id, doc_type, status, signed_at, signature_type, signature_data, signed_ip)
+             select $1, r.id, 'subscriber_agreement', 'signed', now(), 'typed', 'Bola Adeyemi', '102.89.0.9'
+               from re_reservations r where r.customer_id = $2`, [erOrg, controlId]);
+    // The audit entries for those signings (documentService.applySignature):
+    // signed_ip sits in metadata beside other keys. One per signed document of
+    // the partial buyer, one for the control buyer's, and a different action on
+    // the partial buyer's letter that happens to carry the same key.
+    const signedDocs = await q(
+      `select d.id, d.doc_type, d.status, r.customer_id from re_documents d join re_reservations r on r.id = d.reservation_id
+        where d.organization_id = $1 and d.signature_data is not null`, [erOrg]);
+    const sigLetterId = signedDocs.find((d) => d.customer_id === partialId && d.doc_type === 'allocation_letter').id;
+    const sigAgreementId = signedDocs.find((d) => d.customer_id === partialId && d.doc_type === 'subscriber_agreement').id;
+    const sigControlId = signedDocs.find((d) => d.customer_id === controlId).id;
+    for (const [docId, ip, stamp] of [[sigLetterId, '102.89.0.7', 'a'], [sigAgreementId, '102.89.0.8', 'b'], [sigControlId, '102.89.0.9', 'c']]) {
+      await q(`insert into re_audit_log (organization_id, actor_kind, action, entity_type, entity_id, summary, metadata)
+               values ($1,'system','document.signed','re_documents',$2,'document signed by the buyer', $3::jsonb)`,
+        [erOrg, docId, JSON.stringify({ signature_type: 'typed', signed_ip: ip, stamp })]);
+    }
+    await q(`insert into re_audit_log (organization_id, actor_kind, action, entity_type, entity_id, summary, metadata)
+             values ($1,'system','document.generated','re_documents',$2,'letter generated', $3::jsonb)`,
+      [erOrg, sigLetterId, JSON.stringify({ signed_ip: 'not-a-signing-entry', stamp: 'd' })]);
+    const [{ id: erHolding }] = await q(
+      `insert into re_escrow_holdings (organization_id, reservation_id, custodian_name, amount_held, received_on)
+       values ($1,$2,'Eze Chambers',1000,'2026-01-02') returning id`, [erOrg, partialRes]);
+    await q(`insert into re_escrow_documents (organization_id, holding_id, storage_path) values ($1,$2,'er/escrow-1.pdf')`, [erOrg, erHolding]);
+    const [{ id: erChecklist }] = await q(
+      `insert into re_handover_checklists (organization_id, reservation_id) values ($1,$2) returning id`, [erOrg, partialRes]);
+    await q(`insert into re_snagging_items (organization_id, checklist_id, description, photo_url) values ($1,$2,'Crack','er/snag-1.jpg')`, [erOrg, erChecklist]);
+
+    // Personal text, in every place the scrub reaches.
+    for (const [id, text] of [[hardId, 'Send it to chinedu.okafor@example.com please'], [partialId, 'Amaka here, call me'], [controlId, 'Hello from Bola']]) {
+      await q(`insert into re_messages (organization_id, customer_id, sender_type, message) values ($1,$2,'buyer',$3)`, [erOrg, id, text]);
+      await q(`insert into re_activities (organization_id, customer_id, activity_type, notes) values ($1,$2,'note',$3)`, [erOrg, id, `Note about ${text}`]);
+    }
+    await q(`insert into re_hardship_requests (organization_id, reservation_id, customer_id, reason, pause_months)
+             values ($1,$2,$3,'Amaka Eze lost her job last month and needs time',2)`, [erOrg, partialRes, partialId]);
+    for (const [to, body] of [
+      ['chinedu.okafor@example.com', 'Hello Chinedu Okafor, your reservation is confirmed'],
+      ['2348031234567', 'Reminder for Chinedu Okafor'],
+      ['amaka@example.com', 'Receipt for Amaka Eze'],
+      ['bola@example.com', 'Receipt for Bola Adeyemi'],
+    ]) {
+      await q(`insert into re_notifications (organization_id, channel, recipient, subject, body)
+               values ($1,$2,$3,'Subject',$4)`, [erOrg, to.includes('@') ? 'email' : 'sms', to, body]);
+    }
+    await q(`insert into re_audit_log (organization_id, action, entity_type, summary, metadata)
+             values ($1,'buyer.created','re_customers','Buyer added: Chinedu Okafor','{"email":"chinedu.okafor@example.com","note":"keep me"}')`, [erOrg]);
+    await q(`insert into re_audit_log (organization_id, action, entity_type, summary, metadata)
+             values ($1,'buyer.created','re_customers','Buyer added: Amaka Eze','{}')`, [erOrg]);
+    await q(`insert into re_audit_log (organization_id, action, entity_type, summary, metadata)
+             values ($1,'buyer.created','re_customers','Buyer added: Bola Adeyemi','{}')`, [erOrg]);
+    await q(`insert into re_audit_log (organization_id, action, entity_type, summary, metadata, reversible, reversal_data)
+             values ($1,'customer.updated','re_customers','Buyer updated','{}',true,'{"full_name":"Chinedu Okafor"}')`, [erOrg]);
+    await q(`insert into re_ai_conversations (organization_id, user_id, question, answer, question_category, context_snapshot)
+             values ($1,$2,'How much has Chinedu Okafor paid?','Chinedu Okafor has paid nothing.','buyers','{"buyer":"Chinedu Okafor"}')`, [erOrg, userId]);
+    await q(`insert into re_ai_feedback (organization_id, user_id, question, answer, feedback)
+             values ($1,$2,'Chase Chinedu Okafor?','Yes, chase Chinedu Okafor','positive')`, [erOrg, userId]);
+    await q(`insert into re_tasks (organization_id, title, notes) values ($1,'Call Chinedu Okafor','Ask about 08031234567')`, [erOrg]);
+    await q(`insert into re_scheduled_messages (organization_id, customer_id, message, scheduled_for)
+             values ($1,$2,'Hi Amaka, a reminder','2031-01-01'),($1,$3,'Hi Chinedu, a reminder','2031-01-01')`, [erOrg, partialId, hardId]);
+
+    // ── The footprint decides the mode ──
+    const [{ fp: hardFp }] = await q(`select re_buyer_erasure_footprint($1,$2) as fp`, [erOrg, hardId]);
+    const [{ fp: partialFp }] = await q(`select re_buyer_erasure_footprint($1,$2) as fp`, [erOrg, partialId]);
+    check('100: a buyer with a plan but no money has no financial footprint',
+      hardFp.financial.payments === 0 && hardFp.financial.documents === 0 && hardFp.financial.escrow_holdings === 0
+        && hardFp.related.installment_rows === 1, JSON.stringify(hardFp));
+    check('100: a buyer with a payment has a financial footprint and a last-record date',
+      partialFp.financial.payments === 1 && partialFp.financial.last_record_at, JSON.stringify(partialFp));
+    // A voided and a soft-deleted payment are still financial facts.
+    await q(`update re_payments set voided_at = now(), void_reason = 'test', deleted_at = now() where schedule_id = $1`, [partialSched.sched]);
+    const [{ fp: voidedFp }] = await q(`select re_buyer_erasure_footprint($1,$2) as fp`, [erOrg, partialId]);
+    check('100: a voided, soft-deleted payment still counts', voidedFp.financial.payments === 1);
+    await q(`update re_payments set voided_at = null, void_reason = null, deleted_at = null where schedule_id = $1`, [partialSched.sched]);
+
+    // ── The preview changes nothing ──
+    const [{ r: preview }] = await asService(() => q(`select re_buyer_scrub_preview($1,$2) as r`, [erOrg, hardId]));
+    check('100: the preview counts what a scrub would change',
+      preview.messages === 1 && preview.activities === 1 && preview.notifications === 2 && preview.ai_conversations === 1
+        && preview.ai_feedback === 1 && preview.tasks === 1 && preview.audit_entries === 2 && preview.scheduled_messages === 1,
+      JSON.stringify(preview));
+    const [{ message: untouched }] = await q(`select message from re_messages where customer_id = $1`, [hardId]);
+    const [{ n: untouchedAudit }] = await q(`select count(*)::int as n from re_audit_log where organization_id = $1 and summary ~ 'Chinedu'`, [erOrg]);
+    check('100: …and the preview really is a dry run (nothing was rewritten)',
+      untouched.includes('chinedu.okafor@example.com') && untouchedAudit === 1);
+
+    // ── Hard delete: refused with money, done without ──
+    const refusal = await failure(() => asService(() => q(`select re_hard_delete_buyer($1,$2)`, [erOrg, partialId])));
+    check('100: hard delete is refused for a buyer who has payments (P0901)',
+      refusal && (refusal.code === 'P0901' || /financial records/.test(refusal.message)), refusal && refusal.message);
+    const [{ n: partialStill }] = await q(`select count(*)::int as n from re_customers where id = $1`, [partialId]);
+    check('100: …and the refused buyer is untouched', partialStill === 1);
+
+    const [{ r: hardResult }] = await asService(() => q(`select re_hard_delete_buyer($1,$2) as r`, [erOrg, hardId]));
+    const [gone] = await q(
+      `select (select count(*) from re_customers where id = $1)::int as c,
+              (select count(*) from re_reservations where id = $2)::int as r,
+              (select count(*) from re_installment_schedule where id = $3)::int as s,
+              (select status from re_units where id = $4) as unit,
+              (select status from re_units where id = $5) as control_unit,
+              (select count(*) from re_messages where customer_id = $1)::int as m,
+              (select count(*) from re_scheduled_messages where customer_id = $1)::int as sm`,
+      [hardId, hardRes, hardSched.sched, hardUnit, controlUnit]);
+    check('100: hard delete removes the buyer, reservation and schedule',
+      hardResult.mode === 'hard_delete' && gone.c === 0 && gone.r === 0 && gone.s === 0 && gone.m === 0 && gone.sm === 0, JSON.stringify(gone));
+    check('100: …releases the unit the buyer held, and no other', gone.unit === 'available' && gone.control_unit === 'reserved', JSON.stringify(gone));
+
+    const [left] = await q(
+      `select (select count(*) from re_notifications where organization_id = $1 and (recipient ~* 'chinedu|8031234567' or body ~* 'chinedu'))::int as pii_notifications,
+              (select count(*) from re_notifications where organization_id = $1 and recipient = '[erased]')::int as erased_notifications,
+              (select count(*) from re_audit_log where organization_id = $1
+                 and (summary ~* 'chinedu' or metadata::text ~* 'chinedu' or coalesce(reversal_data::text,'') ~* 'chinedu'))::int as pii_audit,
+              (select summary from re_audit_log where organization_id = $1 and summary like 'Buyer added: buyer #%' and summary like $2) as audit_summary,
+              (select metadata->>'note' from re_audit_log where organization_id = $1 and action = 'buyer.created' and metadata ? 'email') as kept_note,
+              (select count(*) from re_audit_log where organization_id = $1 and action = 'customer.updated' and reversible = false and reversal_data is null)::int as undo_dropped,
+              (select count(*) from re_ai_conversations where organization_id = $1 and (question ~* 'chinedu' or answer ~* 'chinedu' or context_snapshot::text ~* 'chinedu'))::int as pii_ai,
+              (select count(*) from re_ai_feedback where organization_id = $1 and (question ~* 'chinedu' or answer ~* 'chinedu'))::int as pii_feedback,
+              (select count(*) from re_tasks where organization_id = $1 and (title ~* 'chinedu' or notes ~ '8031234567'))::int as pii_tasks`,
+      [erOrg, `%#${hardId.slice(0, 8)}`]);
+    check('100: no notification keeps the hard-deleted buyer\'s name, email or phone; the delivery rows remain',
+      left.pii_notifications === 0 && left.erased_notifications === 2, JSON.stringify(left));
+    check('100: the audit log keeps every entry but names the buyer as "buyer #<id>"',
+      left.pii_audit === 0 && left.audit_summary && left.kept_note === 'keep me', JSON.stringify(left));
+    check('100: an undo snapshot holding the buyer\'s details is dropped and the entry stops being reversible', left.undo_dropped === 1);
+    check('100: AI conversations, feedback and tasks no longer name the buyer',
+      left.pii_ai === 0 && left.pii_feedback === 0 && left.pii_tasks === 0, JSON.stringify(left));
+    const [control] = await q(
+      `select (select message from re_messages where customer_id = $1) as message,
+              (select summary from re_audit_log where organization_id = $2 and summary like '%Bola%') as audit,
+              (select body from re_notifications where organization_id = $2 and recipient = 'bola@example.com') as notification`, [controlId, erOrg]);
+    check('100: another buyer\'s messages, audit entries and notifications are untouched',
+      control.message === 'Hello from Bola' && control.audit === 'Buyer added: Bola Adeyemi' && control.notification === 'Receipt for Bola Adeyemi');
+
+    // ── Partial erasure: the buyer has money, so identity stays ──
+    const [{ r: partialResult }] = await asService(() => q(`select re_erase_buyer_partial($1,$2,'2031-06-30') as r`, [erOrg, partialId]));
+    const [pc] = await q(
+      `select c.full_name, c.email, c.phone, c.whatsapp_opt_out, c.marketing_opt_out, c.portal_token_version,
+              c.erasure_partial_at is not null as partial, c.erasure_anonymise_after::text as after, c.anonymised_at,
+              (select count(*) from re_payments where schedule_id = $2)::int as payments,
+              (select payer_name from re_payments where schedule_id = $2) as payer,
+              (select message from re_messages where customer_id = $1) as message,
+              (select reason from re_hardship_requests where customer_id = $1) as reason,
+              (select status from re_scheduled_messages where customer_id = $1) as scheduled,
+              (select count(*) from re_notifications where organization_id = $3 and recipient = '[erased]' and body = '[erased]')::int as erased_notifications,
+              (select count(*) from re_audit_log where organization_id = $3 and summary ~* 'Amaka')::int as audit_names
+         from re_customers c where c.id = $1`, [partialId, partialSched.sched, erOrg]);
+    check('100: partial erasure keeps identity on a buyer with financial records',
+      partialResult.mode === 'partial' && pc.full_name === 'Amaka Eze' && pc.email === 'amaka@example.com' && pc.phone === '+2348099887766'
+        && pc.payments === 1 && pc.payer === 'Amaka Eze' && pc.anonymised_at === null, JSON.stringify(pc));
+    check('100: …scrubs their personal text, cancels what was still scheduled, and removes them from the audit text',
+      pc.message === '[erased at the buyer\'s request]' && pc.reason === '[erased at the buyer\'s request]'
+        && pc.scheduled === 'cancelled' && pc.audit_names === 0 && pc.erased_notifications >= 3, JSON.stringify(pc));
+    check('100: …switches marketing off, revokes portal links, and records when anonymisation falls due',
+      pc.whatsapp_opt_out && pc.marketing_opt_out && pc.portal_token_version === 1 && pc.partial && pc.after === '2031-06-30', JSON.stringify(pc));
+
+    const [{ n: filesDuringRetention }] = await q(
+      `select (select count(*) from re_documents where reservation_id = $1 and storage_path is not null)::int
+            + (select count(*) from re_escrow_documents where holding_id = $2 and storage_path <> '')::int
+            + (select count(*) from re_snagging_items where checklist_id = $3 and photo_url is not null)::int as n`,
+      [partialRes, erHolding, erChecklist]);
+    check('101: during the retention period no stored file or path is touched (partial erasure leaves all four)', filesDuringRetention === 4, String(filesDuringRetention));
+    const [{ n: sigsDuringRetention }] = await q(
+      `select count(*)::int as n from re_documents where reservation_id = $1 and signature_data is not null and signed_ip is not null`, [partialRes]);
+    check('102: during the retention period the captured signature and IP are untouched (partial erasure leaves both documents\' signatures)',
+      sigsDuringRetention === 2, String(sigsDuringRetention));
+    const [{ n: auditIpsDuringRetention }] = await q(
+      `select count(*)::int as n from re_audit_log where organization_id = $1 and action = 'document.signed' and metadata ? 'signed_ip'`, [erOrg]);
+    check('102: …and so are the signing IPs in the audit entries (all three signings still carry theirs, the control buyer\'s included)',
+      auditIpsDuringRetention === 3, String(auditIpsDuringRetention));
+
+    // ── Anonymisation waits for the retention period ──
+    const early = await failure(() => asService(() => q(`select re_anonymise_buyer($1,$2)`, [erOrg, partialId])));
+    check('100: anonymising before the retention period ends is refused (P0902)',
+      early && (early.code === 'P0902' || /retention/.test(early.message)), early && early.message);
+    await q(`update re_customers set erasure_anonymise_after = current_date - 1 where id = $1`, [partialId]);
+    const [{ r: anon }] = await asService(() => q(`select re_anonymise_buyer($1,$2) as r`, [erOrg, partialId]));
+    const [ac] = await q(
+      `select c.full_name, c.email, c.phone, c.anonymised_at is not null as done,
+              (select amount::numeric from re_payments where schedule_id = $2) as amount,
+              (select payer_name from re_payments where schedule_id = $2) as payer
+         from re_customers c where c.id = $1`, [partialId, partialSched.sched]);
+    check('100: after the period, identity is cleared and the payment is kept exactly as it was',
+      anon.mode === 'anonymised' && ac.full_name === 'Erased buyer' && ac.email === null && ac.phone === null && ac.done
+        && Number(ac.amount) === 500000 && ac.payer === null, JSON.stringify(ac));
+    const [{ r: again }] = await asService(() => q(`select re_anonymise_buyer($1,$2) as r`, [erOrg, partialId]));
+    check('100: anonymising twice is a no-op', again.mode === 'already_anonymised');
+
+    // ── 101: at the end of retention the stored PDFs go, and their paths ──
+    const expectedPaths = ['er/receipt-1.pdf', 'er/letter-1.pdf', 'er/letter-1-signed.pdf', 'er/escrow-1.pdf', 'er/snag-1.jpg'].sort();
+    check('101: anonymising returns every storage path it cleared, for the caller to delete from Storage',
+      Array.isArray(anon.storage_paths) && anon.storage_paths.slice().sort().join() === expectedPaths.join(), JSON.stringify(anon.storage_paths));
+    const [cleared] = await q(
+      `select (select count(*) from re_documents where reservation_id = $1)::int as doc_rows,
+              (select count(*) from re_documents where reservation_id = $1
+                 and (storage_path is not null or signed_storage_path is not null or file_url is not null))::int as doc_paths,
+              (select count(*) from re_escrow_documents where holding_id = $2 and storage_path = '' and deleted_at is not null)::int as escrow_cleared,
+              (select count(*) from re_snagging_items where checklist_id = $3 and photo_url is null)::int as snag_cleared`,
+      [partialRes, erHolding, erChecklist]);
+    check('101: the document rows stay but every path is cleared; the escrow file row is retired; the snag photo path is cleared',
+      cleared.doc_rows === 3 && cleared.doc_paths === 0 && cleared.escrow_cleared === 1 && cleared.snag_cleared === 1, JSON.stringify(cleared));
+    check('101: a second anonymisation has no files left to delete', Array.isArray(again.storage_paths) && again.storage_paths.length === 0);
+
+    // ── 102: and the captured signature and IP, in the same step ──
+    const [sigs] = await q(
+      `select (select count(*) from re_documents where reservation_id = $1 and (signature_data is not null or signed_ip is not null))::int as left_over,
+              (select count(*) from re_documents where reservation_id = $1 and signed_at is not null and signature_type is not null)::int as facts_kept,
+              (select count(*) from re_documents where reservation_id = $1 and status = 'signed')::int as still_signed`, [partialRes]);
+    check('102: anonymising clears signature_data and signed_ip on every document of the buyer, superseded versions included',
+      sigs.left_over === 0 && anon.signatures_cleared === 2, JSON.stringify({ sigs, cleared: anon.signatures_cleared }));
+    check('102: …but keeps that it was signed, when, and how (signed_at, signature_type, status)',
+      sigs.facts_kept === 2 && sigs.still_signed === 1, JSON.stringify(sigs));
+    const [ctl] = await q(
+      `select d.signature_data, d.signed_ip from re_documents d join re_reservations r on r.id = d.reservation_id
+        where r.customer_id = $1 and d.doc_type = 'subscriber_agreement'`, [controlId]);
+    check('102: another buyer\'s signature and IP are never touched', ctl && ctl.signature_data === 'Bola Adeyemi' && ctl.signed_ip === '102.89.0.9', JSON.stringify(ctl));
+    check('102: a second anonymisation reports no signatures left to clear', again.signatures_cleared === undefined && again.mode === 'already_anonymised');
+    const auditRows = await q(
+      `select entity_id, action, summary, metadata from re_audit_log
+        where organization_id = $1 and entity_type = 're_documents' and entity_id = any($2::uuid[]) order by created_at, metadata->>'stamp'`,
+      [erOrg, [sigLetterId, sigAgreementId, sigControlId]]);
+    const byStamp = Object.fromEntries(auditRows.map((r) => [r.metadata.stamp, r]));
+    check('102: anonymising removes signed_ip from the "document.signed" audit entries of the buyer\'s documents, versions included',
+      anon.audit_ips_cleared === 2 && !('signed_ip' in byStamp.a.metadata) && !('signed_ip' in byStamp.b.metadata), JSON.stringify({ n: anon.audit_ips_cleared, a: byStamp.a?.metadata, b: byStamp.b?.metadata }));
+    check('102: …keeping the entries themselves, their summaries and every other metadata key',
+      auditRows.length === 4 && byStamp.a.summary === 'document signed by the buyer' && byStamp.a.metadata.signature_type === 'typed' && byStamp.b.metadata.signature_type === 'typed',
+      JSON.stringify(auditRows));
+    check('102: …and touches nothing else: another action\'s metadata and another buyer\'s signing entry are unchanged',
+      byStamp.d.metadata.signed_ip === 'not-a-signing-entry' && byStamp.c.metadata.signed_ip === '102.89.0.9' && byStamp.c.metadata.signature_type === 'typed',
+      JSON.stringify({ d: byStamp.d.metadata, c: byStamp.c.metadata }));
+
+    // ── The approval queue and the grants ──
+    const [{ id: erasureReq }] = await q(
+      `insert into re_approval_requests (organization_id, request_type, entity_type, entity_id, current_approver_role)
+       values ($1,'erasure','re_customers',$2,'owner') returning id`, [erOrg, partialId]);
+    await q(`update re_approval_requests set status = 'approved', decision_reason = 'Verified by phone', executed_at = now(),
+               execution_result = '{"mode":"partial"}' where id = $1`, [erasureReq]);
+    check('100: the approval queue accepts an erasure request and records the owner\'s reason and execution', !!erasureReq);
+    const [priv] = await q(
+      `select has_function_privilege('service_role','re_hard_delete_buyer(uuid,uuid)','execute') as svc,
+              has_function_privilege('anon','re_hard_delete_buyer(uuid,uuid)','execute') as anon_exec,
+              has_function_privilege('authenticated','admin_wipe_organization(uuid)','execute') as auth_wipe,
+              has_function_privilege('anon','admin_wipe_organization(uuid)','execute') as anon_wipe,
+              has_function_privilege('service_role','re_buyer_scrub(uuid,uuid)','execute') as svc_internal`);
+    check('100: the erasure and wipe functions are executable by service_role only; the internals by nobody',
+      priv.svc && !priv.anon_exec && !priv.auth_wipe && !priv.anon_wipe && !priv.svc_internal, JSON.stringify(priv));
+
+    // The wipe, as service_role, over a workspace that holds rows service_role
+    // cannot delete directly (re_approval_requests has no delete grant).
+    const wiped = await failure(() => asService(() => q(`select admin_wipe_organization($1)`, [erOrg])));
+    const [afterWipe] = await q(
+      `select (select count(*) from re_approval_requests where organization_id = $1)::int as approvals,
+              (select count(*) from re_customers where organization_id = $1)::int as customers,
+              (select count(*) from re_ai_feedback where organization_id = $1)::int as feedback,
+              (select count(*) from re_audit_log where organization_id = $1)::int as audit`, [erOrg]);
+    check('100: admin_wipe_organization works as service_role and clears approvals, feedback and the audit log',
+      !wiped && afterWipe.approvals === 0 && afterWipe.customers === 0 && afterWipe.feedback === 0 && afterWipe.audit === 0,
+      wiped ? wiped.message : JSON.stringify(afterWipe));
+  }
+
+  // Rows in the tables the 039 wipe never reached, so the wipe below proves it
+  // reaches them now.
+  await q(`insert into re_decision_ledger (organization_id, customer_id, recommendation_type) values ($1, null, 'hardship')`, [userId]);
+  await q(`insert into re_ai_feedback (organization_id, user_id, question, answer, feedback) values ($1,$2,'q','a','positive')`, [userId, userId]);
+  await q(`insert into re_ai_proactive_insights (organization_id, message, question, trigger_reason)
+           values ($1,'m','q','collections_drop')`, [userId]);
+
   // admin_wipe_organization — exercised against the SAME fixture org every
   // assertion above this point has been building up (userId), deliberately
   // last: nothing in this file reads that data again after this point, and
@@ -3191,6 +3516,52 @@ function check(name, cond, detail) {
   const [{ 'count': auditAfter }] = await q(
     `select count(*)::int from re_audit_log where organization_id = $1`, [userId]);
   check('admin_wipe_organization deletes the org\'s audit log too — nothing is left to be evidence for', auditAfter === 0);
+
+  // ── The guard: a table cannot be forgotten by the wipe ───────────────────
+  // Read from the catalogue, so it fails the day somebody adds a table with an
+  // organization_id column and does not teach admin_wipe_organization about it.
+  // A table counts as cleared if the function names it, or if a NOT NULL
+  // ON DELETE CASCADE foreign key chain reaches it from a table the function
+  // names (a nullable cascade column, or SET NULL, leaves orphans behind — which
+  // is exactly how re_decision_ledger and re_ai_feedback escaped the 039 version).
+  {
+    const orgTables = (await q(
+      `select c.table_name from information_schema.columns c
+         join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name
+        where c.table_schema = 'public' and c.column_name = 'organization_id' and t.table_type = 'BASE TABLE'
+        order by 1`)).map((r) => r.table_name);
+    check('wipe guard: the catalogue enumerates the organization_id tables (sanity)', orgTables.length > 60, String(orgTables.length));
+
+    const [{ def }] = await q(`select pg_get_functiondef('admin_wipe_organization(uuid)'::regprocedure) as def`);
+    const wipeSource = def.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+    const covered = new Set(orgTables.filter((t) => new RegExp(`\\b${t}\\b`).test(wipeSource)));
+
+    const cascades = await q(
+      `select con.conrelid::regclass::text as child, con.confrelid::regclass::text as parent, bool_and(a.attnotnull) as not_null
+         from pg_constraint con
+         join pg_attribute a on a.attrelid = con.conrelid and a.attnum = any (con.conkey)
+        where con.contype = 'f' and con.confdeltype = 'c'
+        group by con.oid, con.conrelid, con.confrelid`);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const fk of cascades) {
+        if (fk.not_null && covered.has(fk.parent) && !covered.has(fk.child)) { covered.add(fk.child); grew = true; }
+      }
+    }
+    const uncovered = orgTables.filter((t) => !covered.has(t));
+    check('wipe guard: every table with organization_id is cleared by admin_wipe_organization '
+      + '(named in it, or reached by a NOT NULL ON DELETE CASCADE chain from one that is)',
+      uncovered.length === 0, `NOT CLEARED: ${uncovered.join(', ')}`);
+
+    // And what it claims, it does: nothing is left for the wiped org anywhere.
+    const leftovers = [];
+    for (const t of orgTables) {
+      const [{ n }] = await q(`select count(*)::int as n from ${t} where organization_id = $1`, [userId]);
+      if (n) leftovers.push(`${t}:${n}`);
+    }
+    check('wipe guard: after the wipe no table holds a row for the wiped workspace', leftovers.length === 0, leftovers.join(', '));
+  }
 
   // ── re_admin_actions (migrations/040) — TASK 3 AUDIT FIX ────────────────
   // The platform-level trace admin_wipe_organization cannot reach, since it

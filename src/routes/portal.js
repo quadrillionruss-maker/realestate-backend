@@ -28,6 +28,8 @@ const referrals = require('../services/referralService');
 const portalNotifications = require('../services/portalNotificationService');
 const featureUsage = require('../services/featureUsageService');
 const clientErrors = require('../services/clientErrorService');
+const erasure = require('../services/erasureService');
+const { PRIVACY_NOTICE_VERSION } = require('../services/ndprPolicy');
 
 const router = express.Router();
 
@@ -72,6 +74,18 @@ async function portalAuth(req, res, next) {
 
 router.use(portalAuth);
 
+// Privacy acknowledgement and erasure requests are low-volume, one-off acts; a
+// tight per-buyer budget costs a real buyer nothing and stops a script filling
+// the owner's approval queue.
+const privacyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 12,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.customer?.id || req.ip,
+  message: { error: 'Too many attempts. Wait a few minutes and try again.' },
+});
+
 // A genuinely broken screen can re-render (and re-throw) on every retry or
 // route change — bounded so that doesn't turn into a flood, not because a
 // real buyer is expected to ever get near this. Same budget and reasoning
@@ -110,7 +124,33 @@ router.post('/client-errors', clientErrorLimiter, async (req, res, next) => {
 router.get('/me', async (req, res, next) => {
   try {
     featureUsage.track(req.customer.organization_id, 'portal_opened');
-    res.json(await portal.loadPortalAccount(req.customer));
+    const account = await portal.loadPortalAccount(req.customer);
+    // NDPR: whether this buyer has acknowledged the current privacy notice, and
+    // where any erasure request of theirs stands.
+    account.privacy = portal.privacyState(req.customer);
+    account.erasure = await erasure.statusForBuyer(req.customer);
+    res.json(account);
+  } catch (e) { next(e); }
+});
+
+// The buyer acknowledges the privacy notice they were shown. They must name
+// the version, so an acknowledgement of an old notice cannot be recorded
+// against a newer one.
+router.post('/consent', privacyLimiter, async (req, res, next) => {
+  try {
+    if (req.body?.notice_version !== PRIVACY_NOTICE_VERSION) {
+      return res.status(409).json({ error: 'The privacy notice has been updated. Please reload this page and read the current version.' });
+    }
+    res.json(await portal.recordConsent(req.customer));
+  } catch (e) { next(e); }
+});
+
+// A buyer asks for their personal data to be erased. This only RECORDS the
+// request in the owner's approval queue; nothing is erased until the owner
+// approves and carries it out.
+router.post('/erasure-request', privacyLimiter, async (req, res, next) => {
+  try {
+    res.status(201).json(await erasure.requestErasure(req.customer));
   } catch (e) { next(e); }
 });
 

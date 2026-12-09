@@ -101,7 +101,7 @@ async function fetchCustomersByIds(orgId, ids) {
   if (!ids.length) return [];
   const { data, error } = await supabaseAdmin
     .from('re_customers')
-    .select('id, full_name, email, phone, whatsapp_opt_out')
+    .select('id, full_name, email, phone, whatsapp_opt_out, marketing_opt_out')
     .eq('organization_id', orgId)
     .in('id', ids);
   if (error) throw error;
@@ -144,7 +144,7 @@ async function resolveAudience(orgId, filter = {}) {
   if (audience === 'credit_below') {
     const { data, error } = await supabaseAdmin
       .from('re_customers')
-      .select('id, full_name, email, phone, whatsapp_opt_out, credit_score')
+      .select('id, full_name, email, phone, whatsapp_opt_out, marketing_opt_out, credit_score')
       .eq('organization_id', orgId)
       .lt('credit_score', Number(filter.credit_score_below));
     if (error) throw error;
@@ -152,7 +152,7 @@ async function resolveAudience(orgId, filter = {}) {
   }
 
   const { data, error } = await supabaseAdmin
-    .from('re_customers').select('id, full_name, email, phone, whatsapp_opt_out').eq('organization_id', orgId);
+    .from('re_customers').select('id, full_name, email, phone, whatsapp_opt_out, marketing_opt_out').eq('organization_id', orgId);
   if (error) throw error;
   return data || [];
 }
@@ -165,6 +165,12 @@ async function previewAudience(orgId, filter) {
 }
 
 async function sendToOne(orgId, campaign, customer) {
+  // NDPR — a buyer who has asked to be erased, or has otherwise opted out of
+  // marketing, receives no bulk message on any channel (migrations/100).
+  if (customer.marketing_opt_out) {
+    return { status: 'skipped', reason: 'buyer opted out of marketing' };
+  }
+
   if (campaign.type === 'email') {
     if (!customer.email) return { status: 'skipped', reason: 'no email on file' };
     return notify.sendEmail({
