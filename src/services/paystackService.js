@@ -39,7 +39,7 @@ async function resolvePaystackSecretKey(orgId) {
       // own Paystack account on this org's behalf — that would settle a
       // buyer's money into the wrong business. Fail the payment instead.
       console.error('[re-paystack] could not decrypt org Paystack key:', err.message);
-      throw Object.assign(new Error('This workspace\'s Paystack key could not be read. Contact support.'), { statusCode: 500 });
+      throw Object.assign(new Error('This workspace\'s Paystack key could not be read. Contact support.'), { statusCode: 500, code: 'PAYSTACK_KEY_UNREADABLE' });
     }
   }
   return env.paystack.secretKey || null;
@@ -229,7 +229,7 @@ async function initInstallmentPayment(orgId, scheduleId, customerEmail, { callba
   // platform's — see resolvePaystackSecretKey above.
   const secretKey = await resolvePaystackSecretKey(orgId);
   if (!secretKey) {
-    throw Object.assign(new Error('Paystack is not configured.'), { statusCode: 503 });
+    throw Object.assign(new Error('Paystack is not configured.'), { statusCode: 503, code: 'PAYSTACK_NOT_CONFIGURED' });
   }
 
   const { data: schedule, error } = await supabaseAdmin
@@ -290,13 +290,13 @@ async function initInstallmentPayment(orgId, scheduleId, customerEmail, { callba
   } catch (err) {
     throw Object.assign(
       new Error('Paystack is not responding right now. Try again shortly.'),
-      { statusCode: 503 }
+      { statusCode: 503, code: 'PAYSTACK_UNREACHABLE' }
     );
   }
 
   const json = await response.json().catch(() => ({}));
   if (!response.ok || !json.status) {
-    throw new Error(json.message || 'Paystack initialization failed');
+    throw Object.assign(new Error(json.message || 'Paystack initialization failed'), { code: 'PAYSTACK_REJECTED' });
   }
 
   return {
@@ -304,6 +304,28 @@ async function initInstallmentPayment(orgId, scheduleId, customerEmail, { callba
     reference,
     amount: toNaira(outstandingKobo),
   };
+}
+
+// What STAFF are told when a payment link cannot be created. Staff are the
+// people who can fix it, so unlike the buyer's wording (portalService
+// .buyerPaymentFailure) this says what is wrong and where to fix it — but it
+// is still a deliberate sentence, never a raw provider body. errorHandler
+// replaces every 5xx message with "Something went wrong." in production, so
+// the route answers these itself instead of throwing them. Returns null for
+// anything that is not a Paystack/config failure (the normal error path).
+function staffPaymentLinkFailure(err) {
+  switch (err && err.code) {
+    case 'PAYSTACK_NOT_CONFIGURED':
+      return { status: 503, code: err.code, message: 'Online payment links are not set up for this workspace. Add your Paystack keys under Settings → Payments, or record the payment as a bank transfer.' };
+    case 'PAYSTACK_KEY_UNREADABLE':
+      return { status: 503, code: err.code, message: 'This workspace\'s saved Paystack key could not be read. Re-enter it under Settings → Payments, or contact support.' };
+    case 'PAYSTACK_UNREACHABLE':
+      return { status: 503, code: err.code, message: 'Paystack is not responding right now. Try again shortly, or record the payment as a bank transfer.' };
+    case 'PAYSTACK_REJECTED':
+      return { status: 502, code: err.code, message: 'Paystack could not create the payment link. Check the Paystack keys under Settings → Payments and try again.' };
+    default:
+      return null;
+  }
 }
 
 // ── Called from a verified Paystack webhook ────────────────────────────────
@@ -857,6 +879,7 @@ module.exports = {
   isRealEstateReference,
   buildReference,
   resolvePaystackSecretKey,
+  staffPaymentLinkFailure,
   verifyWebhookSignature,
   verifyPaystackKey,
 };

@@ -4,6 +4,17 @@
 // (POST /reservations/:id/handover, owner/sales_director) — marking a
 // reservation 'completed' only ever PROMPTS this from the frontend
 // (screens.js), it never creates one itself.
+//
+// ONE exception: a buyer who reports a defect on a completed, non-rental unit
+// whose sales office never created a checklist. Turning them away is worse than
+// recording the report, so logSnag opens a checklist on their behalf — with
+// `created_by` NULL, which is the marker of "opened by a buyer, not yet taken
+// over by staff". Until a staff member takes it over (`adopt: true` on the PATCH,
+// which sets `created_by`), that checklist can reach NONE of the things a
+// deliberate handover triggers: no Handover Certificate is generated when snags
+// are fixed, it cannot be moved to `signed_off`, and so no satisfaction survey is
+// sent. A buyer's own report must never be able to mint a sign-off for a handover
+// nobody at the developer has performed.
 const fs = require('fs');
 const path = require('path');
 const { supabaseAdmin } = require('../middleware/orgContext');
@@ -20,6 +31,11 @@ const projectTimeline = require('./projectTimelineService');
 const TEMPLATE_PATH = path.join(__dirname, '../templates/handover_certificate.html');
 const CHECKLIST_STATUSES = ['pending', 'inspection_done', 'issues_raised', 'resolved', 'signed_off'];
 const SNAG_STATUSES = ['open', 'acknowledged', 'fixed', 'disputed'];
+
+// A buyer-opened checklist is the only kind with no creator.
+const isBuyerOpened = (checklist) => Boolean(checklist) && !checklist.created_by;
+// Open snags a buyer-opened checklist will hold before staff must look at it.
+const MAX_OPEN_BUYER_SNAGS = 25;
 
 // AUDIT FIX (N2) — timeZone pinned to Africa/Lagos, not the server's own
 // (UTC on Render). Without it, a certificate generated in the 23:00-23:59
@@ -103,12 +119,26 @@ async function getChecklistById(orgId, id) {
 }
 
 async function updateChecklist(req, id, updates) {
+  const current = await getChecklistById(req.orgId, id);
+  if (!current) return { notFound: true };
+  const adopting = updates.adopt === true && isBuyerOpened(current);
+
+  // Sign-off — and the survey and timeline event that follow it — is for a
+  // handover staff actually carried out. A buyer-opened checklist has to be
+  // taken over first.
+  if (updates.status === 'signed_off' && isBuyerOpened(current) && !adopting) {
+    throw Object.assign(
+      new Error('This checklist was opened from a buyer\'s snag report. Take it over before signing it off.'),
+      { statusCode: 409, code: 'HANDOVER_NOT_TAKEN_OVER' }
+    );
+  }
+
   // SECTION 18 — read BEFORE the update, so the survey trigger below can
   // tell "just signed off" from "already was, this is a later edit" — the
   // whole point being it fires once, not on every subsequent save of an
   // already-signed-off checklist.
   const wasAlreadySignedOff = updates.status === 'signed_off'
-    ? (await getChecklistById(req.orgId, id))?.status === 'signed_off'
+    ? current.status === 'signed_off'
     : true;
 
   const patch = {};
@@ -133,6 +163,10 @@ async function updateChecklist(req, id, updates) {
     patch.documents_provided = updates.documents_provided;
   }
 
+  // Taking over: the staff member who does it becomes the checklist's creator of
+  // record, which is what lifts the restrictions above.
+  if (adopting) patch.created_by = req.userId;
+
   if (!Object.keys(patch).length) {
     throw Object.assign(new Error('No updatable fields provided'), { statusCode: 400 });
   }
@@ -151,7 +185,9 @@ async function updateChecklist(req, id, updates) {
     action: 'handover.checklist_updated',
     entityType: 're_handover_checklists',
     entityId: data.id,
-    summary: `Handover checklist updated: ${Object.keys(patch).join(', ')}`,
+    summary: adopting
+      ? `Handover checklist taken over from a buyer's snag report: ${Object.keys(patch).join(', ')}`
+      : `Handover checklist updated: ${Object.keys(patch).join(', ')}`,
     metadata: patch,
   });
 
@@ -196,9 +232,20 @@ async function logSnag(customer, reservationId, { description, photo }) {
   const trimmed = String(description || '').trim();
   if (!trimmed) throw Object.assign(new Error('description is required'), { statusCode: 400 });
 
-  const checklist = await getChecklist(customer.organization_id, reservationId);
+  let checklist = await getChecklist(customer.organization_id, reservationId);
+  let openedByBuyer = false;
   if (!checklist) {
-    throw Object.assign(new Error('No handover checklist exists for this reservation yet.'), { statusCode: 404 });
+    checklist = await openChecklistForBuyer(customer, reservationId);
+    openedByBuyer = true;
+  }
+  if (isBuyerOpened(checklist)) {
+    const open = (checklist.snagging_items || []).filter((i) => i.status !== 'fixed').length;
+    if (open >= MAX_OPEN_BUYER_SNAGS) {
+      throw Object.assign(
+        new Error('You have reported a lot of items already. Your developer\'s sales office has been told and will be in touch about them.'),
+        { statusCode: 409, code: 'SNAG_LIMIT' }
+      );
+    }
   }
 
   // TASK 3 AUDIT FIX (Important #12) — a snagging photo documents a defect
@@ -248,12 +295,15 @@ async function logSnag(customer, reservationId, { description, photo }) {
   // the same rule messageService.sendFromBuyer follows for a buyer message.
   try {
     const rep = await assignedRepUser(customer.organization_id, customer.id);
-    if (rep) {
+    // A buyer-opened checklist always needs a person to look at it, rep or not.
+    if (rep || openedByBuyer) {
       await supabaseAdmin.from('re_tasks').insert({
         organization_id: customer.organization_id,
         title: `Snagging item logged — ${customer.full_name}`,
-        notes: trimmed,
-        assigned_to: rep.id,
+        notes: trimmed + (openedByBuyer
+          ? '\n\nNo handover checklist existed for this unit, so one was opened from this report. Open the buyer\'s reservation, review it and take it over.'
+          : ''),
+        assigned_to: rep?.id || null,
         related_reservation_id: reservationId,
         source: 'ai',
       });
@@ -266,6 +316,50 @@ async function logSnag(customer, reservationId, { description, photo }) {
   // must already be a usable (signed) URL in this response, not the raw
   // storage path just written above.
   return { ...data, photo_url: data.photo_url ? await createSignedUrl(data.photo_url) : null };
+}
+
+// A completed, non-rental unit with no checklist: record one, owned by nobody.
+async function openChecklistForBuyer(customer, reservationId) {
+  const { data: reservation } = await supabaseAdmin
+    .from('re_reservations')
+    .select('id, status, property_type')
+    .eq('id', reservationId)
+    .eq('organization_id', customer.organization_id)
+    .eq('customer_id', customer.id)
+    .maybeSingle();
+  if (!reservation || reservation.status !== 'completed' || reservation.property_type === 'rental') {
+    throw Object.assign(
+      new Error('Snagging opens once your unit has been handed over. Please contact your developer\'s sales office.'),
+      { statusCode: 409, code: 'HANDOVER_NOT_OPEN' }
+    );
+  }
+
+  const { error } = await supabaseAdmin
+    .from('re_handover_checklists')
+    .insert({
+      organization_id: customer.organization_id,
+      reservation_id: reservationId,
+      created_by: null,
+    });
+  // Someone (staff, or the buyer's other tab) created one between our read and
+  // this insert — the unique index per reservation says so. Use theirs.
+  if (error && error.code !== '23505') throw error;
+
+  if (!error) {
+    auditSystem({
+      orgId: customer.organization_id,
+      actorKind: 'portal',
+      action: 'handover.checklist_opened_by_buyer',
+      entityType: 're_handover_checklists',
+      entityId: null,
+      summary: `Handover checklist opened from buyer #${String(customer.id).slice(0, 8)}'s snag report`,
+      metadata: { reservation_id: reservationId },
+    });
+  }
+
+  const checklist = await getChecklist(customer.organization_id, reservationId);
+  if (!checklist) throw error || new Error('Could not open a handover checklist');
+  return checklist;
 }
 
 async function updateSnag(req, snagId, { status, developerResponse, fixCommittedDate }) {
@@ -313,7 +407,10 @@ async function updateSnag(req, snagId, { status, developerResponse, fixCommitted
     const { data: siblings } = await supabaseAdmin
       .from('re_snagging_items').select('status').eq('checklist_id', existing.checklist_id);
     const allFixed = (siblings || []).length > 0 && (siblings || []).every((s) => s.status === 'fixed');
-    if (allFixed) {
+    // Not while the checklist is still the buyer-opened one: fixing every item a
+    // buyer reported is not a handover, and the certificate also sets signed_off.
+    const checklist = allFixed ? await getChecklistById(req.orgId, existing.checklist_id) : null;
+    if (allFixed && !isBuyerOpened(checklist)) {
       try {
         await generateHandoverCertificate(req.orgId, existing.checklist_id);
       } catch (err) {
@@ -330,13 +427,19 @@ async function generateHandoverCertificate(orgId, checklistId) {
   const { data: checklist } = await supabaseAdmin
     .from('re_handover_checklists')
     .select(`
-      id, reservation_id, handover_date, keys_handed,
+      id, reservation_id, handover_date, keys_handed, created_by,
       re_reservations(re_customers(full_name), re_units(unit_number, re_projects(name, location)))
     `)
     .eq('id', checklistId)
     .eq('organization_id', orgId)
     .maybeSingle();
   if (!checklist) throw Object.assign(new Error('Checklist not found'), { statusCode: 404 });
+  // Second line of defence behind updateSnag's own check: this function also
+  // sets signed_off, so it must never run for a checklist nobody at the
+  // developer has taken over.
+  if (isBuyerOpened(checklist)) {
+    throw Object.assign(new Error('This checklist has not been taken over by staff yet.'), { statusCode: 409, code: 'HANDOVER_NOT_TAKEN_OVER' });
+  }
 
   const { data: items } = await supabaseAdmin
     .from('re_snagging_items').select('id').eq('checklist_id', checklistId);
@@ -406,4 +509,5 @@ module.exports = {
   CHECKLIST_STATUSES, SNAG_STATUSES,
   createChecklist, getChecklist, getChecklistById, updateChecklist,
   logSnag, updateSnag, generateHandoverCertificate,
+  isBuyerOpened, MAX_OPEN_BUYER_SNAGS,
 };

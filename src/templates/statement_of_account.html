@@ -1,0 +1,85 @@
+<!-- Statement of account — rendered on demand by src/services/statementService.js
+     and printed by src/services/pdfAdapter.js (Puppeteer). Nothing here is
+     stored: it is rebuilt from the live ledger every time it is asked for, so
+     it can never disagree with the Payments screen or the buyer portal.
+
+     Same conventions as receipt.html: uppercase tokens in double braces,
+     plain string substitution, optional pieces assembled in the service as
+     pre-built _BLOCK / _ROWS tokens. Every interpolated value is escaped in
+     the service — a buyer's name and a bank reference are attacker-influenced
+     text arriving in an HTML document.
+
+     A voided payment stays in the history, dimmed and labelled, and is left
+     out of every total: it is still a financial fact, just no longer a live one. -->
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  @page { size: A4; margin: 18mm 16mm; }
+  body { font-family: Georgia, 'Times New Roman', serif; color: #1a1a1a; font-size: 10.5pt; line-height: 1.45; }
+  .letterhead { display: flex; justify-content: space-between; align-items: center; border-bottom: 3px double #1a1a1a; padding-bottom: 10px; margin-bottom: 18px; }
+  .letterhead img { max-height: 56px; max-width: 190px; object-fit: contain; }
+  .letterhead .company { font-size: 14pt; font-weight: bold; letter-spacing: 0.5px; }
+  h1 { font-size: 13pt; text-align: center; text-transform: uppercase; letter-spacing: 2px; margin: 8px 0 4px; }
+  h2 { font-size: 10pt; text-transform: uppercase; letter-spacing: 1.5px; margin: 22px 0 6px; color: #333; }
+  .ref-date { display: flex; justify-content: space-between; margin-bottom: 14px; font-size: 10pt; }
+  table { width: 100%; border-collapse: collapse; }
+  thead { display: table-header-group; }
+  tr { page-break-inside: avoid; }
+  table.details td { padding: 5px 10px; border: 1px solid #999; font-size: 10pt; }
+  table.details td:first-child { font-weight: bold; width: 32%; background: #f5f5f0; }
+  table.summary { margin: 14px 0 4px; }
+  table.summary td { border: 1px solid #1a1a1a; padding: 8px 10px; text-align: center; width: 25%; }
+  table.summary .label { font-size: 8pt; letter-spacing: 1.5px; text-transform: uppercase; color: #555; }
+  table.summary .value { font-size: 13pt; font-weight: bold; margin-top: 2px; }
+  table.ledger th { text-align: left; font-size: 8.5pt; text-transform: uppercase; letter-spacing: 1px; background: #f5f5f0; border: 1px solid #999; padding: 5px 7px; }
+  table.ledger td { border: 1px solid #bbb; padding: 5px 7px; font-size: 9.5pt; vertical-align: top; }
+  .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  /* Voided / moved-credit rows: still on the page, visibly not counted. */
+  tr.voided td, tr.moved td { color: #8a8a8a; }
+  tr.voided td.amount { text-decoration: line-through; }
+  tr.waived td { color: #8a8a8a; }
+  .note { font-size: 9pt; color: #555; margin: 6px 0; }
+  .fineprint { margin-top: 20px; font-size: 8.5pt; color: #555; border-top: 1px solid #ccc; padding-top: 8px; }
+</style>
+</head>
+<body>
+  <div class="letterhead">
+    {{HEADER_BLOCK}}
+  </div>
+
+  <h1>Statement of Account</h1>
+
+  <div class="ref-date">
+    <span>Reservation: {{REFERENCE}}</span>
+    <span>As at {{STATEMENT_DATE}}</span>
+  </div>
+
+  <table class="details">
+    <tr><td>Account holder</td><td>{{CUSTOMER_NAME}}</td></tr>
+    <tr><td>Project</td><td>{{PROJECT_LINE}}</td></tr>
+    <tr><td>Unit</td><td>{{UNIT_LINE}}</td></tr>
+    <tr><td>Reservation status</td><td>{{RESERVATION_STATUS}}</td></tr>
+  </table>
+
+  <table class="summary">
+    <tr>
+      <td><div class="label">{{CONTRACT_LABEL}}</div><div class="value">{{CONTRACT_VALUE}}</div></td>
+      <td><div class="label">Total paid</div><div class="value">{{TOTAL_PAID}}</div></td>
+      <td><div class="label">Balance</div><div class="value">{{BALANCE}}</div></td>
+      <td><div class="label">Past due</div><div class="value">{{PAST_DUE}}</div></td>
+    </tr>
+  </table>
+  {{NEXT_DUE_BLOCK}}
+
+  <h2>Payment schedule</h2>
+  {{SCHEDULE_BLOCK}}
+
+  <h2>Payment history</h2>
+  {{PAYMENTS_BLOCK}}
+  <p class="note">Entries shown in grey and struck through were voided and are not counted in the figures above; they are listed so the record is complete. Moved credit is an earlier payment re-applied to another installment and is not counted twice.</p>
+
+  <div class="fineprint">{{FOOTER_BLOCK}}</div>
+</body>
+</html>

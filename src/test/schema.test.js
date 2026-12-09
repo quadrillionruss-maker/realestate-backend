@@ -47,7 +47,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -95,7 +95,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -4016,6 +4016,43 @@ function check(name, cond, detail) {
 
     const [{ n: ledger }] = await q(`select count(*)::int as n from schema_migrations where filename = '098_forecast_snapshots.sql'`);
     check('098: applied three times, it is registered in the migrations ledger exactly once', ledger === 1, String(ledger));
+  }
+
+  // ── 103 — a buyer asks to change their phone or email ───────────────────
+  {
+    const failure103 = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const [{ org, cust }] = await q(`select gen_random_uuid() as org, gen_random_uuid() as cust`);
+    const [{ id: first }] = await q(
+      `insert into re_approval_requests (organization_id, request_type, entity_type, entity_id, current_approver_role, payload)
+       values ($1,'contact_change','contact_change',$2,'sales_director','{"email":"new@example.com"}') returning id`, [org, cust]);
+    check('103: the approval queue accepts a contact_change request carrying the proposed value', !!first);
+
+    const dup = await failure103(() => q(
+      `insert into re_approval_requests (organization_id, request_type, entity_type, entity_id, current_approver_role, payload)
+       values ($1,'contact_change','contact_change',$2,'sales_director','{"phone":"2348030000000"}')`, [org, cust]));
+    check('103: a buyer cannot have two pending contact-change requests (23505)', dup && dup.code === '23505', dup && dup.message);
+
+    const erasureAlongside = await failure103(() => q(
+      `insert into re_approval_requests (organization_id, request_type, entity_type, entity_id, current_approver_role)
+       values ($1,'erasure','re_customers',$2,'owner')`, [org, cust]));
+    check('103: …and it never blocks that buyer\'s erasure request, which uses its own entity type', !erasureAlongside, erasureAlongside && erasureAlongside.message);
+
+    await q(`update re_approval_requests set status = 'approved', payload = '{"fields":["email"]}' where id = $1`, [first]);
+    const again = await failure103(() => q(
+      `insert into re_approval_requests (organization_id, request_type, entity_type, entity_id, current_approver_role, payload)
+       values ($1,'contact_change','contact_change',$2,'sales_director','{"phone":"2348030000000"}')`, [org, cust]));
+    check('103: once decided, the buyer may ask again', !again, again && again.message);
+
+    const [kept] = await q(`select payload from re_approval_requests where id = $1`, [first]);
+    check('103: a decided request holds only the field names, no values', JSON.stringify(kept.payload) === '{"fields":["email"]}', JSON.stringify(kept));
+
+    const bad = await failure103(() => q(
+      `insert into re_approval_requests (organization_id, request_type, entity_type, entity_id, current_approver_role)
+       values ($1,'contact_changes','contact_change',gen_random_uuid(),'owner')`, [org]));
+    check('103: the request-type check still refuses an unknown type', bad && bad.code === '23514', bad && bad.message);
+
+    const [{ n: ledger103 }] = await q(`select count(*)::int as n from schema_migrations where filename = '103_portal_contact_change.sql'`);
+    check('103: applied three times, it is registered in the migrations ledger exactly once', ledger103 === 1, String(ledger103));
   }
 
   // ── Embed hints that name a constraint ──────────────────────────────────

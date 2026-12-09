@@ -37,8 +37,15 @@ const { getMilestonesForProjects, currentMilestoneSummary } = require('./constru
 const { isEligible: isFinancingEligible } = require('./financingService');
 const { portalNoticeFor } = require('./projectHealthService');
 const { createSignedUrl } = require('./documentStorage');
+const { toKobo, toNaira } = require('../utils/money');
 const { auditSystem } = require('./auditService');
 const { PRIVACY_NOTICE_VERSION, PRIVACY_NOTICE_PATH, consentIsCurrent } = require('./ndprPolicy');
+// Due dates reach the buyer through the same wording the overdue sweep, the
+// reminders and the alerts use ("30 Jul 2026 by 6pm"), so nobody reads a bare
+// date and is then held to a cutoff they were never told. The browser cannot
+// compute it (the cutoff hour is server config), so every due date this
+// service returns carries its `due_label`, and portal.js prints that.
+const { describeDue } = require('./overdueService');
 
 const PORTAL_AUDIENCE = 're-portal';
 
@@ -218,7 +225,7 @@ async function loadPortalAccount(customer) {
   const { data: hardshipRows } = reservationIds.length
     ? await supabaseAdmin
         .from('re_hardship_requests')
-        .select('reservation_id, status')
+        .select('reservation_id, status, pause_months, created_at, reviewed_at')
         .eq('organization_id', customer.organization_id)
         .in('reservation_id', reservationIds)
     : { data: [] };
@@ -228,8 +235,12 @@ async function loadPortalAccount(customer) {
     // 'approved' beats 'pending' beats 'denied' if a buyer somehow has more
     // than one row (only possible today via a denied request followed by a
     // fresh pending one) — the more blocking status is the one that matters.
+    // Among rows of the same status (two denials), the newest one is shown.
     const rank = { approved: 2, pending: 1, denied: 0 };
-    if (!existing || rank[row.status] > rank[existing]) hardshipByReservation.set(row.reservation_id, row.status);
+    const better = !existing
+      || rank[row.status] > rank[existing.status]
+      || (rank[row.status] === rank[existing.status] && String(row.created_at || '') > String(existing.created_at || ''));
+    if (better) hardshipByReservation.set(row.reservation_id, row);
   }
 
   // Every plan's schedule rows go in here, superseded or not — a superseded
@@ -257,9 +268,18 @@ async function loadPortalAccount(customer) {
         .order('paid_at', { ascending: false })
     : { data: [] };
 
-  let totalContracted = 0;
-  let totalPaid = 0;
-  let overdueAmount = 0;
+  // Item 1 — every schedule row carries the wording the cutoff is stated in.
+  // Done once, here, so no consumer of this payload can render a bare date.
+  for (const reservation of reservations || []) {
+    for (const plan of asArray(reservation.re_installment_plans)) {
+      for (const row of plan.re_installment_schedule || []) row.due_label = describeDue(row.due_date);
+    }
+  }
+
+  // Everything that is summed or compared is integer kobo (utils/money.js); the
+  // naira figures below are derived from it once, after the loops.
+  let totalContractedKobo = 0;
+  let overdueKobo = 0;
   let overdueCount = 0;
   let nextDue = null;
   // A buyer whose only open installments are overdue (nothing left
@@ -299,16 +319,17 @@ async function loadPortalAccount(customer) {
       // total_amount, or a restructured buyer's contracted total would read
       // as only their post-restructure remaining balance.
       if (plan.status !== 'superseded') {
-        totalContracted += contractValue(plan);
+        totalContractedKobo += toKobo(contractValue(plan));
       }
       for (const row of plan.re_installment_schedule || []) {
         if (row.status === 'overdue') {
-          overdueAmount += Number(row.amount_due || 0);
+          overdueKobo += toKobo(row.amount_due || 0);
           overdueCount += 1;
           if (!nextOverdue || row.due_date < nextOverdue.due_date) {
             nextOverdue = {
               schedule_id: row.id,
               due_date: row.due_date,
+              due_label: row.due_label,
               amount_due: Number(row.amount_due || 0),
               installment_number: row.installment_number,
               unit_number: reservation.re_units?.unit_number || null,
@@ -321,6 +342,7 @@ async function loadPortalAccount(customer) {
           nextDue = {
             schedule_id: row.id,
             due_date: row.due_date,
+            due_label: row.due_label,
             amount_due: Number(row.amount_due || 0),
             installment_number: row.installment_number,
             unit_number: reservation.re_units?.unit_number || null,
@@ -339,9 +361,15 @@ async function loadPortalAccount(customer) {
   // A reallocation row moves credit that was already counted once, on the
   // payment it came from — summing it again here would show the buyer a
   // balance smaller than what they actually still owe.
-  totalPaid = (payments || [])
+  // Summed in integer kobo (utils/money.js) and turned back into naira only here
+  // at the edge — a naira float sum is how 0.1 + 0.2 stops being 0.3.
+  const totalPaidKobo = (payments || [])
     .filter((p) => !p.reallocated_from_payment_id)
-    .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    .reduce((sum, p) => sum + toKobo(p.amount || 0), 0);
+  const totalContracted = toNaira(totalContractedKobo);
+  const totalPaid = toNaira(totalPaidKobo);
+  const overdueAmount = toNaira(overdueKobo);
+  const balance = toNaira(Math.max(0, totalContractedKobo - totalPaidKobo));
 
   await supabaseAdmin
     .from('re_customers')
@@ -403,8 +431,18 @@ async function loadPortalAccount(customer) {
       ? currentMilestoneSummary(milestonesByProject[projectId])
       : null;
 
-    const status = hardshipByReservation.get(reservation.id) || null;
-    reservation.hardship = { status, can_request: status !== 'pending' && status !== 'approved' };
+    // What the buyer sees after sending a request: where it stands, not just
+    // whether the button is allowed. A denied request does not block a fresh
+    // attempt (migrations/030) but is still reported, so the page can say so.
+    const hardshipRow = hardshipByReservation.get(reservation.id) || null;
+    const status = hardshipRow ? hardshipRow.status : null;
+    reservation.hardship = {
+      status,
+      can_request: status !== 'pending' && status !== 'approved',
+      pause_months: hardshipRow ? Number(hardshipRow.pause_months) || null : null,
+      requested_at: hardshipRow ? hardshipRow.created_at || null : null,
+      reviewed_at: hardshipRow ? hardshipRow.reviewed_at || null : null,
+    };
 
     // SECTION 7 — a fixed three-step timeline, always in the same order,
     // whether or not a row exists yet for each step. A document that has
@@ -423,10 +461,16 @@ async function loadPortalAccount(customer) {
       };
     });
 
-    // SECTION 11 — null for anyone but a completed reservation, or a
-    // completed one with no checklist created yet; portal.js only shows
-    // the Handover tab when this is present.
-    reservation.handover = checklistsByReservation.get(reservation.id) || null;
+    // SECTION 11 — null for anyone but a completed, non-rental reservation;
+    // portal.js only shows the Handover tab when this is present.
+    // A completed, non-rental unit with NO checklist yet still gets the tab, as an
+    // empty pending one (id null), so a buyer who sees a defect can report it —
+    // handoverService.logSnag opens the real checklist on the first report. A
+    // rental never gets one: a tenancy is not a handover.
+    reservation.handover = checklistsByReservation.get(reservation.id)
+      || (reservation.status === 'completed' && reservation.property_type !== 'rental'
+        ? { id: null, status: 'pending', keys_handed: false, handover_date: null, snagging_items: [] }
+        : null);
 
     // SECTION 15 — "if a project health score drops below 40 and has been
     // there for 14+ consecutive days, show a subtle notice to buyers in
@@ -458,12 +502,12 @@ async function loadPortalAccount(customer) {
       email: settings?.reply_to_email || null,
     },
     summary: {
-      total_contracted: round2(totalContracted),
-      total_paid: round2(totalPaid),
-      balance: round2(Math.max(0, totalContracted - totalPaid)),
-      overdue_amount: round2(overdueAmount),
+      total_contracted: totalContracted,
+      total_paid: totalPaid,
+      balance,
+      overdue_amount: overdueAmount,
       overdue_count: overdueCount,
-      progress_percent: totalContracted > 0 ? Math.min(100, Math.round((totalPaid / totalContracted) * 100)) : 0,
+      progress_percent: totalContractedKobo > 0 ? Math.min(100, Math.round((totalPaidKobo / totalContractedKobo) * 100)) : 0,
       next_due: nextDue,
       // null for a buyer who owns rather than rents — portal.js only shows
       // this block when it is present.
@@ -539,6 +583,26 @@ async function assertOwnsDocument(customer, documentId) {
   return true;
 }
 
+// Item 6 — what a buyer is told when an online payment cannot start. Anything
+// about the provider or this workspace's configuration (no key, an unreadable
+// key, Paystack rejecting the request) becomes one plain sentence with the way
+// out; the real reason stays in the log and the admin error feed. Errors that
+// are already written for a buyer (installment already paid, not found) are not
+// touched — returns null for those and for anything unexpected, so the caller
+// rethrows and the normal error path handles it.
+const PAYMENT_UNAVAILABLE_MESSAGE =
+  'Online payment is unavailable right now. Please pay by transfer using the details from your developer.';
+const PAYMENT_BUSY_MESSAGE =
+  'Online payment is not responding right now. Please try again shortly, or pay by transfer using the details from your developer.';
+
+function buyerPaymentFailure(err) {
+  if (!err) return null;
+  if (err.code === 'PAYSTACK_UNREACHABLE') return { code: 'PAYMENT_BUSY', message: PAYMENT_BUSY_MESSAGE };
+  const status = err.statusCode || err.status || 0;
+  const providerOrConfig = err.code === 'PAYSTACK_NOT_CONFIGURED' || err.code === 'PAYSTACK_REJECTED' || status >= 500;
+  return providerOrConfig ? { code: 'PAYMENT_UNAVAILABLE', message: PAYMENT_UNAVAILABLE_MESSAGE } : null;
+}
+
 const asArray = (value) => (Array.isArray(value) ? value : value ? [value] : []);
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
 const unauthorized = (message) => Object.assign(new Error(message), { statusCode: 401 });
@@ -554,4 +618,6 @@ module.exports = {
   assertOwnsSchedule,
   assertOwnsReservation,
   assertOwnsDocument,
+  buyerPaymentFailure,
+  PAYMENT_UNAVAILABLE_MESSAGE,
 };

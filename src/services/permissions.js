@@ -163,6 +163,13 @@ const PERMISSIONS = {
   // approvals.view still lets a director SEE that a request exists; the row
   // carries no buyer detail.
   'erasure.review': OWNER,
+  // A buyer asks, from the portal, to change their own phone or email
+  // (migrations/103). Anyone holding a portal link could otherwise redirect a
+  // buyer's receipts and reminders, so the change waits for a person: the owner
+  // or a sales director approves it in the approval queue. Never a branch
+  // manager (listed in BRANCH_MANAGER_NEVER below): it rewrites a buyer's
+  // contact record, and approvals.view is not theirs either.
+  'contacts.review': DIRECTORS,
   // SECTION 1 (feature expansion) — outcome-database analytics (recovery
   // rates by action type, best day/channel to contact, promise reliability
   // by credit band). Same owner-only tier as reports.forecast just above:
@@ -597,6 +604,7 @@ const BRANCH_MANAGER_NEVER = new Set([
   // owner-only and so was covered by the computed set above; widening it to
   // directors must not open it to a branch manager.
   'analytics.decisionLedger', 'ai.feedbackSummary',
+  'contacts.review',
 ]);
 
 (function assertBranchManagerWhitelist() {

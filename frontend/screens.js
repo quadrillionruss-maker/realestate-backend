@@ -3660,6 +3660,11 @@
                   '" data-buyer-name="' + esc(c.full_name) + '">' +
                   (asArray(r.re_joint_sales).length ? 'Edit joint sale' : 'Set up joint sale') + '</button></div>'
               : '') +
+            // The statement is made of naira figures: the same two permissions
+            // the route checks (the server still re-checks them).
+            (R.can('payments.read') && R.can('financial.view') && plan
+              ? '<div class="page-sub mt-1"><button class="btn-quiet" data-statement="' + esc(r.id) + '" data-unit="' + esc((r.re_units && r.re_units.unit_number) || '') + '">Download statement of account</button></div>'
+              : '') +
             (r.escalation_stage === 'legal' && R.can('legal.manage')
               ? '<div class="notice mt-1">Escalated to legal review. ' +
                   '<button class="btn-quiet" data-open-legal-case="' + esc(r.id) + '" data-customer-id="' + esc(c.id) +
@@ -3870,6 +3875,13 @@
       R.onClick(panel.body, '[data-joint-sale]', async function (button) {
         await jointSaleModal(button.dataset.jointSale, button.dataset.buyerName);
         openCustomer(id); // the badge has to reflect the new joint sale immediately
+      });
+
+      R.onClick(panel.body, '[data-statement]', async function (button) {
+        // downloadCsv is a bearer-authenticated fetch -> blob -> anchor click
+        // and does not care what the bytes are.
+        var unitPart = String(button.dataset.unit || 'reservation').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'reservation';
+        await R.downloadCsv('/reservations/' + button.dataset.statement + '/statement', 'Statement-' + unitPart + '-' + R.todayISO() + '.pdf');
       });
 
       R.onClick(panel.body, '[data-open-legal-case]', async function (button) {
@@ -4712,6 +4724,16 @@
           stat('Keys handed', checklist.keys_handed ? 'Yes' : 'No') +
           stat('Snagging items', String(items.length)) +
         '</div>' +
+        // created_by is null only for a checklist the buyer's own snag report
+        // opened. Until someone takes it over it can produce no certificate, no
+        // sign-off and no satisfaction survey (handoverService).
+        (!checklist.created_by
+          ? '<div class="notice warn compact mb-2">' +
+              'This checklist was opened automatically when the buyer reported a defect — no handover was recorded by your team. ' +
+              'Fixing every item will <strong>not</strong> issue a Handover Certificate or send the satisfaction survey until you take it over.' +
+              '<div class="btn-row mt-1"><button class="btn-quiet" data-handover-adopt="' + esc(checklist.id) + '">Take over this checklist</button></div>' +
+            '</div>'
+          : '') +
         (items.length
           ? items.map(function (s) {
               return '<div class="drawer-section">' +
@@ -4732,6 +4754,12 @@
       onSubmit: function () {},
     });
 
+    R.onClick(panel.root, '[data-handover-adopt]', async function (button) {
+      await api.patch('/handover/' + button.dataset.handoverAdopt, { adopt: true });
+      toast('You now own this handover checklist.', 'ok');
+      panel.close();
+      manageHandoverModal(reservationId, buyerName);
+    });
     R.onClick(panel.root, '[data-snag-ack]', async function (button) {
       await api.patch('/handover/snag/' + button.dataset.snagAck, { status: 'acknowledged' });
       toast('Snagging item acknowledged.', 'ok');
@@ -7637,9 +7665,10 @@
     financing: 'financing.manage',
     restructure: 'reservations.restructure',
     bulk_waive: 'payments.waive',
+    contact_change: 'contacts.review',
   };
   var APPROVAL_TYPE_LABELS = {
-    erasure: 'Data erasure', hardship: 'Payment pause', financing: 'Bank financing', restructure: 'Plan restructure',
+    erasure: 'Data erasure', contact_change: 'Contact details change', hardship: 'Payment pause', financing: 'Bank financing', restructure: 'Plan restructure',
     bulk_waive: 'Bulk waive', payment_plan_modification: 'Payment plan modification',
     joint_sale: 'Joint sale', undo_action: 'Undo action',
   };
@@ -7732,6 +7761,22 @@
     });
     var submit = m.root.querySelector('[type="submit"]');
     if (submit) { submit.classList.remove('primary'); submit.classList.add('danger'); }
+  }
+
+  // What a buyer asked to change, current → proposed. The proposed value came
+  // from the buyer's portal and nobody has confirmed it is theirs, so the row
+  // says to check with them on the contact already on file.
+  var CONTACT_FIELD_LABELS = { email: 'Email', phone: 'Phone' };
+  function contactChangeDetailHtml(r) {
+    if (r.request_type !== 'contact_change' || !r.contact_change) return '';
+    var c = r.contact_change;
+    return '<div class="page-sub">' + esc(c.buyer_name || 'A buyer') + '</div>' +
+      (c.changes || []).map(function (ch) {
+        return '<div class="page-sub">' + esc(CONTACT_FIELD_LABELS[ch.field] || ch.field) + ': ' +
+          '<span class="mono">' + esc(ch.current || '(none)') + '</span> → ' +
+          '<strong class="mono">' + esc(ch.proposed || '(none)') + '</strong></div>';
+      }).join('') +
+      '<div class="page-sub">Confirm with the buyer on the contact already on file before approving.</div>';
   }
 
   async function rejectApprovalModal(row) {
@@ -8263,7 +8308,8 @@
           function (r) {
             var canDecide = R.can(APPROVAL_TYPE_PERMISSION[r.request_type]);
             return '<tr>' +
-              '<td class="cell-primary">' + esc(APPROVAL_TYPE_LABELS[r.request_type] || r.request_type) + '</td>' +
+              '<td class="cell-primary">' + esc(APPROVAL_TYPE_LABELS[r.request_type] || r.request_type) +
+                contactChangeDetailHtml(r) + '</td>' +
               '<td class="muted">' + esc(fmtDate(r.requested_at)) + '</td>' +
               '<td>' + esc(APPROVER_ROLE_LABELS[r.current_approver_role] || r.current_approver_role) + '</td>' +
               '<td class="right">' + (canDecide
@@ -8283,7 +8329,9 @@
         var row = pendingById[button.dataset.approveApproval];
         var ok = await R.confirm({
           title: 'Approve ' + (APPROVAL_TYPE_LABELS[row.request_type] || row.request_type).toLowerCase(),
-          message: 'This carries out the underlying action immediately — same as approving it from its own screen.',
+          message: row.request_type === 'contact_change'
+            ? 'The buyer\'s record is updated to the new details straight away. Only approve if you have confirmed the change with the buyer on the contact details already on file.'
+            : 'This carries out the underlying action immediately — same as approving it from its own screen.',
           confirmLabel: 'Approve',
         });
         if (!ok) return;

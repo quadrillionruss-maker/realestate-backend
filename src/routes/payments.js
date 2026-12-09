@@ -2,7 +2,8 @@ const express = require('express');
 const { toKobo, toNaira } = require('../utils/money');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
-const { initInstallmentPayment, recordManualPayment, reallocateOverpayment, voidPayment } = require('../services/paystackService');
+const { initInstallmentPayment, recordManualPayment, reallocateOverpayment, voidPayment, staffPaymentLinkFailure } = require('../services/paystackService');
+const clientErrors = require('../services/clientErrorService');
 const { onPaymentRecorded } = require('../services/paymentEvents');
 const { generateReceipt } = require('../services/receiptService');
 const { getDownloadUrl } = require('../services/documentService');
@@ -200,7 +201,16 @@ router.post('/:scheduleId/init', requirePermission('payments.init'), async (req,
       ? `${env.appUrl}/portal.html?paid=${encodeURIComponent(req.params.scheduleId)}`
       : null;
 
-    const result = await initInstallmentPayment(req.orgId, req.params.scheduleId, customer_email, { callbackUrl });
+    let result;
+    try {
+      result = await initInstallmentPayment(req.orgId, req.params.scheduleId, customer_email, { callbackUrl });
+    } catch (err) {
+      const failure = staffPaymentLinkFailure(err);
+      if (!failure) throw err;
+      console.warn('[payments] payment link failed:', err.message);
+      clientErrors.reportServerError({ req, err, statusCode: failure.status }).catch(() => {});
+      return res.status(failure.status).json({ success: false, code: failure.code, error: failure.message });
+    }
 
     audit(req, {
       action: 'payment.initiated',

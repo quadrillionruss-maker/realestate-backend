@@ -17,16 +17,26 @@
 // (it should be structurally impossible) 409s rather than guessing at an
 // approval action neither flow actually exposes.
 const express = require('express');
-const { requirePermission, assertPermission } = require('../middleware/rbac');
+const { requirePermission, assertPermission, can } = require('../middleware/rbac');
 const approvals = require('../services/approvalService');
 const hardship = require('../services/hardshipService');
 const financing = require('../services/financingService');
 const erasure = require('../services/erasureService');
+const contactChange = require('../services/contactChangeService');
 const router = express.Router();
 
 router.get('/pending', requirePermission('approvals.view'), async (req, res, next) => {
   try {
-    res.json(await approvals.listPending(req.orgId));
+    let rows = await approvals.listPending(req.orgId);
+    // A contact-change row carries the buyer's proposed phone/email in its
+    // payload. Only someone who may decide it is shown it (enriched with what
+    // is on file now); for anyone else the row is listed without the payload.
+    if (can(req, 'contacts.review')) {
+      rows = await contactChange.enrichPending(req.orgId, rows);
+    } else {
+      rows = rows.map((r) => (r.request_type === 'contact_change' ? { ...r, payload: undefined } : r));
+    }
+    res.json(rows);
   } catch (e) { next(e); }
 });
 
@@ -46,6 +56,14 @@ async function decide(req, res, next, { rejecting }) {
     // (routes/erasure.js). Both decisions need a reason.
     if (row.request_type === 'erasure') {
       const result = await erasure.decide(req, row, { approve: !rejecting, reason: req.body?.reason ?? req.body?.rejection_reason });
+      return res.json(result);
+    }
+
+    // A buyer's request, from the portal, to change their own phone or email.
+    // Approving writes the proposed value to their record; rejecting changes
+    // nothing. The reason is optional and shown to the buyer on a rejection.
+    if (row.request_type === 'contact_change') {
+      const result = await contactChange.decide(req, row, { approve: !rejecting, reason: req.body?.reason ?? req.body?.rejection_reason });
       return res.json(result);
     }
 

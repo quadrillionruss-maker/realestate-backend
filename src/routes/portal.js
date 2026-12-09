@@ -29,6 +29,9 @@ const portalNotifications = require('../services/portalNotificationService');
 const featureUsage = require('../services/featureUsageService');
 const clientErrors = require('../services/clientErrorService');
 const erasure = require('../services/erasureService');
+const statements = require('../services/statementService');
+const contactChange = require('../services/contactChangeService');
+const linkRequests = require('../services/portalLinkRequestService');
 const { PRIVACY_NOTICE_VERSION } = require('../services/ndprPolicy');
 
 const router = express.Router();
@@ -72,7 +75,42 @@ async function portalAuth(req, res, next) {
   }
 }
 
+// ── "My link has expired" — the ONE route here that needs no valid link ─────
+// Registered before portalAuth on purpose: the caller's link is expired or
+// revoked, which is exactly what portalAuth refuses. It is still identified by
+// that link (see portalLinkRequestService), never by anything typed, so it
+// cannot be used to ask "is this person a buyer?". Every call gets the same 202
+// whatever happened, and the work runs after the response so timing says
+// nothing either. Per IP, hourly: a person with a dead link needs one try.
+const linkRequestLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Please try again later, or contact the sales office directly.' },
+});
+
+router.post('/request-link', linkRequestLimiter, (req, res) => {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  res.status(202).json({ received: true, message: linkRequests.LINK_REQUEST_MESSAGE });
+  // handle() never throws or rejects; the catch is belt and braces.
+  linkRequests.handle(token).catch(() => {});
+});
+
 router.use(portalAuth);
+
+// A statement is a headless-Chromium render, the heaviest thing a buyer can ask
+// this API for, and a real buyer wants one a few times a year. Same per-buyer
+// keying as the payment limiter above rather than per IP.
+const statementLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 8,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.customer?.id || req.ip,
+  message: { error: 'Too many statement downloads. Wait a few minutes and try again.' },
+});
 
 // Privacy acknowledgement and erasure requests are low-volume, one-off acts; a
 // tight per-buyer budget costs a real buyer nothing and stops a script filling
@@ -129,6 +167,7 @@ router.get('/me', async (req, res, next) => {
     // where any erasure request of theirs stands.
     account.privacy = portal.privacyState(req.customer);
     account.erasure = await erasure.statusForBuyer(req.customer);
+    account.contact_change = await contactChange.statusForBuyer(req.customer);
     res.json(account);
   } catch (e) { next(e); }
 });
@@ -152,6 +191,33 @@ router.post('/erasure-request', privacyLimiter, async (req, res, next) => {
   try {
     res.status(201).json(await erasure.requestErasure(req.customer));
   } catch (e) { next(e); }
+});
+
+// A buyer asks to change the phone or email on their record. It only RECORDS a
+// request in the approval queue (owner or sales director decides); nothing on
+// the buyer's record changes until then, and the proposed values are not
+// written to the audit log.
+const contactChangeLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.customer?.id || req.ip,
+  message: { error: 'Too many attempts. Wait a few minutes and try again.' },
+});
+
+router.post('/contact-change', contactChangeLimiter, async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    await contactChange.requestChange(req.customer, { email: body.email, phone: body.phone });
+    res.status(201).json(await contactChange.statusForBuyer(req.customer));
+  } catch (e) {
+    // errorHandler replaces every 5xx message with "Something went wrong." in
+    // production, which would hide this buyer-facing sentence (the same trap
+    // the pay route answers inline) — so this one is answered here.
+    if (e.code === 'CONTACT_CHANGE_UNAVAILABLE') return res.status(503).json({ success: false, code: e.code, error: e.message });
+    next(e);
+  }
 });
 
 router.get('/documents/:id/download', async (req, res, next) => {
@@ -198,12 +264,27 @@ router.post('/pay/:scheduleId', payLimiter, async (req, res, next) => {
       ? `${env.appUrl}/portal.html?paid=${encodeURIComponent(req.params.scheduleId)}`
       : null;
 
-    const result = await initInstallmentPayment(
-      req.customer.organization_id,
-      req.params.scheduleId,
-      email,
-      { callbackUrl }
-    );
+    let result;
+    try {
+      result = await initInstallmentPayment(
+        req.customer.organization_id,
+        req.params.scheduleId,
+        email,
+        { callbackUrl }
+      );
+    } catch (err) {
+      // A buyer is never shown provider configuration text ("Paystack is not
+      // configured", a rejected key, an unreadable workspace key). They get
+      // what they can act on. It is answered here and not thrown, because
+      // errorHandler replaces every 5xx message with "Something went wrong."
+      // in production — the friendly sentence would never reach them. The real
+      // reason still goes to the server log and to the admin error feed.
+      const failure = portal.buyerPaymentFailure(err);
+      if (!failure) throw err;
+      console.warn('[portal] online payment unavailable:', err.message);
+      clientErrors.reportServerError({ req, err, statusCode: 503 }).catch(() => {});
+      return res.status(503).json({ success: false, code: failure.code, error: failure.message });
+    }
 
     auditSystem({
       orgId: req.customer.organization_id,
@@ -218,6 +299,47 @@ router.post('/pay/:scheduleId', payLimiter, async (req, res, next) => {
 
     res.json(result);
   } catch (e) { next(e); }
+});
+
+// The buyer's statement of account for one reservation — rebuilt from the live
+// ledger on every request, never stored (statementService.js). The reservation
+// must be the token's own buyer's, and a cancelled one is not shown on this page
+// so it is not offered here either; both read as 404, never as "exists but not
+// yours".
+router.get('/statement/:reservationId', statementLimiter, async (req, res, next) => {
+  try {
+    await portal.assertOwnsReservation(req.customer, req.params.reservationId);
+    const result = await statements.generateStatement(req.customer.organization_id, req.params.reservationId, {
+      customerId: req.customer.id,
+      excludeCancelled: true,
+    });
+    if (result.notFound) return res.status(404).json({ error: 'Reservation not found' });
+
+    auditSystem({
+      orgId: req.customer.organization_id,
+      actorKind: 'portal',
+      actorEmail: req.customer.email,
+      action: 'statement.downloaded',
+      entityType: 're_reservations',
+      entityId: req.params.reservationId,
+      summary: `${req.customer.full_name} downloaded a statement of account from the buyer portal`,
+    });
+
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${result.filename}"`,
+      'Cache-Control': 'no-store',
+    }).send(result.pdf);
+  } catch (e) {
+    // The renderer being unavailable is a 5xx, whose message errorHandler would
+    // hide in production — a buyer is told to try again instead of "Something
+    // went wrong".
+    if (e.code === 'STATEMENT_UNAVAILABLE') {
+      clientErrors.reportServerError({ req, err: e.cause || e, statusCode: 503 }).catch(() => {});
+      return res.status(503).json({ success: false, code: e.code, error: e.message });
+    }
+    next(e);
+  }
 });
 
 // FEATURE — payment pause / hardship mode. The eligibility rule ("has no
@@ -283,10 +405,23 @@ router.get('/exchange-rates', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-// SECTION 11 — the buyer's Handover tab logs a defect against the
-// checklist their sales office already created; there is no route here
-// that creates one, matching the spec's own list (POST .../snag only).
-router.post('/handover/:reservationId/snag', async (req, res, next) => {
+// SECTION 11 — the buyer's Handover tab logs a defect. The checklist is normally
+// one the sales office created; for a completed (non-rental) unit with none,
+// handoverService.logSnag opens one with created_by NULL, which can never be
+// signed off or certified until staff take it over. There is still no route here
+// that creates a checklist directly.
+// Per buyer: a snag can carry a base64 photo and, for a unit with no checklist
+// yet, opens one — neither should be spammable.
+const snagLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.customer?.id || req.ip,
+  message: { error: 'Too many snagging reports. Wait a few minutes and try again.' },
+});
+
+router.post('/handover/:reservationId/snag', snagLimiter, async (req, res, next) => {
   try {
     await portal.assertOwnsReservation(req.customer, req.params.reservationId);
     const body = req.body || {};

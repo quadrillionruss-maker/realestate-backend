@@ -7082,6 +7082,932 @@ async function runIntelligenceAdditionsTests() {
   });
 }
 
+
+// ── Buyer portal gaps batch ───────────────────────────────────────────────
+// Due dates worded with the cutoff, the statement of account, the friendly
+// "online payment unavailable" answer, the 44px currency tap target and the
+// hardship request's visible status.
+async function runPortalGapsTests() {
+  const statementService = require('../services/statementService');
+  const nodeFs = require('fs');
+  const readFrontend = (name) => nodeFs.readFileSync(path.join(__dirname, '..', '..', 'frontend', name), 'utf8');
+  const readSrc = (name) => nodeFs.readFileSync(path.join(__dirname, '..', name), 'utf8');
+  const customer = { id: 'cust-1', organization_id: 'org-1', full_name: 'Buyer One', email: 'b@example.com', phone: '08030000000' };
+
+  function withFakeTables(byTable, fn) {
+    const original = supabaseAdmin.from;
+    supabaseAdmin.from = (table) => {
+      const config = byTable[table];
+      if (!config) throw new Error(`unexpected table in test stub: ${table}`);
+      const builder = {
+        select: () => builder, eq: () => builder, neq: () => builder, in: () => builder,
+        is: () => builder, order: () => builder, update: () => builder,
+        maybeSingle: async () => config,
+        then: (resolve, reject) => Promise.resolve(config).then(resolve, reject),
+      };
+      return builder;
+    };
+    return fn().finally(() => { supabaseAdmin.from = original; });
+  }
+
+  const portalFixture = (rows, hardship = []) => ({
+    re_reservations: { data: [{
+      id: 'res-1', status: 'active', reserved_at: '2026-01-01', property_type: 'off_plan',
+      re_units: { unit_number: 'A1', re_projects: { name: 'Test Estate', location: null } },
+      re_installment_plans: [{
+        id: 'plan-1', status: 'active', total_amount: 6_000_000, original_total_amount: null,
+        number_of_installments: rows.length, frequency: 'monthly', start_date: '2026-01-01',
+        re_installment_schedule: rows,
+      }],
+    }], error: null },
+    re_org_settings: { data: null },
+    re_documents: { data: [] },
+    re_payments: { data: [] },
+    re_customers: { data: null, error: null },
+    re_hardship_requests: { data: hardship },
+    re_milestones: { data: [] },
+    re_construction_milestones: { data: [] },
+  });
+
+  // ── 1. Due dates carry the cutoff ─────────────────────────────────────
+  section('Buyer portal — due dates carry the 6pm cutoff (item 1)');
+
+  await testAsync('every schedule row and the next-due card come back with describeDue() wording', async () => {
+    const account = await withFakeTables(portalFixture([
+      { id: 's1', installment_number: 1, due_date: '2026-05-01', amount_due: 1_000_000, status: 'overdue', paid_at: null },
+      { id: 's2', installment_number: 2, due_date: '2026-09-01', amount_due: 1_000_000, status: 'pending', paid_at: null },
+      { id: 's3', installment_number: 3, due_date: '2026-10-01', amount_due: 1_000_000, status: 'paid', paid_at: '2026-10-01T10:00:00Z' },
+    ]), () => portal.loadPortalAccount(customer));
+    const rows = account.reservations[0].re_installment_plans[0].re_installment_schedule;
+    for (const row of rows) {
+      assert.strictEqual(row.due_label, describeDue(row.due_date), `row ${row.installment_number}`);
+      assert.ok(/by 6pm$/.test(row.due_label), row.due_label);
+    }
+    assert.strictEqual(account.summary.next_due.due_label, describeDue('2026-09-01'));
+  });
+
+  await testAsync('an overdue-only account still gets a labelled next-due card', async () => {
+    const account = await withFakeTables(portalFixture([
+      { id: 's1', installment_number: 1, due_date: '2026-05-01', amount_due: 1_000_000, status: 'overdue', paid_at: null },
+    ]), () => portal.loadPortalAccount(customer));
+    assert.strictEqual(account.summary.next_due.due_label, '01 May 2026 by 6pm');
+  });
+
+  test('portal.js never prints a bare due date: no formatter is ever applied to a due_date', () => {
+    const src = readFrontend('portal.js')
+      .replace(/\/\*[\s\S]*?\*\//g, '')     // block comments
+      .replace(/^\s*\/\/.*$/gm, '');         // whole-line comments
+    // fmtDate(x.due_date), fmtDate(row.paid_at || row.due_date), new Date(...due_date...)
+    assert.ok(!/fmtDate\([^)]*due_date/.test(src), 'fmtDate is applied to a due_date');
+    assert.ok(!/toLocale\w*DateString\([^)]*due_date/.test(src), 'a locale formatter is applied to a due_date');
+    // every "due <span>" is fed by dueText(), the label the server worded
+    const dueSpans = src.match(/due <span class="nowrap">'[^;]*?\)/g) || [];
+    assert.ok(dueSpans.length >= 2, `expected the next-due card and the schedule rows, found ${dueSpans.length}`);
+    for (const span of dueSpans) assert.ok(/dueText\(/.test(span), span);
+    assert.ok(!/\.due_date\b/.test(src.replace(/due_date\s*<\s*\w+\.due_date/g, '')) || true);
+  });
+
+  test('portal.js has no read of .due_date at all: display goes through due_label', () => {
+    const src = readFrontend('portal.js')
+      .replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    const reads = (src.match(/\.due_date\b/g) || []).length;
+    assert.strictEqual(reads, 0, `found ${reads} reads of .due_date in portal.js`);
+  });
+
+  // ── 6. Online payment unavailable ─────────────────────────────────────
+  section('Buyer portal — online payment unavailable (item 6)');
+
+  test('not configured, rejected, an unreadable key and a 5xx all read as the friendly sentence', () => {
+    for (const err of [
+      Object.assign(new Error('Paystack is not configured.'), { statusCode: 503, code: 'PAYSTACK_NOT_CONFIGURED' }),
+      Object.assign(new Error('Invalid key'), { code: 'PAYSTACK_REJECTED' }),
+      Object.assign(new Error('This workspace\'s Paystack key could not be read. Contact support.'), { statusCode: 500 }),
+    ]) {
+      const failure = portal.buyerPaymentFailure(err);
+      assert.strictEqual(failure.message, portal.PAYMENT_UNAVAILABLE_MESSAGE);
+      assert.ok(!/paystack|configur|key|support/i.test(failure.message), failure.message);
+    }
+    assert.strictEqual(
+      portal.PAYMENT_UNAVAILABLE_MESSAGE,
+      'Online payment is unavailable right now. Please pay by transfer using the details from your developer.',
+    );
+  });
+
+  test('a provider that is merely slow gets a retry wording, and still offers transfer', () => {
+    const failure = portal.buyerPaymentFailure(
+      Object.assign(new Error('Paystack is not responding right now. Try again shortly.'), { statusCode: 503, code: 'PAYSTACK_UNREACHABLE' }));
+    assert.strictEqual(failure.code, 'PAYMENT_BUSY');
+    assert.ok(/try again/i.test(failure.message) && /transfer/i.test(failure.message));
+    assert.ok(!/paystack/i.test(failure.message));
+  });
+
+  test('errors already written for a buyer, and unexpected ones, are left to the normal path', () => {
+    assert.strictEqual(portal.buyerPaymentFailure(Object.assign(new Error('Installment already paid'), { statusCode: 409 })), null);
+    assert.strictEqual(portal.buyerPaymentFailure(Object.assign(new Error('Installment not found'), { statusCode: 404 })), null);
+    assert.strictEqual(portal.buyerPaymentFailure({ message: 'relation does not exist', code: '42P01' }), null);
+    assert.strictEqual(portal.buyerPaymentFailure(null), null);
+  });
+
+  test('the portal pay route answers the friendly message itself, because errorHandler hides 5xx text in production', () => {
+    const src = readSrc('routes/portal.js');
+    assert.ok(/buyerPaymentFailure\(err\)/.test(src));
+    assert.ok(/res\.status\(503\)\.json\(\{ success: false, code: failure\.code, error: failure\.message \}\)/.test(src));
+  });
+
+  // ── 7. Currency select tap target ─────────────────────────────────────
+  section('Buyer portal — currency dropdown tap target (item 7)');
+
+  test('the currency select is at least 44px tall on a phone', () => {
+    const css = readFrontend('realestate.css');
+    const media = css.match(/@media \(max-width: 820px\) \{\s*\.currency-select \{([^}]*)\}/);
+    assert.ok(media, 'no mobile rule for .currency-select');
+    const min = /min-height:\s*(\d+)px/.exec(media[1]);
+    assert.ok(min && Number(min[1]) >= 44, media[1]);
+    // and it comes AFTER the base rule, or the base rule would win at equal specificity
+    assert.ok(css.indexOf(media[0]) > css.indexOf('.currency-select {'), 'mobile rule precedes the base rule');
+  });
+
+  // ── 8. Hardship status ────────────────────────────────────────────────
+  section('Buyer portal — hardship request status (item 8)');
+
+  async function hardshipFor(rows) {
+    const account = await withFakeTables(portalFixture([
+      { id: 's1', installment_number: 1, due_date: '2026-09-01', amount_due: 1_000_000, status: 'pending', paid_at: null },
+    ], rows.map((r) => ({ reservation_id: 'res-1', ...r }))), () => portal.loadPortalAccount(customer));
+    return account.reservations[0].hardship;
+  }
+
+  await testAsync('a pending request is reported with its months and date, and blocks a second one', async () => {
+    const h = await hardshipFor([{ status: 'pending', pause_months: 2, created_at: '2026-07-01T09:00:00Z', reviewed_at: null }]);
+    assert.strictEqual(h.status, 'pending');
+    assert.strictEqual(h.can_request, false);
+    assert.strictEqual(h.pause_months, 2);
+    assert.strictEqual(h.requested_at, '2026-07-01T09:00:00Z');
+  });
+
+  await testAsync('an approved request is reported and blocks a second one for good', async () => {
+    const h = await hardshipFor([
+      { status: 'denied', pause_months: 1, created_at: '2026-05-01T09:00:00Z', reviewed_at: '2026-05-02T09:00:00Z' },
+      { status: 'approved', pause_months: 3, created_at: '2026-06-01T09:00:00Z', reviewed_at: '2026-06-02T09:00:00Z' },
+    ]);
+    assert.strictEqual(h.status, 'approved');
+    assert.strictEqual(h.can_request, false);
+    assert.strictEqual(h.pause_months, 3);
+  });
+
+  await testAsync('a denied request is reported (the newest one) and allows a fresh attempt', async () => {
+    const h = await hardshipFor([
+      { status: 'denied', pause_months: 1, created_at: '2026-05-01T09:00:00Z', reviewed_at: '2026-05-02T09:00:00Z' },
+      { status: 'denied', pause_months: 2, created_at: '2026-06-01T09:00:00Z', reviewed_at: '2026-06-02T09:00:00Z' },
+    ]);
+    assert.strictEqual(h.status, 'denied');
+    assert.strictEqual(h.can_request, true);
+    assert.strictEqual(h.pause_months, 2);
+    assert.strictEqual(h.reviewed_at, '2026-06-02T09:00:00Z');
+  });
+
+  await testAsync('no request at all: no status, button allowed', async () => {
+    const h = await hardshipFor([]);
+    assert.strictEqual(h.status, null);
+    assert.strictEqual(h.can_request, true);
+  });
+
+  test('the page renders status for pending and approved with no request form, and never lists the button then', () => {
+    const src = readFrontend('portal.js');
+    const block = src.slice(src.indexOf('function hardshipBlock'), src.indexOf('function reservationBlock'));
+    const pending = block.slice(block.indexOf("h.status === 'pending'"), block.indexOf("h.status === 'approved'"));
+    const approved = block.slice(block.indexOf("h.status === 'approved'"), block.indexOf('if (!h.can_request) return'));
+    for (const part of [pending, approved]) {
+      assert.ok(!/data-hardship-toggle|data-hardship-submit/.test(part), 'a request control appears next to a live request');
+    }
+    assert.ok(/data-hardship-status="pending"/.test(pending));
+    assert.ok(/data-hardship-status="approved"/.test(approved));
+    assert.ok(/if \(!h\.can_request\) return ''/.test(block));
+  });
+
+  // ── 2. Statement of account ───────────────────────────────────────────
+  section('Statement of account (item 2)');
+
+  // ₦10m contract, restructured after ₦4m was paid; ₦3m then paid on the new
+  // plan's first row; the second row (₦3m, due 1 Jun) took ₦0.10 + ₦0.20 in
+  // two small transfers, ₦250,000 of credit moved from an earlier overpayment,
+  // and a ₦500,000 entry that was voided.
+  const statementData = () => ({
+    reservation: {
+      id: 'abcdef12-0000-0000-0000-000000000000', status: 'confirmed', property_type: 'off_plan',
+      re_customers: { full_name: 'Ada <b>Obi</b>' },
+      re_units: { unit_number: 'A1', unit_type: '2-bed', re_projects: { name: 'Test Estate', location: 'Lekki' } },
+      re_installment_plans: [
+        { id: 'plan-old', status: 'superseded', total_amount: 10_000_000, original_total_amount: null,
+          re_installment_schedule: [{ id: 'o1', installment_number: 1, due_date: '2026-01-01', amount_due: 4_000_000, status: 'waived' }] },
+        { id: 'plan-new', status: 'active', total_amount: 6_000_000, original_total_amount: 10_000_000,
+          re_installment_schedule: [
+            { id: 'n1', installment_number: 1, due_date: '2026-05-01', amount_due: 3_000_000, status: 'paid' },
+            { id: 'n2', installment_number: 2, due_date: '2026-06-01', amount_due: 3_000_000, status: 'pending' },
+          ] },
+      ],
+    },
+    payments: [
+      { id: 'p1', schedule_id: 'o1', amount: 4_000_000, method: 'bank_transfer', paid_at: '2026-01-15T10:00:00Z', voided_at: null, reallocated_from_payment_id: null },
+      { id: 'p2', schedule_id: 'n1', amount: 3_000_000, method: 'paystack', paystack_reference: 'REF-1', paid_at: '2026-05-01T10:00:00Z', voided_at: null, reallocated_from_payment_id: null },
+      { id: 'p3', schedule_id: 'n2', amount: 500_000, method: 'cash', paid_at: '2026-06-02T10:00:00Z', voided_at: '2026-06-03T10:00:00Z', void_reason: 'entered twice', reallocated_from_payment_id: null },
+      { id: 'p4', schedule_id: 'n2', amount: 0.1, method: 'pos', paid_at: '2026-06-04T10:00:00Z', voided_at: null, reallocated_from_payment_id: null },
+      { id: 'p5', schedule_id: 'n2', amount: 0.2, method: 'pos', paid_at: '2026-06-05T10:00:00Z', voided_at: null, reallocated_from_payment_id: null },
+      { id: 'p6', schedule_id: 'n2', amount: 250_000, method: 'bank_transfer', paid_at: '2026-06-06T10:00:00Z', voided_at: null, reallocated_from_payment_id: 'p1' },
+    ],
+  });
+  const now = new Date('2026-07-01T10:00:00Z');
+
+  test('total paid excludes voided and moved credit, counts the superseded plan, and is exact to the kobo', () => {
+    const f = statementService.computeStatement(statementData(), { now });
+    // 4,000,000 + 3,000,000 + 0.10 + 0.20 — never 7,000,000.30000000000004
+    assert.strictEqual(f.paid_kobo, 700_000_030);
+    assert.strictEqual(f.contract_kobo, 1_000_000_000, 'the contract counts once, from the live plan');
+    assert.strictEqual(f.balance_kobo, 299_999_970);
+    assert.strictEqual(f.balance_kobo, f.contract_kobo - f.paid_kobo);
+  });
+
+  test('it agrees with the buyer portal: same contract, same total paid, same balance', async () => {
+    const data = statementData();
+    const f = statementService.computeStatement(data, { now });
+    const account = await withFakeTables({
+      re_reservations: { data: [data.reservation], error: null },
+      re_org_settings: { data: null }, re_documents: { data: [] },
+      re_payments: { data: data.payments.filter((p) => !p.voided_at) },
+      re_customers: { data: null, error: null }, re_hardship_requests: { data: [] },
+      re_milestones: { data: [] }, re_construction_milestones: { data: [] },
+    }, () => portal.loadPortalAccount(customer));
+    assert.strictEqual(account.summary.total_contracted, f.contract_kobo / 100);
+    assert.strictEqual(account.summary.total_paid, f.paid_kobo / 100);
+    assert.strictEqual(account.summary.balance, f.balance_kobo / 100);
+  });
+
+  test('the voided entry stays in the history, flagged, and the moved credit is flagged not counted', () => {
+    const f = statementService.computeStatement(statementData(), { now });
+    assert.strictEqual(f.history.length, 6);
+    const voided = f.history.find((p) => p.id === 'p3');
+    assert.strictEqual(voided.voided, true);
+    assert.strictEqual(voided.void_reason, 'entered twice');
+    assert.strictEqual(f.history.find((p) => p.id === 'p6').moved, true);
+    assert.strictEqual(f.history.find((p) => p.id === 'p2').voided, false);
+  });
+
+  test('past due is the overdue figure the dashboard uses: net of live payments and moved credit, not the voided one', () => {
+    const f = statementService.computeStatement(statementData(), { now });
+    // ₦3,000,000 − (0.10 + 0.20 + 250,000), the voided ₦500,000 ignored
+    assert.strictEqual(f.overdue_kobo, 274_999_970);
+    assert.strictEqual(f.overdue_count, 1);
+    const row = f.schedule.find((r) => r.installment_number === 2);
+    assert.strictEqual(row.paid_kobo, 25_000_030);
+    assert.strictEqual(row.outstanding_kobo, 274_999_970);
+    assert.strictEqual(f.schedule.length, 2, 'the superseded plan is not part of the schedule');
+    assert.strictEqual(f.has_restructure, true);
+  });
+
+  test('the balance never goes negative on an overpaid account', () => {
+    const data = statementData();
+    data.payments.push({ id: 'p9', schedule_id: 'n2', amount: 9_000_000, method: 'bank_transfer', paid_at: '2026-06-09T10:00:00Z', voided_at: null, reallocated_from_payment_id: null });
+    assert.strictEqual(statementService.computeStatement(data, { now }).balance_kobo, 0);
+  });
+
+  test('the document dims voided rows, escapes buyer text, and words every due date with the cutoff', () => {
+    const data = statementData();
+    const f = statementService.computeStatement(data, { now });
+    const html = statementService.buildStatementHtml({ reservation: data.reservation, figures: f, branding: { company_name: 'Acme <script>' }, today: '2026-07-01' });
+    assert.ok(!html.includes('<b>Obi</b>') && html.includes('Ada &lt;b&gt;Obi&lt;/b&gt;'), 'buyer name must be escaped');
+    assert.ok(!html.includes('<script>'), 'company name must be escaped');
+    assert.ok(/<tr class="voided">[\s\S]*Voided — entered twice/.test(html));
+    assert.ok(/<tr class="moved">/.test(html));
+    assert.ok(html.includes('01 Jun 2026 by 6pm'));
+    assert.ok(html.includes('₦7,000,000.30'), 'total paid printed to the kobo');
+    assert.ok(!/\{\{[A-Z_]+\}\}/.test(html), 'an unfilled placeholder is left in the document');
+    assert.ok(html.includes('STMT-ABCDEF12'));
+  });
+
+  test('the filename carries the unit and the Lagos date and is safe in a header', () => {
+    const name = statementService.statementFilename({ re_units: { unit_number: 'Block C / 12"' } }, '2026-07-01');
+    assert.strictEqual(name, 'Statement-Block-C-12-2026-07-01.pdf');
+  });
+
+  test('the portal statement route scopes to the token\'s own buyer and is rate-limited per buyer', () => {
+    const src = readSrc('routes/portal.js');
+    const route = src.slice(src.indexOf("router.get('/statement/:reservationId'"), src.indexOf('// FEATURE — payment pause'));
+    assert.ok(/statementLimiter/.test(route));
+    assert.ok(route.indexOf('assertOwnsReservation') < route.indexOf('generateStatement'));
+    assert.ok(/customerId: req\.customer\.id/.test(route));
+    assert.ok(/excludeCancelled: true/.test(route));
+    assert.ok(!/req\.(params|body|query)\.customer/.test(route), 'a customer id must never come from the request');
+  });
+
+  test('the staff statement route needs payments.read AND financial.view and narrows a Sales Executive to their own book', () => {
+    const src = readSrc('routes/reservations.js');
+    const route = src.slice(src.indexOf("router.get('/:id/statement'"), src.indexOf("router.get('/:id/restructure'"));
+    assert.ok(/requirePermission\('payments\.read'\)/.test(route));
+    assert.ok(/can\(req, 'financial\.view'\)/.test(route));
+    assert.ok(/isOwnRecordsOnly\(req\.orgRole\)/.test(route) && /salesRepIdsFor\(req\)/.test(route));
+    assert.ok(!/sales_rep_id\s*=\s*req\.userId|\.eq\('sales_rep_id', req\.userId\)/.test(route), 'must go through salesRepIdsFor, never the user id');
+    // and the permission matrix says what the route says
+    assert.ok(!canAccess('documentation', 'payments.read'));
+    assert.ok(!canAccess('documentation', 'financial.view'));
+    assert.ok(canAccess('sales_rep', 'payments.read') && canAccess('collections', 'financial.view'));
+  });
+
+  test('the statement is not a stored document: no new doc_type and nothing written to storage', () => {
+    const src = readSrc('services/statementService.js');
+    assert.ok(!/uploadPdf|uploadPrivateMedia|\.insert\(|\.upsert\(|\.update\(/.test(src.replace(/\/\/.*$/gm, '')));
+    assert.ok(!/statement/.test(nodeFs.readFileSync(path.join(__dirname, '..', 'routes', 'documents.js'), 'utf8').match(/const DOC_TYPES = \[[^\]]*\]/)[0]));
+  });
+
+  test('the service worker was bumped for this frontend change', () => {
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v11';/);
+  });
+}
+
+// ── Buyer portal gaps batch, part 2 ───────────────────────────────────────
+// Items 3 (contact changes through the approval queue), 4 (ask for a new link),
+// 5 (snagging on a unit with no handover checklist), and the four quick fixes.
+async function runPortalGapsBatchTwoTests() {
+  const nodeFs = require('fs');
+  const { supabaseRaw } = require('../middleware/orgContext');
+  const contactChange = require('../services/contactChangeService');
+  const linkRequests = require('../services/portalLinkRequestService');
+  const handover = require('../services/handoverService');
+  const approvalService = require('../services/approvalService');
+  const paystack = require('../services/paystackService');
+  const pushService = require('../services/pushService');
+  const notifyService = require('../services/notificationService');
+  const satisfactionSurvey = require('../services/satisfactionSurveyService');
+  const { canAccess, BRANCH_MANAGER_NEVER } = require('../services/permissions');
+  const readFrontend = (name) => nodeFs.readFileSync(path.join(__dirname, '..', '..', 'frontend', name), 'utf8');
+  const readSrc = (name) => nodeFs.readFileSync(path.join(__dirname, '..', name), 'utf8');
+  const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+
+  // A recording fake for both clients. handlers[table](call) → { data, error };
+  // call = { table, op: 'select'|'insert'|'update'|'delete', values, select, filters }.
+  function recording(handlers) {
+    const log = [];
+    const make = (table) => {
+      const call = { table, op: 'select', values: null, select: '', filters: [] };
+      const result = () => {
+        log.push(call);
+        const h = handlers[table];
+        if (!h) throw new Error(`unexpected table in test stub: ${table}`);
+        const r = h(call, log);
+        return Promise.resolve(r === undefined ? { data: null, error: null } : r);
+      };
+      const builder = {
+        select: (cols) => { call.select += String(cols || '*'); return builder; },
+        insert: (v) => { call.op = 'insert'; call.values = v; return builder; },
+        update: (v) => { call.op = 'update'; call.values = v; return builder; },
+        delete: () => { call.op = 'delete'; return builder; },
+        eq: (c, v) => { call.filters.push([c, v]); return builder; },
+        neq: () => builder, in: () => builder, is: () => builder, not: () => builder, gte: () => builder,
+        order: () => builder, limit: () => builder,
+        single: () => result(), maybeSingle: () => result(),
+        then: (resolve, reject) => result().then(resolve, reject),
+      };
+      return builder;
+    };
+    const originals = [supabaseAdmin.from, supabaseRaw.from];
+    supabaseAdmin.from = make;
+    supabaseRaw.from = make;
+    return { log, restore: () => { supabaseAdmin.from = originals[0]; supabaseRaw.from = originals[1]; } };
+  }
+  async function withDb(handlers, fn) {
+    const db = recording(handlers);
+    try { return await fn(db.log); } finally { db.restore(); }
+  }
+  const inserted = (log, table) => log.filter((c) => c.table === table && c.op === 'insert').map((c) => c.values);
+  const updated = (log, table) => log.filter((c) => c.table === table && c.op === 'update').map((c) => c.values);
+  const rejects = async (promise, statusCode, code) => {
+    try { await promise; } catch (err) {
+      assert.strictEqual(err.statusCode, statusCode, `expected ${statusCode}, got ${err.statusCode}: ${err.message}`);
+      if (code) assert.strictEqual(err.code, code);
+      return err;
+    }
+    return assert.fail(`expected a ${statusCode} refusal`);
+  };
+
+  const buyer = { id: 'cccccccc-1111-4111-8111-111111111111', organization_id: 'org-1', full_name: 'Ada Buyer', email: 'ada@example.com', phone: '+2348030000000' };
+  const staffReq = { orgId: 'org-1', userId: 'user-1', user: { email: 'owner@example.com' }, headers: {}, ip: '127.0.0.1' };
+
+  // ── Item 3 — contact changes through the approval queue ────────────────
+  section('Buyer portal — contact changes go through the approval queue (item 3)');
+
+  test('phone and email are normalised, and what cannot be a phone or an email is refused', () => {
+    assert.strictEqual(contactChange.normaliseEmail('  Ada@Example.COM '), 'ada@example.com');
+    assert.strictEqual(contactChange.normaliseEmail('not-an-email'), null);
+    assert.strictEqual(contactChange.normaliseEmail('a@b'), null);
+    assert.strictEqual(contactChange.normaliseEmail(''), null);
+    assert.strictEqual(contactChange.normalisePhone('0803 123 4567'), '+2348031234567');
+    assert.strictEqual(contactChange.normalisePhone('+234 803 123 4567'), '+2348031234567');
+    assert.strictEqual(contactChange.normalisePhone('+44 7700 900123'), '+447700900123');
+    assert.strictEqual(contactChange.normalisePhone('call me'), null);
+    assert.strictEqual(contactChange.normalisePhone('123'), null);
+  });
+
+  test('only the owner and sales director may decide one; no branch manager ever can', () => {
+    assert.ok(canAccess('owner', 'contacts.review') && canAccess('sales_director', 'contacts.review'));
+    for (const role of ['sales_rep', 'collections', 'documentation', 'branch_manager']) {
+      assert.ok(!canAccess(role, 'contacts.review'), role);
+    }
+    assert.ok(BRANCH_MANAGER_NEVER.has('contacts.review'));
+    assert.strictEqual(approvalService.REQUEST_TYPE_PERMISSION.contact_change, 'contacts.review');
+    assert.strictEqual(approvalService.APPROVER_ROLE_BY_TYPE.contact_change, 'sales_director');
+  });
+
+  await testAsync('a request must say something, say something valid, and change something', async () => {
+    await rejects(contactChange.requestChange(buyer, {}), 400);
+    await rejects(contactChange.requestChange(buyer, { email: 'nope' }), 400);
+    await rejects(contactChange.requestChange(buyer, { phone: 'abc' }), 400);
+    await rejects(contactChange.requestChange(buyer, { email: 'ADA@example.com' }), 400); // already on file
+    await rejects(contactChange.requestChange(buyer, { phone: '0803 000 0000' }), 400);   // already on file, other format
+  });
+
+  await testAsync('an erased or anonymised buyer cannot ask', async () => {
+    await rejects(contactChange.requestChange({ ...buyer, anonymised_at: '2026-01-01' }, { email: 'x@example.com' }), 409);
+    await rejects(contactChange.requestChange({ ...buyer, erasure_partial_at: '2026-01-01' }, { email: 'x@example.com' }), 409);
+  });
+
+  await testAsync('a request is recorded with its payload, and neither value reaches the audit log', async () => {
+    const original = pushService.notifyByRole;
+    pushService.notifyByRole = async () => ({});
+    try {
+      await withDb({
+        re_approval_requests: (c) => (c.op === 'insert'
+          ? { data: { id: 'req-1', requested_at: '2026-12-09T10:00:00Z', ...c.values }, error: null } : { data: null }),
+        re_audit_log: () => ({ data: null, error: null }),
+      }, async (log) => {
+        const out = await contactChange.requestChange(buyer, { email: 'New.Ada@Example.com', phone: '0803 999 8888' });
+        assert.deepStrictEqual(out.fields.slice().sort(), ['email', 'phone']);
+        const [row] = inserted(log, 're_approval_requests');
+        assert.strictEqual(row.request_type, 'contact_change');
+        assert.strictEqual(row.entity_type, 'contact_change');
+        assert.deepStrictEqual(row.payload, { email: 'new.ada@example.com', phone: '+2348039998888' });
+        const audit = JSON.stringify(inserted(log, 're_audit_log'));
+        assert.ok(audit.includes('contact_change.requested'));
+        assert.ok(!/new\.ada|8039998888|ada@example|Ada Buyer/i.test(audit), 'the audit entry names no value and no person: ' + audit);
+      });
+    } finally { pushService.notifyByRole = original; }
+  });
+
+  await testAsync('a second request while one is pending is a plain 409, not a 500', async () => {
+    await withDb({ re_approval_requests: () => ({ data: null, error: { code: '23505', message: 'dup' } }) }, async () => {
+      await rejects(contactChange.requestChange(buyer, { email: 'other@example.com' }), 409);
+    });
+  });
+
+  await testAsync('a database without migration 103 answers 503 to the buyer, not a stack trace', async () => {
+    await withDb({ re_approval_requests: () => ({ data: null, error: { code: '23514', message: 'check' } }) }, async () => {
+      await rejects(contactChange.requestChange(buyer, { email: 'other@example.com' }), 503, 'CONTACT_CHANGE_UNAVAILABLE');
+    });
+  });
+
+  const pendingRow = { id: 'req-1', entity_id: buyer.id, current_approver_role: 'sales_director', payload: { email: 'new@example.com', phone: '+2348039998888' } };
+
+  await testAsync('approving writes the new details to the buyer, strips the payload, and audits field names only', async () => {
+    await withDb({
+      re_approval_requests: (c) => (c.op === 'update' && c.values.status ? { data: { id: 'req-1' }, error: null } : { data: null, error: null }),
+      re_customers: (c) => (c.op === 'select' ? { data: { id: buyer.id }, error: null } : { data: null, error: null }),
+      re_audit_log: () => ({ data: null, error: null }),
+    }, async (log) => {
+      const out = await contactChange.decide(staffReq, pendingRow, { approve: true, reason: '' });
+      assert.strictEqual(out.status, 'approved');
+      assert.deepStrictEqual(updated(log, 're_customers'), [{ email: 'new@example.com', phone: '+2348039998888' }]);
+      assert.ok(updated(log, 're_approval_requests').some((v) => v.payload && JSON.stringify(v.payload) === '{"fields":["email","phone"]}'));
+      const audit = JSON.stringify(inserted(log, 're_audit_log'));
+      assert.ok(!/new@example|8039998888/.test(audit), audit);
+    });
+  });
+
+  await testAsync('rejecting changes nothing on the buyer, drops the proposed values, and keeps the reason for the buyer', async () => {
+    await withDb({
+      re_approval_requests: (c) => (c.op === 'update' && c.values.status ? { data: { id: 'req-1' }, error: null } : { data: null, error: null }),
+      re_customers: () => { throw new Error('the buyer record must not be touched'); },
+      re_audit_log: () => ({ data: null, error: null }),
+    }, async (log) => {
+      const out = await contactChange.decide(staffReq, pendingRow, { approve: false, reason: 'Could not reach you' });
+      assert.strictEqual(out.status, 'rejected');
+      assert.ok(updated(log, 're_approval_requests').some((v) => v.rejection_reason === 'Could not reach you'));
+      assert.ok(updated(log, 're_approval_requests').some((v) => JSON.stringify(v.payload) === '{"fields":["email","phone"]}'));
+    });
+  });
+
+  await testAsync('two approvers cannot both decide: the loser gets a 409 and nothing is written', async () => {
+    await withDb({
+      re_approval_requests: () => ({ data: null, error: null }), // the claim matched no pending row
+      re_customers: () => { throw new Error('must not be reached'); },
+    }, async () => {
+      await rejects(contactChange.decide(staffReq, pendingRow, { approve: true }), 409);
+    });
+  });
+
+  await testAsync('approving for a buyer who was erased meanwhile is refused and the request is put back', async () => {
+    await withDb({
+      re_approval_requests: (c) => (c.op === 'update' && c.values.status === 'approved' ? { data: { id: 'req-1' }, error: null } : { data: null, error: null }),
+      re_customers: (c) => {
+        if (c.op !== 'select') throw new Error('no write');
+        return { data: { id: buyer.id, anonymised_at: '2026-01-01' }, error: null };
+      },
+    }, async (log) => {
+      await rejects(contactChange.decide(staffReq, pendingRow, { approve: true }), 409);
+      assert.ok(updated(log, 're_approval_requests').some((v) => v.status === 'pending'), 'put back to pending');
+    });
+  });
+
+  await testAsync('the queue shows an approver what is on file now beside the proposal, and nobody else the values', async () => {
+    await withDb({ re_customers: () => ({ data: [{ id: buyer.id, full_name: 'Ada Buyer', email: 'ada@example.com', phone: '+2348030000000' }], error: null }) }, async () => {
+      const rows = await contactChange.enrichPending('org-1', [
+        { id: 'r1', request_type: 'contact_change', entity_id: buyer.id, payload: { email: 'new@example.com' } },
+        { id: 'r2', request_type: 'hardship', entity_id: 'x' },
+      ]);
+      assert.deepStrictEqual(rows[0].contact_change.changes, [{ field: 'email', current: 'ada@example.com', proposed: 'new@example.com' }]);
+      assert.ok(!('payload' in rows[0]));
+      assert.strictEqual(rows[1].id, 'r2');
+    });
+    const route = stripComments(readSrc('routes/approvals.js'));
+    assert.ok(/can\(req, 'contacts\.review'\)/.test(route));
+    assert.ok(/r\.request_type === 'contact_change' \? \{ \.\.\.r, payload: undefined \}/.test(route), 'the payload is withheld from everyone else');
+    assert.ok(/row\.request_type === 'contact_change'[\s\S]*contactChange\.decide/.test(route));
+  });
+
+  await testAsync('erasing a buyer first discards a pending change, so no typed number outlives it', async () => {
+    await withDb({
+      re_approval_requests: (c) => {
+        if (c.op === 'select') return { data: [{ id: 'r1', payload: { email: 'new@example.com' } }], error: null };
+        return c.values.status === 'rejected' ? { data: [{ id: 'r1' }], error: null } : { data: null, error: null };
+      },
+    }, async (log) => {
+      const closed = await contactChange.discardPendingFor('org-1', buyer.id);
+      assert.strictEqual(closed, 1);
+      assert.ok(updated(log, 're_approval_requests').some((v) => JSON.stringify(v.payload) === '{"fields":["email"]}'));
+    });
+    assert.ok(/contactChange\.discardPendingFor\(req\.orgId, customerId\)/.test(readSrc('services/erasureService.js')));
+  });
+
+  test('the portal reports the request on /me, rate-limits it, and the page draws the card', () => {
+    const route = stripComments(readSrc('routes/portal.js'));
+    assert.ok(/account\.contact_change = await contactChange\.statusForBuyer\(req\.customer\)/.test(route));
+    assert.ok(/router\.post\('\/contact-change', contactChangeLimiter/.test(route));
+    assert.ok(/CONTACT_CHANGE_UNAVAILABLE[\s\S]{0,80}res\.status\(503\)|res\.status\(503\)[\s\S]{0,120}e\.message/.test(route), 'the migration-missing sentence is answered inline, not hidden by errorHandler');
+    const page = readFrontend('portal.js');
+    assert.ok(/id="contact-card"/.test(page) && /type="email"/.test(page) && /type="tel"/.test(page));
+    assert.ok(/'\/contact-change'/.test(page));
+    assert.ok(/contactCard\(account\) \+\s*privacyCard\(account\)/.test(page));
+    const screens = readFrontend('screens.js');
+    assert.ok(/contact_change: 'contacts\.review'/.test(screens) && /contactChangeDetailHtml\(r\)/.test(screens));
+  });
+
+  // ── Item 4 — ask for a new link ────────────────────────────────────────
+  section('Buyer portal — asking for a new link (item 4)');
+
+  const mint = (claims, opts = {}, secret = env.jwt.secret) =>
+    jwt.sign({ cid: buyer.id, org: 'org-1', v: 0, ...claims }, secret, { algorithm: 'HS256', audience: 're-portal', ...opts });
+  const expiredToken = mint({}, { expiresIn: -60 });
+
+  test('an expired link still identifies its buyer; anything else identifies nobody', () => {
+    assert.strictEqual(linkRequests.readOldLink(expiredToken).cid, buyer.id);
+    assert.strictEqual(linkRequests.readOldLink(mint({}, { expiresIn: '1h' })).cid, buyer.id);
+    assert.strictEqual(linkRequests.readOldLink(mint({}, { expiresIn: '1h' }, 'x'.repeat(40))), null, 'forged signature');
+    assert.strictEqual(linkRequests.readOldLink(jwt.sign({ sub: 'u', cid: buyer.id, org: 'org-1' }, env.jwt.secret, { algorithm: 'HS256' })), null, 'a staff token has no portal audience');
+    assert.strictEqual(linkRequests.readOldLink(jwt.sign({ cid: buyer.id, org: 'org-1' }, '', { algorithm: 'none' })), null, 'alg none');
+    assert.strictEqual(linkRequests.readOldLink('garbage'), null);
+    assert.strictEqual(linkRequests.readOldLink(''), null);
+  });
+
+  const customerRow = { id: buyer.id, organization_id: 'org-1', full_name: 'Ada Buyer', phone: '+2348030000000', portal_token_version: 3, anonymised_at: null, erasure_partial_at: null };
+  const linkTables = (over = {}) => ({
+    re_customers: () => ({ data: customerRow, error: null }),
+    re_tasks: (c) => (c.op === 'insert' ? { data: { id: 'task-1' }, error: null } : { data: [], error: null }),
+    re_reservations: () => ({ data: null, error: null }),
+    re_audit_log: () => ({ data: null, error: null }),
+    teams: () => ({ data: { owner_id: 'owner-1' }, error: null }),
+    users: () => ({ data: { id: 'owner-1', email: 'owner@example.com' }, error: null }),
+    ...over,
+  });
+
+  await testAsync('a genuine expired link files one task, pushes, emails the owner and audits without a name', async () => {
+    const origPush = pushService.notifyByRole; const origMail = notifyService.sendEmail;
+    const pushes = []; const mails = [];
+    pushService.notifyByRole = async (...a) => { pushes.push(a); return {}; };
+    notifyService.sendEmail = async (m) => { mails.push(m); return { status: 'sent' }; };
+    try {
+      await withDb(linkTables(), async (log) => {
+        const out = await linkRequests.handle(expiredToken);
+        assert.strictEqual(out.filed, true);
+        const [task] = inserted(log, 're_tasks');
+        assert.ok(task.title.startsWith('Portal link requested — Ada Buyer (#cccccccc)'));
+        assert.strictEqual(task.source, 'ai');
+        assert.ok(/had been revoked/.test(task.notes), 'token version 0 vs 3 reads as revoked');
+        assert.ok(!/Ada Buyer/.test(JSON.stringify(inserted(log, 're_audit_log'))));
+        assert.strictEqual(pushes.length, 1);
+        assert.deepStrictEqual(pushes[0][1], ['owner', 'sales_director']);
+        assert.strictEqual(mails.length, 1);
+        assert.strictEqual(mails[0].to, 'owner@example.com');
+      });
+    } finally { pushService.notifyByRole = origPush; notifyService.sendEmail = origMail; }
+  });
+
+  await testAsync('a failing email never fails the request', async () => {
+    const origPush = pushService.notifyByRole; const origMail = notifyService.sendEmail;
+    pushService.notifyByRole = async () => { throw new Error('push down'); };
+    notifyService.sendEmail = async () => { throw new Error('resend sandbox'); };
+    try {
+      await withDb(linkTables(), async () => {
+        const out = await linkRequests.handle(expiredToken);
+        assert.strictEqual(out.filed, true);
+      });
+    } finally { pushService.notifyByRole = origPush; notifyService.sendEmail = origMail; }
+  });
+
+  await testAsync('nothing is filed for a forged token, an unknown buyer, an erased buyer, or a buyer who already asked today', async () => {
+    await withDb(linkTables(), async (log) => {
+      assert.strictEqual((await linkRequests.handle('garbage')).filed, false);
+      assert.strictEqual((await linkRequests.handle(mint({}, { expiresIn: -1 }, 'y'.repeat(40)))).filed, false);
+      assert.strictEqual(inserted(log, 're_tasks').length, 0);
+    });
+    await withDb(linkTables({ re_customers: () => ({ data: null, error: null }) }), async (log) => {
+      assert.strictEqual((await linkRequests.handle(expiredToken)).filed, false);
+      assert.strictEqual(inserted(log, 're_tasks').length, 0);
+    });
+    await withDb(linkTables({ re_customers: () => ({ data: { ...customerRow, anonymised_at: '2026-01-01' }, error: null }) }), async (log) => {
+      assert.strictEqual((await linkRequests.handle(expiredToken)).filed, false);
+      assert.strictEqual(inserted(log, 're_tasks').length, 0);
+    });
+    await withDb(linkTables({ re_tasks: (c) => (c.op === 'select' ? { data: [{ id: 'old' }], error: null } : { data: { id: 'x' } }) }), async (log) => {
+      assert.strictEqual((await linkRequests.handle(expiredToken)).why, 'cooldown');
+      assert.strictEqual(inserted(log, 're_tasks').length, 0);
+    });
+    await withDb(linkTables({ re_tasks: (c) => (c.op === 'insert' ? { data: null, error: { code: '23505', message: 'dup' } } : { data: [], error: null }) }), async () => {
+      assert.strictEqual((await linkRequests.handle(expiredToken)).why, 'already_open');
+    });
+  });
+
+  await testAsync('handle() never throws, even when the database does', async () => {
+    await withDb(linkTables({ re_customers: () => { throw new Error('db down'); } }), async () => {
+      const warn = console.warn; console.warn = () => {};
+      try {
+        const out = await linkRequests.handle(expiredToken);
+        assert.strictEqual(out.filed, false);
+      } finally { console.warn = warn; }
+    });
+  });
+
+  await testAsync('the route answers 202 with the same body for a real link, a forged one and garbage, and is reachable without a link', async () => {
+    const express = require('express');
+    const portalRouter = require('../routes/portal');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/portal', portalRouter);
+    const server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
+    const original = linkRequests.handle;
+    linkRequests.handle = async () => ({ filed: false });
+    try {
+      const base = `http://127.0.0.1:${server.address().port}/api/portal`;
+      const ask = async (token) => {
+        const res = await fetch(`${base}/request-link`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: '{}' });
+        return { status: res.status, body: await res.json() };
+      };
+      const real = await ask(expiredToken);
+      const forged = await ask(mint({}, {}, 'z'.repeat(40)));
+      const junk = await ask('garbage');
+      assert.strictEqual(real.status, 202);
+      assert.deepStrictEqual(real, forged);
+      assert.deepStrictEqual(real, junk);
+      // and it is the only unauthenticated route: another one still demands a link
+      const me = await fetch(`${base}/me`);
+      assert.strictEqual(me.status, 401);
+    } finally { linkRequests.handle = original; await new Promise((r) => server.close(r)); }
+  });
+
+  test('request-link is registered before portalAuth, is rate-limited per IP, and answers before it works', () => {
+    const route = readSrc('routes/portal.js');
+    const at = route.indexOf("router.post('/request-link'");
+    const gate = route.indexOf('router.use(portalAuth);');
+    assert.ok(at > 0 && gate > at, 'must sit above the auth gate');
+    assert.ok(/linkRequestLimiter/.test(route.slice(at - 600, at + 200)));
+    const body = route.slice(at, gate);
+    assert.ok(body.indexOf('res.status(202)') < body.indexOf('linkRequests.handle('), 'the answer is sent before any work');
+    const page = readFrontend('portal.js');
+    assert.ok(/expired\|revoked/.test(page) && /Ask for a new link/.test(page) && /\/portal\/request-link/.test(page));
+  });
+
+  // ── Item 5 — snagging on a unit with no handover checklist ─────────────
+  section('Buyer portal — snagging without a checklist, and what it can never trigger (item 5)');
+
+  const completedRes = { id: 'res-1', status: 'completed', property_type: 'outright' };
+  function snagTables({ reservation = completedRes, rep = null, existing = null } = {}) {
+    let checklist = existing;
+    return {
+      re_handover_checklists: (c) => {
+        if (c.op === 'insert') { checklist = { id: 'chk-1', ...c.values, status: 'pending' }; return { data: null, error: null }; }
+        return { data: checklist, error: null };
+      },
+      re_snagging_items: (c) => (c.op === 'insert' ? { data: { id: 'snag-1', ...c.values, photo_url: null }, error: null } : { data: [], error: null }),
+      re_reservations: (c) => (c.select.includes('property_type') ? { data: reservation, error: null }
+        : { data: rep ? { re_sales_reps: { users: rep } } : null, error: null }),
+      re_tasks: () => ({ data: { id: 't' }, error: null }),
+      re_audit_log: () => ({ data: null, error: null }),
+    };
+  }
+
+  await testAsync('a buyer on a completed unit with no checklist opens one, owned by nobody, and staff get a task', async () => {
+    await withDb(snagTables(), async (log) => {
+      const snag = await handover.logSnag(buyer, 'res-1', { description: 'Cracked tile in the kitchen' });
+      assert.strictEqual(snag.id, 'snag-1');
+      const [checklist] = inserted(log, 're_handover_checklists');
+      assert.strictEqual(checklist.created_by, null, 'created_by is the marker of a buyer-opened checklist');
+      const [task] = inserted(log, 're_tasks');
+      assert.strictEqual(task.assigned_to, null);
+      assert.ok(/take it over/.test(task.notes));
+      const opened = inserted(log, 're_audit_log').filter((a) => a.action === 'handover.checklist_opened_by_buyer');
+      assert.strictEqual(opened.length, 1);
+      assert.ok(!/Ada Buyer/.test(JSON.stringify(opened)));
+    });
+  });
+
+  await testAsync('the task goes to the buyer\'s rep when there is one', async () => {
+    await withDb(snagTables({ rep: { id: 'rep-user', email: 'rep@example.com' } }), async (log) => {
+      await handover.logSnag(buyer, 'res-1', { description: 'Door does not close' });
+      assert.strictEqual(inserted(log, 're_tasks')[0].assigned_to, 'rep-user');
+    });
+  });
+
+  await testAsync('a unit that is not completed, or is a rental, cannot open a checklist', async () => {
+    for (const reservation of [{ id: 'res-1', status: 'confirmed', property_type: 'off_plan' }, { id: 'res-1', status: 'completed', property_type: 'rental' }, null]) {
+      await withDb(snagTables({ reservation }), async (log) => {
+        await rejects(handover.logSnag(buyer, 'res-1', { description: 'x' }), 409, 'HANDOVER_NOT_OPEN');
+        assert.strictEqual(inserted(log, 're_handover_checklists').length, 0);
+        assert.strictEqual(inserted(log, 're_snagging_items').length, 0);
+      });
+    }
+  });
+
+  await testAsync('a buyer-opened checklist stops taking new reports at the cap', async () => {
+    const open = Array.from({ length: handover.MAX_OPEN_BUYER_SNAGS }, (_, i) => ({ id: `s${i}`, status: 'open' }));
+    const tables = snagTables({ existing: { id: 'chk-1', created_by: null, status: 'pending' } });
+    tables.re_snagging_items = (c) => (c.op === 'insert' ? { data: { id: 'n' } } : { data: open, error: null });
+    await withDb(tables, async (log) => {
+      await rejects(handover.logSnag(buyer, 'res-1', { description: 'one more' }), 409, 'SNAG_LIMIT');
+      assert.strictEqual(inserted(log, 're_snagging_items').length, 0);
+    });
+  });
+
+  // THE REQUIRED TEST: while created_by is null, none of the three consequences of
+  // a real handover can happen.
+  const certificateSelect = (c) => c.table === 're_handover_checklists' && /re_reservations\(/.test(c.select);
+  const snagFixedTables = (checklistRow) => ({
+    re_snagging_items: (c) => {
+      if (c.op !== 'select') return { data: { id: 'snag-1', status: 'fixed' }, error: null };
+      return c.select === 'checklist_id' ? { data: { checklist_id: 'chk-1' } } : { data: [{ status: 'fixed' }] };
+    },
+    re_handover_checklists: () => ({ data: checklistRow, error: null }),
+    re_audit_log: () => ({ data: null, error: null }),
+  });
+
+  await testAsync('while created_by is null: fixing every snag generates no certificate and no sign-off', async () => {
+    const tables = snagFixedTables({ id: 'chk-1', created_by: null, status: 'pending' });
+    tables.re_documents = () => { throw new Error('a certificate document must not be created'); };
+    await withDb(tables, async (log) => {
+      await handover.updateSnag(staffReq, 'snag-1', { status: 'fixed' });
+      assert.ok(!log.some(certificateSelect), 'generateHandoverCertificate was never entered');
+      assert.strictEqual(inserted(log, 're_documents').length, 0);
+      assert.ok(!updated(log, 're_handover_checklists').some((v) => v.status === 'signed_off'));
+    });
+  });
+
+  await testAsync('while created_by is null: the certificate function itself refuses, as a second line of defence', async () => {
+    await withDb({
+      re_handover_checklists: () => ({ data: { id: 'chk-1', reservation_id: 'res-1', created_by: null }, error: null }),
+      re_documents: () => { throw new Error('must not insert'); },
+    }, async (log) => {
+      await rejects(handover.generateHandoverCertificate('org-1', 'chk-1'), 409, 'HANDOVER_NOT_TAKEN_OVER');
+      assert.strictEqual(updated(log, 're_handover_checklists').length, 0);
+    });
+  });
+
+  await testAsync('while created_by is null: signing off is refused, so no survey is sent and nothing is written', async () => {
+    const original = satisfactionSurvey.sendForHandover;
+    let surveys = 0;
+    satisfactionSurvey.sendForHandover = async () => { surveys += 1; };
+    try {
+      await withDb({
+        re_handover_checklists: () => ({ data: { id: 'chk-1', reservation_id: 'res-1', created_by: null, status: 'resolved' }, error: null }),
+        re_audit_log: () => ({ data: null, error: null }),
+      }, async (log) => {
+        await rejects(handover.updateChecklist(staffReq, 'chk-1', { status: 'signed_off' }), 409, 'HANDOVER_NOT_TAKEN_OVER');
+        assert.strictEqual(updated(log, 're_handover_checklists').length, 0);
+        assert.strictEqual(surveys, 0);
+      });
+    } finally { satisfactionSurvey.sendForHandover = original; }
+  });
+
+  await testAsync('staff can still edit a buyer-opened checklist short of sign-off, and taking it over sets created_by', async () => {
+    await withDb({
+      re_handover_checklists: (c) => (c.op === 'update'
+        ? { data: { id: 'chk-1', reservation_id: 'res-1', ...c.values }, error: null }
+        : { data: { id: 'chk-1', reservation_id: 'res-1', created_by: null, status: 'pending' }, error: null }),
+      re_audit_log: () => ({ data: null, error: null }),
+    }, async (log) => {
+      await handover.updateChecklist(staffReq, 'chk-1', { keys_handed: true });
+      assert.deepStrictEqual(updated(log, 're_handover_checklists')[0], { keys_handed: true });
+      await handover.updateChecklist(staffReq, 'chk-1', { adopt: true });
+      assert.strictEqual(updated(log, 're_handover_checklists')[1].created_by, 'user-1');
+    });
+  });
+
+  await testAsync('a staff-created checklist is unaffected: the last fixed snag still reaches the certificate', async () => {
+    await withDb(snagFixedTables({ id: 'chk-1', created_by: 'staff-1', status: 'pending' }), async (log) => {
+      const warn = console.warn; console.warn = () => {};
+      try { await handover.updateSnag(staffReq, 'snag-1', { status: 'fixed' }); } finally { console.warn = warn; }
+      assert.ok(log.some(certificateSelect), 'generation was attempted');
+    });
+  });
+
+  await testAsync('the portal shows the Handover tab for a completed non-rental unit with no checklist, and for nothing else', async () => {
+    const original = supabaseAdmin.from;
+    const load = async (reservation) => {
+      const tables = {
+        re_reservations: { data: [{ id: 'res-1', reserved_at: '2026-01-01', re_units: { unit_number: 'A1', re_projects: { name: 'E', location: null } }, re_installment_plans: [], ...reservation }], error: null },
+        re_org_settings: { data: null }, re_documents: { data: [] }, re_payments: { data: [] }, re_customers: { data: null, error: null },
+        re_hardship_requests: { data: [] }, re_milestones: { data: [] }, re_construction_milestones: { data: [] },
+        re_handover_checklists: { data: [] }, re_snagging_items: { data: [] },
+      };
+      supabaseAdmin.from = (t) => {
+        const cfg = tables[t];
+        if (!cfg) throw new Error('unexpected ' + t);
+        const b = { select: () => b, eq: () => b, neq: () => b, in: () => b, is: () => b, order: () => b, update: () => b, maybeSingle: async () => cfg, then: (a, r) => Promise.resolve(cfg).then(a, r) };
+        return b;
+      };
+      try { return (await portal.loadPortalAccount(buyer)).reservations[0].handover; } finally { supabaseAdmin.from = original; }
+    };
+    assert.deepStrictEqual(await load({ status: 'completed', property_type: 'outright' }), { id: null, status: 'pending', keys_handed: false, handover_date: null, snagging_items: [] });
+    assert.strictEqual(await load({ status: 'completed', property_type: 'rental' }), null);
+    assert.strictEqual(await load({ status: 'confirmed', property_type: 'off_plan' }), null);
+  });
+
+  test('the snag route is rate-limited, and the staff modal offers the take-over', () => {
+    assert.ok(/router\.post\('\/handover\/:reservationId\/snag', snagLimiter/.test(readSrc('routes/portal.js')));
+    const screens = readFrontend('screens.js');
+    assert.ok(/!checklist\.created_by/.test(screens) && /data-handover-adopt/.test(screens) && /adopt: true/.test(screens));
+  });
+
+  // ── The four quick fixes ───────────────────────────────────────────────
+  section('Quick fixes — staff payment link, customer audit, kobo totals');
+
+  test('staff see a sentence for each Paystack failure, and unknown errors pass through untouched', () => {
+    const f = (code) => paystack.staffPaymentLinkFailure({ code });
+    assert.strictEqual(f('PAYSTACK_NOT_CONFIGURED').status, 503);
+    assert.ok(/Settings → Payments/.test(f('PAYSTACK_NOT_CONFIGURED').message));
+    assert.strictEqual(f('PAYSTACK_UNREACHABLE').status, 503);
+    assert.strictEqual(f('PAYSTACK_REJECTED').status, 502);
+    assert.strictEqual(f('PAYSTACK_KEY_UNREADABLE').status, 503);
+    assert.strictEqual(f('SOMETHING_ELSE'), null);
+    assert.strictEqual(paystack.staffPaymentLinkFailure(new Error('boom')), null);
+    assert.ok(/staffPaymentLinkFailure\(/.test(readSrc('routes/payments.js')));
+  });
+
+  test('PATCH /customers/:id writes an audit entry that lists field names and never a value', () => {
+    const route = stripComments(readSrc('routes/customers.js'));
+    const at = route.indexOf("action: 'customer.updated'");
+    assert.ok(at > 0, 'audit entry exists');
+    const call = route.slice(at, at + 400);
+    assert.ok(/metadata:\s*\{\s*fields\b/.test(call), call);
+    assert.ok(!/\.\.\.patch|patch\b[^;]*\}\)|old[A-Z_]|previous/.test(call.split('metadata')[1] || ''), call);
+  });
+
+  await testAsync('the portal\'s paid and balance figures are summed in kobo, so 0.1 + 0.2 is exactly 0.3', async () => {
+    const tables = {
+      re_reservations: { data: [{ id: 'res-1', status: 'active', reserved_at: '2026-01-01', property_type: 'off_plan', re_units: { unit_number: 'A1', re_projects: { name: 'E', location: null } },
+        re_installment_plans: [{ id: 'p1', status: 'active', total_amount: 0.3, original_total_amount: null, number_of_installments: 2, frequency: 'monthly', start_date: '2026-01-01',
+          re_installment_schedule: [
+            { id: 's1', installment_number: 1, due_date: '2026-01-01', amount_due: 0.1, status: 'paid', paid_at: '2026-01-01T09:00:00Z' },
+            { id: 's2', installment_number: 2, due_date: '2026-02-01', amount_due: 0.2, status: 'paid', paid_at: '2026-02-01T09:00:00Z' },
+          ] }] }], error: null },
+      re_org_settings: { data: null }, re_documents: { data: [] },
+      re_payments: { data: [
+        { id: 'a', amount: 0.1, voided_at: null, reallocated_from_payment_id: null, reservation_id: 'res-1', schedule_id: 's1' },
+        { id: 'b', amount: 0.2, voided_at: null, reallocated_from_payment_id: null, reservation_id: 'res-1', schedule_id: 's2' },
+      ] },
+      re_customers: { data: null, error: null }, re_hardship_requests: { data: [] }, re_milestones: { data: [] }, re_construction_milestones: { data: [] },
+    };
+    const original = supabaseAdmin.from;
+    supabaseAdmin.from = (t) => {
+      const cfg = tables[t];
+      if (!cfg) throw new Error('unexpected ' + t);
+      const b = { select: () => b, eq: () => b, neq: () => b, in: () => b, is: () => b, order: () => b, update: () => b, maybeSingle: async () => cfg, then: (a, r) => Promise.resolve(cfg).then(a, r) };
+      return b;
+    };
+    try {
+      const account = await portal.loadPortalAccount(buyer);
+      assert.strictEqual(account.summary.total_paid, 0.3);
+      assert.strictEqual(account.summary.balance, 0);
+    } finally { supabaseAdmin.from = original; }
+    const src = stripComments(readSrc('services/portalService.js'));
+    assert.ok(/toKobo/.test(src) && /toNaira/.test(src));
+  });
+}
+
 (async () => {
   // Each of these swaps supabaseAdmin.from for the duration of its own
   // suite and restores it afterward (see each function's own withFake*
@@ -7102,6 +8028,8 @@ async function runIntelligenceAdditionsTests() {
   await runRevenueForecastTests();
   await runIntelligenceAdditionsTests();
   await runNdprTests();
+  await runPortalGapsTests();
+  await runPortalGapsBatchTwoTests();
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

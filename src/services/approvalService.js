@@ -22,6 +22,7 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 // or bulk-waive request (both owner-only).
 const REQUEST_TYPE_PERMISSION = {
   erasure: 'erasure.review',
+  contact_change: 'contacts.review',
   hardship: 'hardship.review',
   financing: 'financing.manage',
   restructure: 'reservations.restructure',
@@ -36,6 +37,7 @@ const REQUEST_TYPE_PERMISSION = {
 // excluded".
 const APPROVER_ROLE_BY_TYPE = {
   erasure: 'owner',
+  contact_change: 'sales_director',
   hardship: 'sales_director',
   financing: 'owner',
   restructure: 'sales_director',
@@ -118,7 +120,7 @@ async function closeForEntity(orgId, entityType, entityId, { status, userId = nu
 // a compliance failure, not a lost metric. Returns the row, or throws; a
 // duplicate pending request surfaces as { code: '23505' } from the partial
 // unique index.
-async function openRequest(orgId, { requestType, entityType, entityId, requestedBy = null }) {
+async function openRequest(orgId, { requestType, entityType, entityId, requestedBy = null, payload = null }) {
   const role = APPROVER_ROLE_BY_TYPE[requestType];
   const { data, error } = await supabaseAdmin
     .from('re_approval_requests')
@@ -131,6 +133,9 @@ async function openRequest(orgId, { requestType, entityType, entityId, requested
       current_approver_role: role,
       status: 'pending',
       approval_chain: [role],
+      // Only a request type that carries one (a contact change's proposed
+      // value, migrations/103) sets this; the column stays null otherwise.
+      ...(payload ? { payload } : {}),
     })
     .select()
     .single();

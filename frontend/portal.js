@@ -158,6 +158,23 @@
     });
   }
 
+  // Item 1 — a due date is only ever shown as the server words it
+  // ("30 Jul 2026 by 6pm", overdueService.describeDue): the browser cannot know
+  // the workspace's cutoff hour, and a bare date tells a buyer the wrong
+  // deadline. Never fall back to formatting the raw due date here.
+  function dueText(item) {
+    return (item && item.due_label) || 'date to be confirmed';
+  }
+
+  // Status chip. Same markup as realestate.js's badge(); duplicated here for the
+  // same reason formatDocType is — this page shares no JS with the operator app.
+  // (It was called by the Handover section below without ever being defined,
+  // which threw and left the page on its loading skeleton.)
+  function badge(value) {
+    if (!value) return '';
+    return '<span class="badge ' + esc(value) + '">' + esc(String(value).replace(/_/g, ' ')) + '</span>';
+  }
+
   // TASK 2.9/2.12 — same formatter as screens.js's formatDocType, duplicated
   // rather than imported: this file shares no JS with the operator app by
   // design (see this file's own header).
@@ -244,6 +261,33 @@
     return body;
   }
 
+  // A file, not JSON — the statement of account. Same bearer header and timeout
+  // as api(); the bytes come back as a blob that is handed to an anchor click
+  // (a popup blocker drops window.open when the call is an await away from the
+  // tap, which this always is).
+  async function apiBlob(path) {
+    var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, FETCH_TIMEOUT_MS * 2) : null;
+    var res;
+    try {
+      res = await fetch(API_BASE + '/portal' + path, {
+        headers: { Authorization: 'Bearer ' + token },
+        signal: controller ? controller.signal : undefined,
+      });
+    } catch (err) {
+      throw Object.assign(new Error(err.name === 'AbortError'
+        ? 'That took too long to respond. Check your connection and try again.'
+        : 'Could not reach the server. Check your connection and try again.'), { status: 0 });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!res.ok) {
+      var body = await res.json().catch(function () { return null; });
+      throw Object.assign(new Error((body && body.error) || 'Something went wrong. Please try again.'), { status: res.status });
+    }
+    return res.blob();
+  }
+
   // ── Global error capture ──────────────────────────────────────────────
   // Same backstop realestate.js's own version explains at length: a throw
   // in a click handler or an unhandled rejection never passes through this
@@ -297,6 +341,47 @@
       '</div></div>';
   }
 
+  // An expired or revoked link: offer to tell the sales office, which needs no
+  // sign-in and tells the caller nothing about who is or is not a buyer — the
+  // server answers every request identically, whatever the token was.
+  function failWithLinkRequest(message) {
+    fail(message, 'You can ask your developer\'s sales office to send you a new one.');
+    var body = el('portal-view').querySelector('.portal-empty-body');
+    if (!body) return;
+    var wrap = document.createElement('div');
+    wrap.innerHTML =
+      '<button class="btn mt-1" type="button" id="btn-request-link">Ask for a new link</button>' +
+      '<p class="muted fs-13-5 lh-loose mt-1 hidden" id="link-request-result" role="status"></p>';
+    body.appendChild(wrap);
+    el('btn-request-link').addEventListener('click', async function () {
+      var button = el('btn-request-link');
+      var result = el('link-request-result');
+      button.disabled = true;
+      button.classList.add('is-working');
+      try {
+        var res = await fetch(API_BASE + '/portal/request-link', {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+          body: '{}',
+        });
+        var data = await res.json().catch(function () { return null; });
+        if (res.ok) {
+          button.classList.add('hidden');
+          result.textContent = 'Thank you. Your developer\'s sales office has been told and will send you a new link.';
+        } else {
+          result.textContent = (data && data.error) || 'We could not send that just now. Please contact your developer\'s sales office directly.';
+          button.disabled = false;
+        }
+      } catch (e) {
+        result.textContent = 'Could not reach the server. Check your connection and try again.';
+        button.disabled = false;
+      } finally {
+        button.classList.remove('is-working');
+        result.classList.remove('hidden');
+      }
+    });
+  }
+
   // SECTION 18 — three star ratings + an open comment, submitted once. A
   // reservation not in account.reservations (a stale/forwarded link, or one
   // for a different buyer entirely) reads as a plain "link not valid"
@@ -347,6 +432,81 @@
       button.classList.add('is-working');
       try {
         await api('/consent', { method: 'POST', body: JSON.stringify({ notice_version: version }) });
+        load();
+      } catch (err) {
+        errorEl.textContent = err.message;
+        errorEl.classList.remove('hidden');
+        button.disabled = false;
+        button.classList.remove('is-working');
+      }
+    });
+  }
+
+  // "Your contact details": the phone and email the developer holds. A change is
+  // a request, never an edit — it goes to the developer's owner or sales
+  // director, who confirms it with the buyer on the contact already on file.
+  function contactCard(account) {
+    var cc = account.contact_change || { state: 'none' };
+    var c = account.customer || {};
+    var current =
+      '<div class="flex-row justify-between gap-10"><span class="muted">Email</span><span>' + esc(c.email || 'Not on file') + '</span></div>' +
+      '<div class="flex-row justify-between gap-10"><span class="muted">Phone</span><span>' + esc(c.phone || 'Not on file') + '</span></div>';
+    var inner;
+    if (cc.state === 'pending') {
+      inner = '<div class="notice mb-2">You asked to change your ' + esc((cc.fields || []).join(' and ') || 'contact details') +
+        ' on ' + esc(fmtDate(cc.requested_at)) + '. Your developer will confirm it with you before it is applied.</div>';
+    } else {
+      inner =
+        (cc.state === 'approved'
+          ? '<div class="notice mb-2">Your last change was applied.</div>'
+          : cc.state === 'rejected'
+            ? '<div class="notice mb-2">Your last change was not applied' + (cc.reason ? ': ' + esc(cc.reason) : '.') + '</div>'
+            : '') +
+        '<button class="btn-quiet" type="button" id="btn-contact-ask">Request a change</button>' +
+        '<div class="hidden" id="contact-form">' +
+          '<p class="muted fs-13-5 lh-loose mb-2">Fill in only what has changed. Your developer will confirm with you, on the details they already have, before it is applied.</p>' +
+          '<div class="field"><label for="contact-email">New email</label>' +
+            '<input class="input" id="contact-email" type="email" inputmode="email" autocomplete="email" maxlength="254"></div>' +
+          '<div class="field"><label for="contact-phone">New phone number</label>' +
+            '<input class="input" id="contact-phone" type="tel" inputmode="tel" autocomplete="tel" maxlength="20"></div>' +
+          '<button class="btn" type="button" id="btn-contact-send">Send request</button> ' +
+          '<button class="btn-quiet" type="button" id="btn-contact-cancel">Cancel</button>' +
+        '</div>' +
+        '<p class="field-error hidden" id="contact-error" role="alert"></p>';
+    }
+    return '<div class="card mt-2" id="contact-card"><div class="card-body">' +
+      '<div class="stat-label">Your contact details</div>' +
+      '<div class="mt-8px mb-2">' + current + '</div>' + inner +
+    '</div></div>';
+  }
+
+  function wireContact() {
+    var ask = el('btn-contact-ask');
+    if (!ask) return;
+    ask.addEventListener('click', function () {
+      ask.classList.add('hidden');
+      el('contact-form').classList.remove('hidden');
+    });
+    el('btn-contact-cancel').addEventListener('click', function () {
+      el('contact-form').classList.add('hidden');
+      ask.classList.remove('hidden');
+    });
+    el('btn-contact-send').addEventListener('click', async function () {
+      var button = el('btn-contact-send');
+      var errorEl = el('contact-error');
+      errorEl.classList.add('hidden');
+      var email = (el('contact-email').value || '').trim();
+      var phone = (el('contact-phone').value || '').trim();
+      if (!email && !phone) {
+        errorEl.textContent = 'Enter a new email, a new phone number, or both.';
+        errorEl.classList.remove('hidden');
+        return;
+      }
+      button.disabled = true;
+      button.classList.add('is-working');
+      try {
+        await api('/contact-change', { method: 'POST', body: JSON.stringify({ email: email || undefined, phone: phone || undefined }) });
+        toast('Your request was sent.', 'ok');
         load();
       } catch (err) {
         errorEl.textContent = err.message;
@@ -515,6 +675,7 @@
     try {
       account = await api('/me');
     } catch (err) {
+      if (err.status === 401 && /expired|revoked/i.test(err.message)) return failWithLinkRequest(err.message);
       return fail(err.message);
     }
 
@@ -652,7 +813,7 @@
             '<div class="stat-label">' + (nextDue.property_type === 'rental' ? 'Next rent due' : 'Next payment') + '</div>' +
             '<div class="flex-row justify-between gap-14 align-end mt-8px">' +
               '<div><div class="mono fs-21">' + esc(nairaExact(nextDue.amount_due)) + '</div>' + fxLine(nextDue.amount_due) +
-                '<div class="page-sub">due <span class="nowrap">' + esc(fmtDate(nextDue.due_date)) + '</span>' +
+                '<div class="page-sub">due <span class="nowrap">' + esc(dueText(nextDue)) + '</span>' +
                   (nextDue.unit_number ? ' · Unit ' + esc(nextDue.unit_number) : '') + '</div></div>' +
               '<button class="btn brass" id="btn-pay" data-schedule="' + esc(nextDue.schedule_id) + '">Pay now</button>' +
             '</div>' +
@@ -760,11 +921,13 @@
           '</div>'
         : '') +
 
+      contactCard(account) +
       privacyCard(account);
 
     applyDynamicStyles(el('portal-view'));
     wire();
     wirePrivacy();
+    wireContact();
     if (account.reservations.length) loadMessages(account.reservations[0].id);
     if (activeProjectId) { loadCommunity(); loadReferralLeaderboard(); }
     if (justPaidSchedule) watchForConfirmation(account);
@@ -1050,6 +1213,52 @@
     '</div>';
   }
 
+  // Item 8 — the payment-pause request for one reservation, in whichever of its
+  // four states the server reports (r.hardship, portalService.js).
+  function hardshipBlock(r) {
+    var h = r.hardship || {};
+    var months = h.pause_months ? h.pause_months + (h.pause_months === 1 ? ' month' : ' months') : null;
+
+    if (h.status === 'pending') {
+      return '<div class="mt-2" data-hardship-status="pending">' +
+        '<div class="flex-row justify-between gap-10"><span>Payment pause request</span><span class="badge pending">pending review</span></div>' +
+        '<p class="page-sub mt-1">' + (months ? 'You asked for ' + esc(months) + '. ' : '') +
+          (h.requested_at ? 'Sent ' + esc(fmtDate(h.requested_at)) + '. ' : '') +
+          'Your developer is reviewing it, and you will hear back once it is decided.</p>' +
+      '</div>';
+    }
+    if (h.status === 'approved') {
+      return '<div class="mt-2" data-hardship-status="approved">' +
+        '<div class="flex-row justify-between gap-10"><span>Payment pause request</span><span class="badge approved">approved</span></div>' +
+        '<p class="page-sub mt-1">' + (months ? 'Your ' + esc(months) + ' pause was approved' : 'Your pause was approved') +
+          (h.reviewed_at ? ' on ' + esc(fmtDate(h.reviewed_at)) : '') +
+          '. Upcoming due dates have moved later in your plan. A pause can be used once per reservation.</p>' +
+      '</div>';
+    }
+    if (!h.can_request) return '';
+
+    return '<div class="mt-2">' +
+      (h.status === 'denied'
+        ? '<div class="flex-row justify-between gap-10"><span>Payment pause request</span><span class="badge denied">not approved</span></div>' +
+          '<p class="page-sub mt-1">Your last request' + (h.reviewed_at ? ' (decided ' + esc(fmtDate(h.reviewed_at)) + ')' : '') +
+            ' was not approved. You can send a new one if your situation has changed.</p>'
+        : '') +
+      '<button class="btn-quiet" data-hardship-toggle="' + esc(r.id) + '">Request payment pause</button>' +
+      '<div class="hidden mt-1" data-hardship-form="' + esc(r.id) + '">' +
+        '<div class="field"><label>Reason</label>' +
+          '<textarea class="input" data-hardship-reason="' + esc(r.id) + '" rows="3" ' +
+            'placeholder="Tell us briefly what has changed (at least 20 characters)"></textarea></div>' +
+        '<div class="field"><label>How many months do you need?</label>' +
+          '<select class="select" data-hardship-months="' + esc(r.id) + '">' +
+            '<option value="1">1 month</option><option value="2">2 months</option><option value="3">3 months</option>' +
+          '</select></div>' +
+        '<p class="page-sub">This pauses upcoming due dates — nothing owed is forgiven, it moves to later in your plan. ' +
+          'An owner or sales director reviews every request.</p>' +
+        '<button class="btn brass" data-hardship-submit="' + esc(r.id) + '">Submit request</button>' +
+      '</div>' +
+    '</div>';
+  }
+
   function reservationBlock(r) {
     var unit = r.re_units || {};
     var project = unit.re_projects || {};
@@ -1132,8 +1341,10 @@
                 '<span class="sched-main"><span class="mono">' + esc(nairaExact(row.amount_due)) + '</span>' +
                   '<span class="page-sub">' +
                     (row.status === 'paid'
-                      ? 'paid <span class="nowrap">' + esc(fmtDate(row.paid_at || row.due_date)) + '</span>'
-                      : 'due <span class="nowrap">' + esc(fmtDate(row.due_date)) + '</span>') +
+                      // A paid row says when it was PAID — never falls back to
+                      // the due date, which would be a bare date again.
+                      ? (row.paid_at ? 'paid <span class="nowrap">' + esc(fmtDate(row.paid_at)) + '</span>' : 'paid')
+                      : 'due <span class="nowrap">' + esc(dueText(row)) + '</span>') +
                   '</span></span>' +
                 // A row the buyer has just paid shows "confirming", not
                 // "pending" with a live Pay button beside it. That combination
@@ -1148,13 +1359,20 @@
                   // but a screen reader lists all of them with no context
                   // distinguishing one installment's button from another's.
                   ? '<button class="btn-quiet" data-schedule="' + esc(row.id) + '" aria-label="Pay installment ' +
-                    row.installment_number + ', ' + esc(nairaExact(row.amount_due)) + ', due ' + esc(fmtDate(row.due_date)) + '">Pay</button>'
+                    row.installment_number + ', ' + esc(nairaExact(row.amount_due)) + ', due ' + esc(dueText(row)) + '">Pay</button>'
                   : '') +
               '</div>';
             }).join('') + '</div>'
           : '<div class="page-sub mt-1">' +
               (rental ? 'No rent schedule set up yet.' : 'Outright purchase — no installment plan.') +
             '</div>') +
+
+        // Item 2 — the statement of account: the whole payment history and the
+        // current balance for this one reservation, built on demand. Only when
+        // there is a plan to state.
+        (schedule.length
+          ? '<div class="mt-1"><button class="btn-quiet" data-statement="' + esc(r.id) + '" data-unit="' + esc((r.re_units && r.re_units.unit_number) || '') + '">Download statement of account</button></div>'
+          : '') +
 
         // SECTION 7 — a fixed three-step vertical timeline (pending →
         // generated → sent → signed), always all three, whether or not a
@@ -1165,29 +1383,12 @@
             '<div class="legal-timeline mt-1">' + r.legal_documents.map(legalDocStep).join('') + '</div>'
           : '') +
 
-        // SECTION 4 — "once per reservation" (migrations/030): the button
-        // itself disappears once a request is pending or has ever been
-        // approved, rather than the page relying on a 400 from the server
-        // to explain why nothing happened.
-        (r.hardship && r.hardship.can_request
-          ? '<div class="mt-2">' +
-              '<button class="btn-quiet" data-hardship-toggle="' + esc(r.id) + '">Request payment pause</button>' +
-              '<div class="hidden mt-1" data-hardship-form="' + esc(r.id) + '">' +
-                '<div class="field"><label>Reason</label>' +
-                  '<textarea class="input" data-hardship-reason="' + esc(r.id) + '" rows="3" ' +
-                    'placeholder="Tell us briefly what has changed (at least 20 characters)"></textarea></div>' +
-                '<div class="field"><label>How many months do you need?</label>' +
-                  '<select class="select" data-hardship-months="' + esc(r.id) + '">' +
-                    '<option value="1">1 month</option><option value="2">2 months</option><option value="3">3 months</option>' +
-                  '</select></div>' +
-                '<p class="page-sub">This pauses upcoming due dates — nothing owed is forgiven, it moves to later in your plan. ' +
-                  'An owner or sales director reviews every request.</p>' +
-                '<button class="btn brass" data-hardship-submit="' + esc(r.id) + '">Submit request</button>' +
-              '</div>' +
-            '</div>'
-          : (r.hardship && r.hardship.status === 'pending'
-              ? '<p class="page-sub mt-2">Your payment pause request is pending review.</p>'
-              : '')) +
+        // SECTION 4 — "once per reservation" (migrations/030). Item 8: once a
+        // request exists the buyer sees WHERE IT STANDS (pending, approved, or
+        // not approved) and the button is gone for as long as it would be
+        // refused; a denied request is the only state that offers a fresh
+        // attempt, and says why the button is back.
+        hardshipBlock(r) +
 
         // SECTION 11 — the Handover tab, only once this reservation is
         // actually 'completed' — portalService.js never attaches
@@ -1294,6 +1495,34 @@
       });
     });
 
+    Array.prototype.forEach.call(document.querySelectorAll('[data-statement]'), function (button) {
+      button.addEventListener('click', async function () {
+        button.disabled = true;
+        button.classList.add('is-working');
+        try {
+          var blob = await apiBlob('/statement/' + button.dataset.statement);
+          var blobUrl = URL.createObjectURL(blob);
+          var a = document.createElement('a');
+          a.href = blobUrl;
+          // The same name the server would give it (Statement-<unit>-<date>.pdf);
+          // the page cannot read Content-Disposition across origins.
+          var unitPart = String(button.dataset.unit || 'reservation').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'reservation';
+          a.download = 'Statement-' + unitPart + '-' + new Date().toISOString().slice(0, 10) + '.pdf';
+          a.rel = 'noopener';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          // Revoked late: Safari reads the blob after the click returns.
+          setTimeout(function () { URL.revokeObjectURL(blobUrl); }, 30000);
+        } catch (err) {
+          toast(err.message, 'err');
+        } finally {
+          button.disabled = false;
+          button.classList.remove('is-working');
+        }
+      });
+    });
+
     Array.prototype.forEach.call(document.querySelectorAll('[data-hardship-toggle]'), function (button) {
       button.addEventListener('click', function () {
         var form = document.querySelector('[data-hardship-form="' + button.dataset.hardshipToggle + '"]');
@@ -1324,6 +1553,10 @@
           load();
         } catch (err) {
           toast(err.message, 'err');
+          // "already pending / already used" means the page is out of date (a
+          // second tab, a double tap): show the real status instead of leaving
+          // a form that can only be refused again.
+          if (err.status === 400 && /already/i.test(err.message)) { load(); return; }
           button.disabled = false;
           button.classList.remove('is-working');
         }

@@ -44,6 +44,7 @@ const approvals = require('./approvalService');
 const policy = require('./ndprPolicy');
 const { audit, auditSystem } = require('./auditService');
 const { removePrivateObjects } = require('./documentStorage');
+const contactChange = require('./contactChangeService');
 
 const MIGRATION_HINT = 'Erasure needs migration 100_ndpr_compliance.sql applied to this database.';
 const ANONYMISE_BATCH = 200;
@@ -300,6 +301,10 @@ async function execute(req, requestId) {
   let storage = { removed: 0, failed: [] };
 
   try {
+    // A phone number or email the buyer proposed from the portal and nobody has
+    // decided yet must not outlive their erasure (migrations/103).
+    await contactChange.discardPendingFor(req.orgId, customerId);
+
     const preview = await computePreview(req.orgId, customerId);
     mode = preview.mode;
     retentionUntilDate = preview.retention.until;

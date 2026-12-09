@@ -562,6 +562,20 @@ router.patch('/:id', requirePermission('customers.update'), async (req, res, nex
     const { data, error } = await query.select().maybeSingle();
     if (error) throw error;
     if (!data) return res.status(404).json({ error: 'Customer not found' });
+
+    // Who changed which of a buyer's details, and when — field NAMES only.
+    // Never the old or the new value, and no name in the summary: the audit log
+    // keeps every entry permanently (NDPR — CLAUDE.md), so a phone number or an
+    // email written here could never be taken back out of it.
+    const changed = Object.keys(updates);
+    audit(req, {
+      action: 'customer.updated',
+      entityType: 're_customers',
+      entityId: data.id,
+      summary: `Buyer #${String(data.id).slice(0, 8)} updated: ${changed.join(', ')}`,
+      metadata: { fields: changed },
+    });
+
     res.json(data);
   } catch (e) { next(e); }
 });

@@ -1,4 +1,5 @@
 const express = require('express');
+const rateLimit = require('express-rate-limit');
 const { isUpstreamUnavailable } = require('../middleware/errorHandler');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
@@ -12,7 +13,20 @@ const handover = require('../services/handoverService');
 const defaultRisk = require('../services/defaultRiskService');
 const jointSale = require('../services/jointSaleService');
 const projectTimeline = require('../services/projectTimelineService');
+const statements = require('../services/statementService');
+const clientErrors = require('../services/clientErrorService');
 const router = express.Router();
+
+// A statement is a headless-Chromium render — same reasoning, and same budget
+// shape, as documents.js's generateLimiter.
+const statementLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.userId || req.ip,
+  message: { error: 'Too many statement downloads. Wait a few minutes and try again.' },
+});
 
 // Documentation has reservations.read (permissions.js) — "which unit, which
 // installment, its status and date, no naira figure" — but this list route
@@ -515,6 +529,47 @@ router.patch('/:id/sales-rep', requirePermission('reservations.reassign'), async
 
 // What would a restructure look like? Nothing is written, so this is safe to
 // call while the rep is still on the phone agreeing the terms.
+// A buyer's statement of account for this reservation: the whole payment
+// history and the balance as it stands now, rebuilt from the live ledger (never
+// stored — statementService.js). It is made of naira figures, so it needs the
+// money-reading permission AND financial.view, which keeps Documentation out
+// even if payments.read were ever widened. A Sales Executive reaches only their
+// own reservations, through the two-step re_sales_reps lookup every own-records
+// filter here uses; anything not theirs reads as 404, not 403.
+router.get('/:id/statement', requirePermission('payments.read'), statementLimiter, async (req, res, next) => {
+  try {
+    if (!can(req, 'financial.view')) {
+      return res.status(403).json({ success: false, code: 'forbidden', error: 'Your role cannot view payment figures.' });
+    }
+    let salesRepIds = null;
+    if (isOwnRecordsOnly(req.orgRole)) {
+      const repIds = await salesRepIdsFor(req);
+      salesRepIds = repIds.length ? repIds : [MATCHES_NOTHING];
+    }
+    const result = await statements.generateStatement(req.orgId, req.params.id, { salesRepIds });
+    if (result.notFound) return res.status(404).json({ error: 'Reservation not found' });
+
+    audit(req, {
+      action: 'statement.downloaded',
+      entityType: 're_reservations',
+      entityId: req.params.id,
+      summary: 'Statement of account downloaded',
+    });
+
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${result.filename}"`,
+      'Cache-Control': 'no-store',
+    }).send(result.pdf);
+  } catch (e) {
+    if (e.code === 'STATEMENT_UNAVAILABLE') {
+      clientErrors.reportServerError({ req, err: e.cause || e, statusCode: 503 }).catch(() => {});
+      return res.status(503).json({ success: false, code: e.code, error: e.message });
+    }
+    next(e);
+  }
+});
+
 router.get('/:id/restructure', requirePermission('reservations.restructure'), async (req, res, next) => {
   try {
     const state = await assess(req.orgId, req.params.id);
