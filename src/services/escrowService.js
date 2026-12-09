@@ -27,6 +27,7 @@
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, salesRepIdsFor, isOwnRecordsOnly, MATCHES_NOTHING } = require('../middleware/rbac');
 const { audit } = require('./auditService');
+const { toKobo, toNaira } = require('../utils/money');
 const { uploadPrivateMedia, createSignedUrl } = require('./documentStorage');
 
 const DISCLAIMER = 'Archta records this information only. It does not hold or move these funds.';
@@ -486,6 +487,185 @@ async function documentDownloadUrl(req, holdingId, documentId) {
   return { download_url: await createSignedUrl(data.storage_path), file_name: data.file_name };
 }
 
+
+// ── What is "in escrow", for every total that counts collected money ───────────
+//
+// A holding says a custodian holds ₦X of a buyer's money. Whether that payment is
+// also in re_payments is the developer's bookkeeping, and the holding links to it
+// only optionally (payment_id) — never to an instalment. So the question "how much
+// of what we call collected is actually still with a custodian?" has a matched
+// part and an unmatched part, and this file is the only place that decides which.
+//
+// ASSUMPTION (flagged for the audit): EVERY release counts as accessible to the
+// developer. `recipient` is free text, so a release to someone other than the
+// developer — a regulator's fee, the buyer — still reduces what is "in escrow".
+// The held amount is therefore `amount_held − released_total` and nothing finer.
+// If that proves wrong, this is the one line to change (`outstandingKobo`).
+//
+// Matching, per holding, oldest first:
+//   1. payment_id set  → that payment only, capped at its amount (less what other
+//      holdings already took from it). A linked payment that is voided, deleted,
+//      a reallocation row or on another reservation matches nothing: the money is
+//      not recorded as collected, so there is nothing to deduct.
+//   2. payment_id null → live payments on the SAME reservation made in the month
+//      of received_on (Lagos), in paid_at order, until the holding is covered.
+//   Whatever is left is `unmatched` — shown as "In escrow (not matched to a
+//   recorded payment)", NEVER deducted from anything.
+//
+// Money here is integer kobo; callers convert at the edge. Pure: no database.
+const LAGOS_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit' });
+const lagosMonthOf = (value) => LAGOS_DAY.format(new Date(value)).slice(0, 7);
+
+const UNMATCHED_LABEL = 'In escrow (not matched to a recorded payment)';
+
+const outstandingKobo = (holding) =>
+  Math.max(0, toKobo(holding.amount_held) - toKobo(holding.released_total));
+
+// holdings: live rows { id, reservation_id, payment_id, amount_held, released_total, received_on }
+// payments: live (not voided) real cash { id, reservation_id, amount, paid_at } —
+//           reallocation rows must already be excluded (credit moved, not money).
+function allocateEscrow(holdings, payments) {
+  const byReservation = new Map();
+  for (const p of payments || []) {
+    if (!byReservation.has(p.reservation_id)) byReservation.set(p.reservation_id, []);
+    byReservation.get(p.reservation_id).push(p);
+  }
+  for (const list of byReservation.values()) {
+    list.sort((a, b) => String(a.paid_at).localeCompare(String(b.paid_at)) || String(a.id).localeCompare(String(b.id)));
+  }
+
+  const used = new Map(); // payment id → kobo already claimed by an earlier holding
+  const rows = [];
+  const ordered = [...(holdings || [])].sort((a, b) =>
+    String(a.received_on).localeCompare(String(b.received_on)) || String(a.id).localeCompare(String(b.id)));
+
+  for (const h of ordered) {
+    const total = outstandingKobo(h);
+    if (total <= 0) continue; // fully released: nothing is held any more
+    let left = total;
+    const matched = [];
+    const take = (p) => {
+      if (left <= 0) return;
+      const room = toKobo(p.amount) - (used.get(p.id) || 0);
+      const kobo = Math.min(left, room);
+      if (kobo <= 0) return;
+      used.set(p.id, (used.get(p.id) || 0) + kobo);
+      left -= kobo;
+      matched.push({ payment_id: p.id, month: lagosMonthOf(p.paid_at), kobo });
+    };
+
+    const candidates = byReservation.get(h.reservation_id) || [];
+    if (h.payment_id) {
+      const linked = candidates.find((p) => p.id === h.payment_id);
+      if (linked) take(linked);
+    } else {
+      const month = String(h.received_on).slice(0, 7);
+      for (const p of candidates) {
+        if (lagosMonthOf(p.paid_at) === month) take(p);
+      }
+    }
+    rows.push({ holding_id: h.id, reservation_id: h.reservation_id, outstanding_kobo: total, matched, unmatched_kobo: left });
+  }
+
+  const sumOf = (pick) => rows.reduce((n, r) => n + pick(r), 0);
+  return {
+    rows,
+    outstanding_kobo: sumOf((r) => r.outstanding_kobo),
+    unmatched_kobo: sumOf((r) => r.unmatched_kobo),
+    matched_kobo: sumOf((r) => r.outstanding_kobo - r.unmatched_kobo),
+  };
+}
+
+// Live holdings that still hold something, optionally narrowed to a project or to
+// a Sales Executive's reservations. `deleted_at is null` is asked for explicitly
+// (the live filter also applies): a soft-deleted holding is never in escrow.
+// A database without migration 096 has no such table — that is "nothing held".
+async function loadHeldHoldings(orgId, { projectId = null, repIds = null } = {}) {
+  let query = supabaseAdmin
+    .from('re_escrow_holdings')
+    .select('id, reservation_id, payment_id, amount_held, released_total, received_on, re_reservations!inner(sales_rep_id, re_units!inner(project_id))')
+    .eq('organization_id', orgId)
+    .is('deleted_at', null)
+    .in('status', ['held', 'partially_released']);
+  if (projectId) query = query.eq('re_reservations.re_units.project_id', projectId);
+  if (Array.isArray(repIds)) query = query.in('re_reservations.sales_rep_id', repIds.length ? repIds : [MATCHES_NOTHING]);
+  const { data, error } = await query;
+  if (error) {
+    if (error.code === '42P01' || error.code === 'PGRST205') return [];
+    throw error;
+  }
+  return (data || []).map(({ re_reservations: _drop, ...h }) => h);
+}
+
+const chunk = (list, size) => {
+  const out = [];
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+  return out;
+};
+
+// Live real-cash payments for a set of reservations, as allocateEscrow wants them.
+async function loadPaymentsForReservations(orgId, reservationIds) {
+  if (!reservationIds.length) return [];
+  const planToReservation = new Map();
+  for (const ids of chunk(reservationIds, 150)) {
+    const { data, error } = await supabaseAdmin
+      .from('re_installment_plans').select('id, reservation_id').eq('organization_id', orgId).in('reservation_id', ids);
+    if (error) throw error;
+    for (const p of data || []) planToReservation.set(p.id, p.reservation_id);
+  }
+  const scheduleToReservation = new Map();
+  for (const ids of chunk([...planToReservation.keys()], 150)) {
+    const { data, error } = await supabaseAdmin
+      .from('re_installment_schedule').select('id, plan_id').eq('organization_id', orgId).in('plan_id', ids);
+    if (error) throw error;
+    for (const s of data || []) scheduleToReservation.set(s.id, planToReservation.get(s.plan_id));
+  }
+  const payments = [];
+  for (const ids of chunk([...scheduleToReservation.keys()], 150)) {
+    const { data, error } = await supabaseAdmin
+      .from('re_payments')
+      .select('id, schedule_id, amount, paid_at, reallocated_from_payment_id')
+      .eq('organization_id', orgId).is('voided_at', null).in('schedule_id', ids);
+    if (error) throw error;
+    for (const p of data || []) {
+      if (p.reallocated_from_payment_id) continue; // moved credit, not money
+      payments.push({ id: p.id, reservation_id: scheduleToReservation.get(p.schedule_id), amount: p.amount, paid_at: p.paid_at });
+    }
+  }
+  return payments;
+}
+
+// The position a "collected" total should footnote. `month` is 'YYYY-MM' (Lagos);
+// pass it for a "this month" figure. Figures are naira. Never throws on a missing
+// migration, and a failure here must not take the figure it footnotes down with it
+// — callers treat a rejection as "no footnote".
+async function escrowPosition(orgId, { projectId = null, repIds = null, month = null } = {}) {
+  const holdings = await loadHeldHoldings(orgId, { projectId, repIds });
+  const empty = { in_escrow_total: 0, in_escrow_matched: 0, in_escrow_unmatched: 0, in_escrow_matched_in_month: 0, unmatched_label: UNMATCHED_LABEL };
+  if (!holdings.length) return empty;
+  const payments = await loadPaymentsForReservations(orgId, [...new Set(holdings.map((h) => h.reservation_id))]);
+  const alloc = allocateEscrow(holdings, payments);
+  const inMonth = month
+    ? alloc.rows.reduce((n, r) => n + r.matched.filter((m) => m.month === month).reduce((k, m) => k + m.kobo, 0), 0)
+    : 0;
+  return {
+    in_escrow_total: toNaira(alloc.outstanding_kobo),
+    in_escrow_matched: toNaira(alloc.matched_kobo),
+    in_escrow_unmatched: toNaira(alloc.unmatched_kobo),
+    in_escrow_matched_in_month: toNaira(inMonth),
+    unmatched_label: UNMATCHED_LABEL,
+  };
+}
+
+// For the callers that group by something else (per project in the group and
+// investor views): one load, then a position per reservation set.
+async function escrowAllocationFor(orgId, opts = {}) {
+  const holdings = await loadHeldHoldings(orgId, opts);
+  if (!holdings.length) return { rows: [], outstanding_kobo: 0, unmatched_kobo: 0, matched_kobo: 0 };
+  const payments = await loadPaymentsForReservations(orgId, [...new Set(holdings.map((h) => h.reservation_id))]);
+  return allocateEscrow(holdings, payments);
+}
+
 module.exports = {
   DISCLAIMER, CUSTODIAN_TYPES, STATUSES, DOC_KINDS,
   listHoldings, getHolding, summaryForReservations,
@@ -493,4 +673,7 @@ module.exports = {
   attachDocument, documentDownloadUrl,
   // pure, exported for tests
   redactHolding, totalsFor, translateDbError, parseAmount,
+  allocateEscrow, outstandingKobo, lagosMonthOf, UNMATCHED_LABEL,
+  // loaders for the "of which in escrow" lines and the forecast
+  loadHeldHoldings, escrowPosition, escrowAllocationFor,
 };

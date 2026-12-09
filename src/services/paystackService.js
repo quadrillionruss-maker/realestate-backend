@@ -348,14 +348,31 @@ function staffPaymentLinkFailure(err) {
 // about that forged body is otherwise distinguishable from a real one — the
 // signature really does verify, just against the wrong org's key for the
 // schedule the reference names.
-async function handleRealEstateCharge(event, verification = null) {
+// The settled-charge outcome the webhook route acts on. `owned` false means the
+// reference is not this product's (a co-hosted product carries on). Everything
+// else says what actually happened, so the route can run the receipt /
+// commission / notification / audit chain exactly once — only when `inserted`
+// — and can put the cases that DROP money on the floor in front of a human
+// instead of acknowledging them silently:
+//
+//   recorded         a new payment row was written by THIS call
+//   duplicate        the reference already had a row (a retry, or a concurrent
+//                    delivery that lost the race) — nothing was written
+//   unparseable      REINST- prefix, but no schedule id in it
+//   unknown_schedule the schedule does not exist, or is soft-deleted
+//   org_mismatch     a workspace's own key signed an event for another workspace
+//
+// Money is never refused for its size: Paystack has already settled it.
+const CHARGE_CURRENCY = 'NGN';
+
+async function settlePaystackCharge(event, verification = null) {
   const reference = event?.data?.reference;
-  if (!isRealEstateReference(reference)) return false;
+  if (!isRealEstateReference(reference)) return { owned: false, inserted: false, outcome: 'not_ours' };
 
   const parsed = parseInstallmentReference(reference);
   if (!parsed) {
     console.error('[re-paystack] REINST reference did not parse, ignoring:', reference);
-    return true; // ours by namespace — don't let billing logic touch it
+    return { owned: true, inserted: false, outcome: 'unparseable' }; // ours by namespace — don't let billing logic touch it
   }
 
   // Idempotency: Paystack retries until it gets a 200, so the same
@@ -364,14 +381,22 @@ async function handleRealEstateCharge(event, verification = null) {
   // this lookup is only a fast path to skip the extra work below, so a
   // genuine query failure here (as opposed to "no row found", which is not
   // an error) is logged and swallowed rather than thrown: the insert's own
-  // 23505 handling still catches a real duplicate either way.
+  // conflict handling still catches a real duplicate either way.
   const { data: existing, error: existingErr } = await supabaseAdmin
     .from('re_payments')
     .select('id')
     .eq('paystack_reference', reference)
     .maybeSingle();
   if (existingErr) console.warn('[re-paystack] duplicate-reference lookup failed, relying on the unique index instead:', existingErr.message);
-  if (existing) return true;
+  if (existing) {
+    // The row is there — but a previous delivery may have died between the
+    // insert and the schedule update (that attempt threw, Paystack retried).
+    // Re-applying is idempotent, so a retry heals a schedule left stale.
+    await applyPaymentsToSchedule(parsed.scheduleId).catch((err) => {
+      console.warn('[re-paystack] could not re-apply payments for an already-recorded reference:', err.message);
+    });
+    return { owned: true, inserted: false, outcome: 'duplicate', paymentId: existing.id };
+  }
 
   // Read the org from the schedule row rather than from webhook metadata:
   // metadata is caller-supplied and absent on transactions replayed from the
@@ -383,7 +408,7 @@ async function handleRealEstateCharge(event, verification = null) {
     .maybeSingle();
   if (!schedule) {
     console.error('[re-paystack] no installment for reference', reference);
-    return true;
+    return { owned: true, inserted: false, outcome: 'unknown_schedule' };
   }
 
   // A workspace-specific key matching is proof of exactly one thing: the
@@ -398,46 +423,133 @@ async function handleRealEstateCharge(event, verification = null) {
       '[re-paystack] webhook signature matched a different workspace\'s Paystack key than the one that owns this schedule — refusing:',
       reference
     );
-    return true; // ours by namespace — don't let billing logic touch it, and don't ask Paystack to retry
+    return { owned: true, inserted: false, outcome: 'org_mismatch' }; // ours by namespace — and don't ask Paystack to retry
   }
 
   // Paystack normally only ever collects exactly the outstanding amount
   // (initInstallmentPayment charges nothing else) — but a replayed or
-  // manually-edited dashboard transaction can still settle for more than is
-  // due. Computed the same way the manual path already does, so an
-  // overpaid card payment is exactly as visible as an overpaid bank
-  // transfer, not silently unaccounted for.
+  // manually-edited dashboard transaction can still settle for more or less
+  // than is due. Whatever it settled is recorded: the money has moved.
   const amountNaira = toNaira(event.data.amount);
-  const { data: priorPayments } = await supabaseAdmin
-    .from('re_payments').select('amount').eq('schedule_id', schedule.id).is('voided_at', null);
-  const priorKobo = (priorPayments || []).reduce((sum, p) => sum + toKobo(p.amount), 0);
-  const excessKobo = priorKobo + toKobo(amountNaira) - toKobo(schedule.amount_due);
-  const overpayment = excessKobo > 0 ? toNaira(excessKobo) : 0;
+
+  // A charge in another currency is still money, and is still recorded — but
+  // the schedule is in naira, so the figure cannot be trusted to mean what the
+  // schedule means. Flagged for a human (migrations/104 review_reason) and
+  // audited by the route; never converted, never refused. A missing currency
+  // is read as NGN (this product only ever initialises NGN charges).
+  const currency = String(event.data.currency || CHARGE_CURRENCY).toUpperCase();
+  const reviewReason = currency === CHARGE_CURRENCY
+    ? null
+    : `Paystack settled this charge in ${currency}, not ${CHARGE_CURRENCY}. The amount is recorded as received but is not a naira figure — check it against the bank and the schedule.`;
 
   // FEATURE — VAT compliance. Snapshotted at insert time — see
   // vatService.js's own header for why a live join to settings would be
   // wrong here.
   const vat = await applyVatToPayment(schedule.organization_id, amountNaira);
+  const paidAt = event.data.paid_at || new Date().toISOString();
 
-  const { error: insertErr } = await supabaseAdmin.from('re_payments').insert({
-    organization_id: schedule.organization_id,
-    schedule_id: schedule.id,
-    amount: amountNaira,
-    paystack_reference: reference,
-    method: 'paystack',
-    paid_at: event.data.paid_at || new Date().toISOString(),
-    overpayment,
-    vat_rate: vat.vat_rate,
-    vat_amount: vat.vat_amount,
-    vat_inclusive: vat.vat_inclusive,
+  // PAYMENT-RACE — the overpayment is computed and the row inserted as ONE
+  // database call (migrations/104), under the same per-reservation advisory
+  // lock as a manual payment (migrations/094), so a webhook and a manual record
+  // on one reservation serialise and each sees the other's row. `on conflict`
+  // on the reference makes a concurrent duplicate delivery a no-op that
+  // reports `inserted: false`.
+  let inserted;
+  let paymentId = null;
+  let overpayment = 0;
+
+  const { data: rpcData, error: rpcErr } = await supabaseAdmin.rpc('re_record_paystack_payment', {
+    p_org_id: schedule.organization_id,
+    p_schedule_id: schedule.id,
+    p_amount: amountNaira,
+    p_reference: reference,
+    p_paid_at: paidAt,
+    p_vat_rate: vat.vat_rate,
+    p_vat_amount: vat.vat_amount,
+    p_vat_inclusive: vat.vat_inclusive,
+    p_currency: currency,
+    p_review_reason: reviewReason,
   });
 
-  // 23505 = unique violation: a concurrent delivery won the race and already
-  // recorded this exact reference. That is success, not failure.
-  if (insertErr && insertErr.code !== '23505') throw insertErr;
+  if (rpcErr && isMissingFunction(rpcErr)) {
+    // A database that has not run 104 yet: the pre-104 path, so card payments
+    // keep settling through a deploy — but the overpayment is computed
+    // without the reservation lock until the migration is applied. The
+    // review flag cannot be stored (no column yet); the route's audit entry
+    // still carries it.
+    console.warn('[re-paystack] re_record_paystack_payment missing — apply migrations/104; recording without the reservation lock');
+    const { data: priorPayments } = await supabaseAdmin
+      .from('re_payments').select('amount').eq('schedule_id', schedule.id).is('voided_at', null);
+    const priorKobo = (priorPayments || []).reduce((sum, p) => sum + toKobo(p.amount), 0);
+    const excessKobo = priorKobo + toKobo(amountNaira) - toKobo(schedule.amount_due);
+    overpayment = excessKobo > 0 ? toNaira(excessKobo) : 0;
 
-  await applyPaymentsToSchedule(schedule.id);
-  return true;
+    const { data: row, error: insertErr } = await supabaseAdmin.from('re_payments').insert({
+      organization_id: schedule.organization_id,
+      schedule_id: schedule.id,
+      amount: amountNaira,
+      paystack_reference: reference,
+      method: 'paystack',
+      paid_at: paidAt,
+      overpayment,
+      vat_rate: vat.vat_rate,
+      vat_amount: vat.vat_amount,
+      vat_inclusive: vat.vat_inclusive,
+    }).select('id').maybeSingle();
+
+    // 23505 = unique violation: a concurrent delivery won the race and already
+    // recorded this exact reference. That is success, not failure — but it is
+    // NOT an insert by this call, so it must not run the side effects again.
+    if (insertErr && insertErr.code !== '23505') throw insertErr;
+    inserted = !insertErr;
+    paymentId = row?.id || null;
+    if (!paymentId) {
+      const { data: again } = await supabaseAdmin.from('re_payments').select('id').eq('paystack_reference', reference).maybeSingle();
+      paymentId = again?.id || null;
+    }
+  } else if (rpcErr) {
+    if (/INSTALLMENT_NOT_FOUND/.test(rpcErr.message || '')) {
+      console.error('[re-paystack] installment vanished before the payment could be recorded:', reference);
+      return { owned: true, inserted: false, outcome: 'unknown_schedule' };
+    }
+    throw rpcErr;
+  } else {
+    const result = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+    inserted = Boolean(result && result.inserted);
+    paymentId = result?.payment_id || null;
+    overpayment = Number(result?.overpayment || 0);
+  }
+
+  // The payment is recorded; bring the installment's status in line. A failure
+  // here must not make the route answer 500: Paystack would retry, the retry
+  // would find the row and (correctly) skip the receipt / commission chain,
+  // which would then never run for a real payment. The route reports it.
+  let scheduleUpdateFailed = false;
+  try {
+    await applyPaymentsToSchedule(schedule.id);
+  } catch (err) {
+    scheduleUpdateFailed = true;
+    console.error('[re-paystack] payment recorded but the installment status could not be updated:', err.message);
+  }
+
+  return {
+    owned: true,
+    inserted,
+    outcome: inserted ? 'recorded' : 'duplicate',
+    orgId: schedule.organization_id,
+    paymentId,
+    overpayment,
+    currency,
+    reviewReason: inserted ? reviewReason : null,
+    scheduleUpdateFailed,
+  };
+}
+
+// The boolean the rest of the codebase has always had: is this reference ours.
+// Kept so a caller that does not need the outcome is unchanged. routes/webhooks.js
+// uses settlePaystackCharge directly.
+async function handleRealEstateCharge(event, verification = null) {
+  return (await settlePaystackCharge(event, verification)).owned;
 }
 
 // ── Manual payment (bank transfer dominates Nigerian off-plan sales) ───────
@@ -871,6 +983,7 @@ async function voidDownstreamEffects(orgId, paymentId, scheduleId) {
 module.exports = {
   initInstallmentPayment,
   handleRealEstateCharge,
+  settlePaystackCharge,
   recordManualPayment,
   reallocateOverpayment,
   voidPayment,

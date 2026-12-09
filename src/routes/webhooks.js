@@ -28,8 +28,9 @@
 const express = require('express');
 const env = require('../config/env');
 const {
-  handleRealEstateCharge, verifyWebhookSignature, parseInstallmentReference,
+  settlePaystackCharge, verifyWebhookSignature, parseInstallmentReference,
 } = require('../services/paystackService');
+const clientErrors = require('../services/clientErrorService');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { onPaymentRecorded } = require('../services/paymentEvents');
 const { auditSystem } = require('../services/auditService');
@@ -47,6 +48,21 @@ const PERMANENT_PG_ERROR_CODES = new Set([
   '23502', // not_null_violation — a required field the event never carried
   '22P02', // invalid_text_representation — a value that doesn't even parse as its column's type
 ]);
+
+// Files a verified charge the deployment could not place (or could not fully
+// process) in the admin server-errors feed. The feed masks emails and long digit
+// runs, stores the matched route pattern and dedupes identical messages for ten
+// minutes, so a Paystack retry storm writes one row. The status is the one
+// actually answered — 200 — because the point is that a 200 is not a clean bill
+// of health. Fire-and-forget: the response has already gone.
+function reportDroppedCharge(req, what, orgId) {
+  const feedReq = { method: 'POST', baseUrl: req.baseUrl, route: req.route, orgId: orgId || null };
+  clientErrors.reportServerError({
+    req: feedReq,
+    err: new Error('Paystack webhook acknowledged with 200 but did not record ' + what + ' - needs a human'),
+    statusCode: 200,
+  }).catch(() => {});
+}
 
 router.post('/paystack', async (req, res) => {
   // express.raw leaves a Buffer here. If some other body parser got there
@@ -68,7 +84,7 @@ router.post('/paystack', async (req, res) => {
   // verifyWebhookSignature returns { verified, matchedOrgId }, not a bare
   // boolean — an object is always truthy in JS, so `!(await ...)` here would
   // silently stop rejecting anything at all. `.verified` is read explicitly,
-  // and the WHOLE object is carried forward to handleRealEstateCharge below,
+  // and the WHOLE object is carried forward to settlePaystackCharge below,
   // which needs `.matchedOrgId` to refuse a workspace-key-signed event that
   // names a different org's schedule (see that function's own comment).
   const verification = await verifyWebhookSignature(req.body, req.headers['x-paystack-signature']);
@@ -92,49 +108,26 @@ router.post('/paystack', async (req, res) => {
 
   const reference = event.data?.reference;
 
-  // handleRealEstateCharge returns a bare `true` both when it just inserted a
-  // brand-new payment row AND when the reference already existed (a Paystack
-  // retry of an event this endpoint already durably recorded) — the two
-  // cases are indistinguishable from its return value alone. Re-running the
-  // full post-payment chain below (receipt PDF, commission accrual, buyer
-  // email/SMS, audit entry) on a retry would re-send the receipt and write a
-  // duplicate audit row for money that was already accounted for once.
-  //
-  // Checked HERE, before calling it, rather than trusting anything about
-  // handleRealEstateCharge's own return shape — that function is owned by a
-  // different fix in this codebase and its signature is not this route's to
-  // assume. A plain existence check against re_payments is the same signal
-  // handleRealEstateCharge itself uses internally for its own idempotency
-  // fast path (see paystackService.js), so this mirrors, rather than
-  // duplicates, that logic.
-  let alreadyRecorded = false;
-  if (reference) {
-    const { data: existingPayment } = await supabaseAdmin
-      .from('re_payments')
-      .select('id')
-      .eq('paystack_reference', reference)
-      .maybeSingle();
-    alreadyRecorded = Boolean(existingPayment);
-  }
-
-  let owned;
+  // settlePaystackCharge says what actually happened — recorded by THIS call,
+  // a duplicate, or one of the cases that drop money on the floor — so the
+  // post-payment chain (receipt PDF, commission accrual, buyer email/SMS,
+  // audit entry) runs exactly once per real payment. It used to be decided by
+  // a pre-check here ("is there already a row?"), which two concurrent
+  // deliveries of one event both passed: neither row existed yet, so both ran
+  // the whole chain. `inserted` comes from the insert itself (migrations/104's
+  // `on conflict`, or the 23505 on the pre-104 path), so the loser knows.
+  let result;
   try {
-    // handleRealEstateCharge returns false for references this product does
-    // not own (shared endpoint) and true once the payment row is durably
-    // written — or throws on a genuine, transient write failure. The ack
-    // below happens only after this settles, on purpose: acking first and
-    // writing after (the previous design) meant a transient DB error here
+    // The ack below happens only after this settles, on purpose: acking first
+    // and writing after (the previous design) meant a transient DB error here
     // permanently lost a real payment, because Paystack never retries an
-    // event it already got a 200 for. Duplicate deliveries are already
-    // handled inside handleRealEstateCharge (23505 / existing-reference
-    // checks both resolve to `true`, not a throw), so retrying a slow-but-
-    // eventually-successful write is safe, not wasteful.
+    // event it already got a 200 for. Duplicate deliveries are handled inside
+    // (the row exists / the insert conflicts → `inserted: false`, not a
+    // throw), so retrying a slow-but-eventually-successful write is safe.
     //
-    // `verification` is passed through as the second argument so the
-    // cross-workspace org-binding check inside handleRealEstateCharge can
-    // actually run — omitting it defaults to no check at all (see that
-    // function's own comment on its `verification = null` default).
-    owned = await handleRealEstateCharge(event, verification);
+    // `verification` is passed through so the cross-workspace org-binding
+    // check inside can actually run — omitting it defaults to no check at all.
+    result = await settlePaystackCharge(event, verification);
   } catch (err) {
     // err.message only — a raw Postgres error's .detail/.hint frequently
     // quotes the offending row's actual values (a buyer's email, a phone
@@ -155,6 +148,7 @@ router.post('/paystack', async (req, res) => {
         '[webhook] PERMANENT failure (pg code %s) for reference %s — acknowledging to stop Paystack retries; this payment was NOT recorded and needs manual review. %s',
         err.code, reference, err.message
       );
+      let scheduleOrgId = null;
       try {
         const parsed = parseInstallmentReference(reference);
         const { data: scheduleOrg } = parsed
@@ -164,13 +158,14 @@ router.post('/paystack', async (req, res) => {
               .eq('id', parsed.scheduleId)
               .maybeSingle()
           : { data: null };
+        scheduleOrgId = scheduleOrg?.organization_id || null;
         // Only writeable if the org can actually be established — same
         // reasoning as the side-effect catch block below: an audit row with
         // no organization_id is noise in a table whose whole value is that
         // every row traces to a workspace.
-        if (scheduleOrg?.organization_id) {
+        if (scheduleOrgId) {
           await auditSystem({
-            orgId: scheduleOrg.organization_id,
+            orgId: scheduleOrgId,
             action: 'webhook.charge_failed_permanently',
             entityType: 're_payments',
             summary: `Paystack charge.success for ${reference} failed permanently (${err.code}) and was NOT recorded — needs manual review`,
@@ -180,6 +175,7 @@ router.post('/paystack', async (req, res) => {
       } catch (auditErr) {
         console.error('[webhook] could not even write the manual-review audit entry:', auditErr.message);
       }
+      reportDroppedCharge(req, 'a charge it could not record (rejected by the database)', scheduleOrgId);
       return res.status(200).json({ received: true });
     }
 
@@ -187,40 +183,68 @@ router.post('/paystack', async (req, res) => {
   }
 
   // The payment is durably in the database (or this reference genuinely is
-  // not ours) — safe to acknowledge now. Everything from here is best-effort
-  // side-effects around money that is already safely recorded: a failure in
-  // the receipt, the commission accrual or the buyer notification must never
-  // turn an already-recorded payment into a Paystack retry.
+  // not ours, or is one we deliberately cannot place) — safe to acknowledge
+  // now. Everything from here is best-effort side-effects around money that
+  // is already safely recorded: a failure in the receipt, the commission
+  // accrual or the buyer notification must never turn an already-recorded
+  // payment into a Paystack retry.
   res.status(200).json({ received: true });
-  if (!owned) return;
-  if (alreadyRecorded) {
-    // A retry of an event already durably recorded — acknowledged above, but
-    // the receipt/commission/notification/audit chain must run exactly once
-    // per real payment, not once per delivery attempt.
-    console.info('[webhook] charge.success for', reference, 'was already recorded — skipping side effects on this retry');
+  if (!result.owned) return;
+
+  // A verified charge.success that names an installment this deployment cannot
+  // place. It is acknowledged — retrying never helps, Paystack would hammer us
+  // for hours — but acknowledged is not the same as silent: the buyer paid
+  // somebody, and the only other trace is a log line. The admin server-errors
+  // feed is where an operator looks. The message is a fixed sentence per
+  // reason (never the reference: it embeds a schedule id), so the feed's own
+  // masking and ten-minute dedupe apply as for any other 5xx entry.
+  if (result.outcome === 'unparseable') {
+    reportDroppedCharge(req, 'a charge whose reference carries no installment id', null);
+    return;
+  }
+  if (result.outcome === 'unknown_schedule') {
+    reportDroppedCharge(req, 'a charge for an installment that does not exist or has been deleted', null);
+    return;
+  }
+  if (result.outcome === 'org_mismatch') {
+    reportDroppedCharge(req, 'a charge signed with one workspace\'s Paystack key for another workspace\'s installment', null);
+    return;
+  }
+
+  if (!result.inserted) {
+    // A retry of an event already durably recorded, or a concurrent delivery
+    // that lost the race — acknowledged above, but the receipt / commission /
+    // notification / audit chain must run exactly once per real payment, not
+    // once per delivery attempt.
+    console.info('[webhook] charge.success for', reference, 'was already recorded — skipping side effects on this delivery');
     return;
   }
 
   try {
-    // The handler inserts the payment row; find it so the same post-payment
-    // work runs as for a manually recorded transfer — receipt, commission,
-    // notification, audit. Before this, a card payment produced none of it.
-    const { data: payment } = await supabaseAdmin
-      .from('re_payments')
-      .select('id, organization_id, overpayment')
-      .eq('paystack_reference', reference)
-      .maybeSingle();
-
-    if (!payment) {
-      console.warn('[webhook] charge.success settled nothing for', reference);
-      return;
+    // A charge settled in a currency other than NGN is recorded — the money
+    // is real — and flagged for review on the row (migrations/104). The audit
+    // entry is the trail a person actually reads.
+    if (result.reviewReason) {
+      await auditSystem({
+        orgId: result.orgId,
+        action: 'webhook.charge_needs_review',
+        entityType: 're_payments',
+        entityId: result.paymentId,
+        summary: `Paystack settled a charge in ${result.currency}, not NGN — recorded as received and flagged for review`,
+        metadata: { reference, currency: result.currency, payment_id: result.paymentId },
+      });
+    }
+    if (result.scheduleUpdateFailed) {
+      reportDroppedCharge(req, 'a recorded payment whose installment status could not be updated', result.orgId);
     }
 
+    // The same post-payment work as for a manually recorded transfer —
+    // receipt, commission, notification, audit.
     await onPaymentRecorded({
-      orgId: payment.organization_id,
-      paymentId: payment.id,
+      orgId: result.orgId,
+      paymentId: result.paymentId,
       source: 'paystack',
-      overpayment: payment.overpayment,
+      overpayment: result.overpayment,
     });
   } catch (err) {
     // The response has already gone, so there is nowhere to surface this but

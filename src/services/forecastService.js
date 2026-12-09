@@ -31,6 +31,7 @@ const { HIGH_RISK_THRESHOLD } = require('./defaultRiskService');
 const { STAGES } = require('./escalationService');
 const { toKobo, toNaira } = require('../utils/money');
 const { fetchAllPages } = require('./simpleImportService');
+const escrow = require('./escrowService');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
@@ -736,6 +737,10 @@ function newAcc(r) {
     cancelled: r.status === 'cancelled',
     scheduled: zeros(),
     actual: zeros(),
+    // Collected cash that is still held by a custodian, by the month it was paid
+    // (escrowService.allocateEscrow). Subtracted from EXPECTED, never from actual.
+    escrow: zeros(),
+    escrow_kobo: { outstanding: 0, matched: 0, unmatched: 0 },
     exp: { base: zeros(), best: zeros(), worst: zeros() },
     rec: { base: zeros(), best: zeros(), worst: zeros() },
     late: zeros(),
@@ -984,6 +989,30 @@ function buildRevenueModel(input, { now = new Date() } = {}) {
     owner.actual[gi(o)] += toKobo(p.amount);
   }
 
+  // ── Funds held in escrow ───────────────────────────────────────────────
+  // A payment the developer has recorded but a custodian still holds is not cash
+  // the business can commit. It stays in `actual` (it was paid) and in the
+  // buyer's own figures; it comes OUT of what we call expected until released.
+  // Overdue and scheduled are untouched on purpose: the buyer owes the
+  // instalment either way. See escrowService.allocateEscrow for the matching
+  // rules, and for the assumption that every release counts as accessible.
+  const escrowPayments = payments
+    .filter((p) => !p.reallocated_from_payment_id && scheduleOwner.has(p.schedule_id))
+    .map((p) => ({ id: p.id, reservation_id: scheduleOwner.get(p.schedule_id).reservation_id, amount: p.amount, paid_at: p.paid_at }));
+  const escrowAlloc = escrow.allocateEscrow(input.escrow || [], escrowPayments);
+  for (const row of escrowAlloc.rows) {
+    const acc = accByReservation.get(row.reservation_id);
+    if (!acc) continue;
+    acc.escrow_kobo.outstanding += row.outstanding_kobo;
+    acc.escrow_kobo.unmatched += row.unmatched_kobo;
+    acc.escrow_kobo.matched += row.outstanding_kobo - row.unmatched_kobo;
+    for (const m of row.matched) {
+      const o = monthOffset(`${m.month}-01`, today);
+      if (o < -HIST_MONTHS || o > 0) continue; // outside the window `actual` covers
+      acc.escrow[gi(o)] += m.kobo;
+    }
+  }
+
   const names = {
     projects: new Map((input.projects || []).map((p) => [p.id, p.name])),
     reps: new Map((input.reps || []).map((r) => [r.id, r.name])),
@@ -1021,7 +1050,8 @@ const sumRange = (arr, from, to) => { let n = 0; for (let o = from; o < to; o +=
 
 function sumAccs(list) {
   const out = {
-    scheduled: zeros(), actual: zeros(), late: zeros(),
+    scheduled: zeros(), actual: zeros(), escrow: zeros(), late: zeros(),
+    escrow_kobo: { outstanding: 0, matched: 0, unmatched: 0 },
     exp: { base: zeros(), best: zeros(), worst: zeros() },
     rec: { base: zeros(), best: zeros(), worst: zeros() },
     overdue: { kobo: 0, rows: [] },
@@ -1029,6 +1059,10 @@ function sumAccs(list) {
   for (const a of list) {
     addInto(out.scheduled, a.scheduled);
     addInto(out.actual, a.actual);
+    addInto(out.escrow, a.escrow);
+    out.escrow_kobo.outstanding += a.escrow_kobo.outstanding;
+    out.escrow_kobo.matched += a.escrow_kobo.matched;
+    out.escrow_kobo.unmatched += a.escrow_kobo.unmatched;
     addInto(out.late, a.late);
     for (const s of SCENARIOS) { addInto(out.exp[s], a.exp[s]); addInto(out.rec[s], a.rec[s]); }
     out.overdue.kobo += a.overdue.kobo;
@@ -1040,17 +1074,21 @@ function sumAccs(list) {
 // Expected for a month INCLUDES the cash already collected in it (month 0
 // only — later months have none), so "expected" and "actual" are the same
 // quantity at two moments rather than two different things.
-const expectedKobo = (sum, scenario, o) => sum.exp[scenario][gi(o)] + (o === 0 ? sum.actual[gi(0)] : 0);
+// The cash already collected, NET of what a custodian still holds: held funds are
+// not expected collections until they are released.
+const collectedNetOfEscrow = (sum) => sum.actual[gi(0)] - sum.escrow[gi(0)];
+const expectedKobo = (sum, scenario, o) => sum.exp[scenario][gi(o)] + (o === 0 ? collectedNetOfEscrow(sum) : 0);
 
 function horizonTotals(sum, horizon) {
   const out = {
     scheduled: sumRange(sum.scheduled, 0, horizon),
     expected: {}, projected_recovery: {},
     actual_to_date: sum.actual[gi(0)],
+    in_escrow_this_month: sum.escrow[gi(0)],
     overdue_exposure: sum.overdue.kobo,
   };
   for (const s of SCENARIOS) {
-    out.expected[s] = sumRange(sum.exp[s], 0, horizon) + sum.actual[gi(0)];
+    out.expected[s] = sumRange(sum.exp[s], 0, horizon) + collectedNetOfEscrow(sum);
     out.projected_recovery[s] = sumRange(sum.rec[s], 0, horizon);
   }
   return out;
@@ -1061,6 +1099,7 @@ const nairaTotals = (t) => ({
   expected: Object.fromEntries(SCENARIOS.map((s) => [s, toNaira(t.expected[s])])),
   projected_recovery: Object.fromEntries(SCENARIOS.map((s) => [s, toNaira(t.projected_recovery[s])])),
   actual_to_date: toNaira(t.actual_to_date),
+  in_escrow_this_month: toNaira(t.in_escrow_this_month),
   overdue_exposure: toNaira(t.overdue_exposure),
 });
 
@@ -1108,12 +1147,14 @@ function assembleRevenueForecast(model, opts = {}) {
       scheduled: toNaira(sum.scheduled[gi(o)]),
       actual: o <= 0 ? toNaira(sum.actual[gi(o)]) : null,
       actual_is_partial: o === 0,
+      // Of `actual`, the part a custodian still holds (shown, never added to expected).
+      in_escrow: o <= 0 ? toNaira(sum.escrow[gi(o)]) : null,
       expected: null, projected_recovery: null, expected_parts: null,
     };
     if (o >= 0) {
       record.expected = Object.fromEntries(SCENARIOS.map((s) => [s, toNaira(expectedKobo(sum, s, o))]));
       record.projected_recovery = Object.fromEntries(SCENARIOS.map((s) => [s, toNaira(sum.rec[s][gi(o)])]));
-      const carry = o === 0 ? sum.actual[gi(0)] : 0;
+      const carry = o === 0 ? collectedNetOfEscrow(sum) : 0;
       record.expected_parts = {
         collected_to_date: toNaira(carry),
         on_schedule: toNaira(sum.exp.base[gi(o)] - sum.late[gi(o)] - sum.rec.base[gi(o)]),
@@ -1251,7 +1292,21 @@ function assembleRevenueForecast(model, opts = {}) {
       projected_recovery: toNaira(totals.projected_recovery.base),
     },
     breakdown: { projects: byProject, reps: byRep, buyers: byBuyer },
+    // Money a custodian still holds, shown beside the forecast and never inside it.
+    // `matched` came out of this month's collected figure; `unmatched` is held
+    // money we cannot tie to a recorded payment, so it is displayed and not deducted.
+    in_escrow: inEscrowFigures(sum),
     outflows,
+  };
+}
+
+function inEscrowFigures(sum) {
+  return {
+    total: toNaira(sum.escrow_kobo.outstanding),
+    matched_to_recorded_payments: toNaira(sum.escrow_kobo.matched),
+    deducted_from_expected_this_month: toNaira(sum.escrow[gi(0)]),
+    unmatched: toNaira(sum.escrow_kobo.unmatched),
+    unmatched_label: escrow.UNMATCHED_LABEL,
   };
 }
 
@@ -1263,7 +1318,7 @@ function assembleRevenueSummary(model, opts = {}) {
   const hasReservations = scoped.some((a) => !a.cancelled);
   const sum = sumAccs(scoped);
   const b = monthBounds(model.today, 0);
-  const collected = sum.actual[gi(0)];
+  const collected = collectedNetOfEscrow(sum);
   const remaining = sum.exp.base[gi(0)];
   return {
     has_reservations: hasReservations,
@@ -1274,8 +1329,10 @@ function assembleRevenueSummary(model, opts = {}) {
     period_end: b.end,
     period_label: b.label,
     expected: toNaira(collected + remaining),
+    // Net of anything a custodian still holds (shown as in_escrow, below).
     collected_so_far: toNaira(collected),
     remaining: toNaira(remaining),
+    in_escrow: inEscrowFigures(sum),
   };
 }
 
@@ -1296,6 +1353,8 @@ function buildSnapshotRows(model, orgId, { generatedAt = new Date() } = {}) {
       recovery_mult: RECOVERY_MULT, min_buyers: MIN_BUYERS_FOR_MODEL, min_months: MIN_MONTHS_PER_BUYER,
     },
     expected_includes_actual_to_date: true,
+    // Cash a custodian still holds is not in `expected` (escrowService.allocateEscrow).
+    expected_excludes_held_escrow: true,
   };
   for (const [projectId, list] of groupBy(model.accs, (a) => a.project_id)) {
     const sum = sumAccs(list);
@@ -1427,7 +1486,7 @@ function normalizeReservation(r) {
 
 async function loadRevenueInputs(orgId, { now = new Date() } = {}) {
   const outcomeCutoff = new Date(now.getTime() - OUTCOME_LOOKBACK_DAYS * 86_400_000).toISOString();
-  const [projectsRes, repsRes, reservations, customers, payments, outcomes] = await Promise.all([
+  const [projectsRes, repsRes, reservations, customers, payments, heldHoldings, outcomes] = await Promise.all([
     supabaseAdmin.from('re_projects').select('id, name').eq('organization_id', orgId),
     supabaseAdmin.from('re_sales_reps').select('id, users(full_name, email)').eq('organization_id', orgId),
     fetchAllPages((from, to) => supabaseAdmin
@@ -1447,6 +1506,9 @@ async function loadRevenueInputs(orgId, { now = new Date() } = {}) {
     fetchAllPages((from, to) => supabaseAdmin
       .from('re_payments').select('id, schedule_id, amount, paid_at, reallocated_from_payment_id')
       .eq('organization_id', orgId).is('voided_at', null).order('id').range(from, to)),
+    // Funds a custodian still holds (migrations/096). Without that migration the
+    // table does not exist, which reads as "nothing held".
+    escrow.loadHeldHoldings(orgId),
     fetchAllPages((from, to) => supabaseAdmin
       .from('re_action_outcomes').select('customer_id, outcome_type, outcome_recorded_at')
       .eq('organization_id', orgId)
@@ -1462,6 +1524,7 @@ async function loadRevenueInputs(orgId, { now = new Date() } = {}) {
     reservations: reservations.map(normalizeReservation).filter((r) => r.project_id),
     customers,
     payments,
+    escrow: heldHoldings,
     outcomes,
   };
 }
@@ -1577,7 +1640,9 @@ async function getRevenueForecastAccuracy(orgId, { projectId = null, fresh = fal
     });
   }));
 
-  const actualByPeriod = new Map(periods.map((p) => [p.start, toNaira(sum.actual[gi(p.offset)])]));
+  // Net of money still held by a custodian: the forecast no longer counts it, so
+  // the actual it is judged against must not either.
+  const actualByPeriod = new Map(periods.map((p) => [p.start, toNaira(sum.actual[gi(p.offset)] - sum.escrow[gi(p.offset)])]));
   return {
     as_of: today,
     methodology_version: METHODOLOGY_VERSION,

@@ -6,6 +6,7 @@
 // result — nothing about what a developer sees changed.
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosToday } = require('./overdueService');
+const escrow = require('./escrowService');
 
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
 const sum = (rows, key) => rows.reduce((total, row) => total + Number(row[key] || 0), 0);
@@ -19,6 +20,9 @@ const emptyTotals = () => ({
   units_total: 0, units_sold: 0, units_reserved: 0, units_available: 0,
   gross_development_value: 0, contracted_value: 0, collected_total: 0,
   collected_this_month: 0, receivables_outstanding: 0, receivables_overdue: 0,
+  // Footnotes to the collected figures, never part of them (escrowService).
+  collected_total_in_escrow: 0, collected_this_month_in_escrow: 0,
+  in_escrow_total: 0, in_escrow_unmatched: 0,
 });
 
 // projectId is optional — omit it for the whole org's book, same as before.
@@ -118,7 +122,19 @@ async function getInvestorReport(orgId, projectId = null, { from = null, to = nu
 
   const monthStart = today.slice(0, 8) + '01';
 
-  const rows = (projects || []).map((project) => {
+  // "Of which in escrow" — what a custodian still holds, footnoting the collected
+  // figures without changing them. Over a from/to window the all-time matched
+  // figures would not describe the window, so only the current held stock is
+  // given then. A project whose position cannot be read gets no footnote.
+  const windowed = Boolean(from || to);
+  const positions = await Promise.all((projects || []).map((project) =>
+    escrow.escrowPosition(orgId, { projectId: project.id, month: monthStart.slice(0, 7) }).catch((err) => {
+      console.warn('[investor-report] could not read escrow position:', err.message);
+      return null;
+    })));
+
+  const rows = (projects || []).map((project, index) => {
+    const position = positions[index];
     const projectUnits = (units || []).filter((u) => u.project_id === project.id);
     const projectReservations = (reservations || [])
       .filter((r) => r.re_units?.project_id === project.id);
@@ -163,6 +179,10 @@ async function getInvestorReport(orgId, projectId = null, { from = null, to = nu
       collected_this_month: round2(
         sum(projectPayments.filter((p) => (p.paid_at || '').slice(0, 10) >= monthStart), 'amount')
       ),
+      collected_total_in_escrow: position && !windowed ? position.in_escrow_matched : 0,
+      collected_this_month_in_escrow: position && !windowed ? position.in_escrow_matched_in_month : 0,
+      in_escrow_total: position ? position.in_escrow_total : 0,
+      in_escrow_unmatched: position ? position.in_escrow_unmatched : 0,
       receivables_outstanding: round2(scheduledRemaining),
       receivables_overdue: round2(overdueAmount),
       collection_rate: contracted > 0 ? Math.round((collected / contracted) * 100) : 0,
@@ -206,6 +226,10 @@ async function getInvestorReport(orgId, projectId = null, { from = null, to = nu
       collected_this_month: round2(totals.collected_this_month + row.collected_this_month),
       receivables_outstanding: round2(totals.receivables_outstanding + row.receivables_outstanding),
       receivables_overdue: round2(totals.receivables_overdue + row.receivables_overdue),
+      collected_total_in_escrow: round2(totals.collected_total_in_escrow + row.collected_total_in_escrow),
+      collected_this_month_in_escrow: round2(totals.collected_this_month_in_escrow + row.collected_this_month_in_escrow),
+      in_escrow_total: round2(totals.in_escrow_total + row.in_escrow_total),
+      in_escrow_unmatched: round2(totals.in_escrow_unmatched + row.in_escrow_unmatched),
     }), emptyTotals()),
     revenue_by_sale_type: revenueBySaleType,
     vat_summary: vatSummary,

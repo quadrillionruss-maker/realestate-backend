@@ -34,6 +34,7 @@ const { auditSystem } = require('./auditService');
 // restructured plan's raw total_amount (which is only the remaining
 // BALANCE — see that file's own header).
 const { contractValue } = require('./restructureService');
+const escrow = require('./escrowService');
 
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
 
@@ -321,8 +322,25 @@ async function leaderboard(orgId, { from = null, to = null, projectId = null } =
     commissions = data || [];
   }
 
+  // "Of which in escrow", per rep: what a custodian still holds on this rep's
+  // reservations, footnoting total_collected without changing it. Unreadable →
+  // no footnote; it must not take the leaderboard down.
+  const heldByReservation = new Map();
+  try {
+    const alloc = await escrow.escrowAllocationFor(orgId, {});
+    for (const row of alloc.rows) {
+      const entry = heldByReservation.get(row.reservation_id) || { matched: 0, total: 0 };
+      entry.matched += row.outstanding_kobo - row.unmatched_kobo;
+      entry.total += row.outstanding_kobo;
+      heldByReservation.set(row.reservation_id, entry);
+    }
+  } catch (err) {
+    console.warn('[leaderboard] could not read escrow position:', err.message);
+  }
+
   const rows = (reps.data || []).map((rep) => {
     const mine = reservations.filter((r) => r.sales_rep_id === rep.id);
+    const heldKobo = mine.reduce((n, r) => n + (heldByReservation.get(r.id)?.matched || 0), 0);
 
     let portfolioValue = 0;
     let collected = 0;
@@ -364,6 +382,8 @@ async function leaderboard(orgId, { from = null, to = null, projectId = null } =
       deals_closed: mine.length,
       total_contracted: round2(portfolioValue),
       total_collected: round2(collected),
+      // Footnote to total_collected, never part of it (escrowService).
+      of_which_in_escrow: round2(heldKobo / 100),
       collection_rate: portfolioValue > 0 ? Math.round((collected / portfolioValue) * 100) : 0,
       default_rate: dueEvents > 0 ? Math.round((overdueEvents / dueEvents) * 100) : 0,
       commission_earned: round2(earned),

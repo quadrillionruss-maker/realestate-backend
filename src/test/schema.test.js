@@ -47,7 +47,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -95,7 +95,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -4053,6 +4053,135 @@ function check(name, cond, detail) {
 
     const [{ n: ledger103 }] = await q(`select count(*)::int as n from schema_migrations where filename = '103_portal_contact_change.sql'`);
     check('103: applied three times, it is registered in the migrations ledger exactly once', ledger103 === 1, String(ledger103));
+  }
+
+  // ── re_record_paystack_payment (migrations/104) — the webhook's insert under
+  // the SAME per-reservation lock as re_record_manual_payment. The lock needs
+  // two concurrent connections, which PGlite does not have (`npm run e2e:race`
+  // does); what PGlite proves is everything the function decides: that it never
+  // refuses for size, computes the overpayment from the other door's committed
+  // rows, reports insert-or-conflict, flags a non-NGN charge, and is grantable
+  // to service_role alone. ──────────────────────────────────────────────────
+  {
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const payCols = await colsOf('re_payments');
+    check('104: re_payments has provider_currency and review_reason',
+      payCols.includes('provider_currency') && payCols.includes('review_reason'), payCols.join(', '));
+
+    const [{ id: pkProject }] = await q(`insert into re_projects (organization_id, name) values ($1,'Hook Estate') returning id`, [userId]);
+    const [{ id: pkUnit }] = await q(
+      `insert into re_units (organization_id, project_id, unit_number, list_price) values ($1,$2,'HOOK-1',900000) returning id`, [userId, pkProject]);
+    const [{ id: pkCustomer }] = await q(`insert into re_customers (organization_id, full_name) values ($1,'Hook Buyer') returning id`, [userId]);
+    const [{ id: pkRes }] = await q(
+      `insert into re_reservations (organization_id, unit_id, customer_id) values ($1,$2,$3) returning id`, [userId, pkUnit, pkCustomer]);
+    const [{ id: pkPlan }] = await q(
+      `insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date)
+       values ($1,$2,900000,2,'2026-01-01') returning id`, [userId, pkRes]);
+    const pkRows = await q(
+      `insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due, status)
+       values ($1,$2,1,'2026-01-01',500000,'pending'), ($1,$2,2,'2026-02-01',400000,'pending')
+       returning id, installment_number`, [userId, pkPlan]);
+    const sA = pkRows.find((r) => r.installment_number === 1).id;
+    const sB = pkRows.find((r) => r.installment_number === 2).id;
+
+    const hook = async (sched, amount, reference, { currency = 'NGN', reason = null, org = userId } = {}) => {
+      const [row] = await q(
+        `select re_record_paystack_payment($1,$2,$3,$4,'2026-12-01T09:00:00Z',null,null,null,$5,$6) as r`,
+        [org, sched, amount, reference, currency, reason]);
+      return row.r;
+    };
+    const manual = (sched, amount) => q(
+      `select * from re_record_manual_payment($1,$2,$3,'bank_transfer',null,null,null,null,null,null)`, [userId, sched, amount]);
+
+    const first = await hook(sA, 500000, 'REINST-hook-0001');
+    check('104: a charge is inserted and the function says so', first.inserted === true && Number(first.overpayment) === 0, JSON.stringify(first));
+    const [stored] = await q(`select * from re_payments where id = $1`, [first.payment_id]);
+    check('104: the row is a paystack payment with its reference, amount and paid_at',
+      stored.method === 'paystack' && stored.paystack_reference === 'REINST-hook-0001' && Number(stored.amount) === 500000
+      && new Date(stored.paid_at).toISOString() === '2026-12-01T09:00:00.000Z' && stored.review_reason === null, JSON.stringify(stored));
+
+    const again = await hook(sA, 500000, 'REINST-hook-0001');
+    const [{ n: sameRef }] = await q(`select count(*)::int as n from re_payments where paystack_reference = 'REINST-hook-0001'`);
+    check('104: the same reference again inserts nothing and returns the original payment',
+      again.inserted === false && again.payment_id === first.payment_id && sameRef === 1, JSON.stringify(again));
+
+    const direct = await errorOf(() => q(
+      `insert into re_payments (organization_id, schedule_id, amount, method, paystack_reference) values ($1,$2,1,'paystack','REINST-hook-0001')`, [userId, sA]));
+    check('104: the unique index still refuses the same reference written any other way', direct && direct.code === '23505', direct?.message);
+
+    // ₦2,000,000 against ₦400,000 due and a plan balance of ₦400,000: a manual
+    // record is refused; a settled charge never is.
+    const refused = await errorOf(() => manual(sB, 2000000));
+    check('104: (control) a manual payment of that size IS refused', refused && /BALANCE_EXCEEDED/.test(refused.message), refused?.message);
+    const big = await hook(sB, 2000000, 'REINST-hook-0002');
+    check('104: a charge above the plan balance is recorded, with its overpayment — never refused',
+      big.inserted === true && Number(big.overpayment) === 1600000, JSON.stringify(big));
+
+    // A webhook and a manual payment on one installment: each sees the other.
+    const [{ id: raceUnit }] = await q(
+      `insert into re_units (organization_id, project_id, unit_number, list_price) values ($1,$2,'HOOK-2',900000) returning id`, [userId, pkProject]);
+    const [{ id: raceRes }] = await q(
+      `insert into re_reservations (organization_id, unit_id, customer_id) values ($1,$2,$3) returning id`, [userId, raceUnit, pkCustomer]);
+    const [{ id: racePlan }] = await q(
+      `insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date)
+       values ($1,$2,900000,2,'2026-01-01') returning id`, [userId, raceRes]);
+    const raceRows = await q(
+      `insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due, status)
+       values ($1,$2,1,'2026-01-01',500000,'pending'), ($1,$2,2,'2026-02-01',400000,'pending')
+       returning id, installment_number`, [userId, racePlan]);
+    const r1 = raceRows.find((r) => r.installment_number === 1).id;
+    const explainedOn = async (sched, due) => {
+      const [t] = await q(
+        `select coalesce(sum(round(amount*100)),0)::bigint as paid, coalesce(sum(round(overpayment*100)),0)::bigint as over
+           from re_payments where schedule_id = $1 and voided_at is null and deleted_at is null`, [sched]);
+      return { paid: Number(t.paid), over: Number(t.over), expected: Math.max(0, Number(t.paid) - due * 100) };
+    };
+    const r2 = raceRows.find((r) => r.installment_number === 2).id;
+    const beforeManual = await hook(r2, 400000, 'REINST-hook-0004');
+    const [back] = await manual(r2, 150000); // #1 still owes ₦500,000, so the plan balance admits it
+    const e2 = await explainedOn(r2, 400000);
+    check('104: a manual payment landing after a charge sees it — the overpayment lands on the manual row, fully explained',
+      Number(beforeManual.overpayment) === 0 && Number(back.overpayment) === 150000 && e2.over === e2.expected, JSON.stringify({ beforeManual, back, e2 }));
+
+    await manual(r1, 300000);
+    const afterManual = await hook(r1, 500000, 'REINST-hook-0003');
+    const e1 = await explainedOn(r1, 500000);
+    check('104: a charge landing after a manual payment sees it — overpayment ₦300,000, fully explained',
+      Number(afterManual.overpayment) === 300000 && e1.over === e1.expected && e1.over === 30000000, JSON.stringify({ afterManual, e1 }));
+
+    // Currency.
+    const usd = await hook(sA, 100, 'REINST-hook-0005', { currency: 'USD', reason: 'Settled in USD, not NGN' });
+    const [usdRow] = await q(`select provider_currency, review_reason from re_payments where id = $1`, [usd.payment_id]);
+    check('104: a non-NGN charge is recorded and carries its currency and review reason',
+      usd.inserted === true && usdRow.provider_currency === 'USD' && usdRow.review_reason === 'Settled in USD, not NGN', JSON.stringify(usdRow));
+    const [{ n: flagged }] = await q(`select count(*)::int as n from re_payments where review_reason is not null and organization_id = $1`, [userId]);
+    check('104: only that one payment is flagged for review', flagged === 1, String(flagged));
+
+    const zero = await errorOf(() => hook(sA, 0, 'REINST-hook-0006'));
+    check('104: a zero amount raises a check violation (permanent for the webhook route: 200, not a retry storm)',
+      zero && zero.code === '23514' && /AMOUNT_NOT_POSITIVE/.test(zero.message), zero?.message);
+    const noRef = await errorOf(() => hook(sA, 1, ''));
+    check('104: a blank reference is refused the same way', noRef && noRef.code === '23514', noRef?.message);
+    const unknown = await errorOf(() => hook('00000000-0000-0000-0000-000000000000', 1, 'REINST-hook-0007'));
+    check('104: an unknown installment raises INSTALLMENT_NOT_FOUND', unknown && /INSTALLMENT_NOT_FOUND/.test(unknown.message) && unknown.code === 'P0002', unknown?.message);
+    const otherOrg = await errorOf(() => hook(sA, 1, 'REINST-hook-0008', { org: '11111111-1111-4111-8111-111111111111' }));
+    check('104: another workspace\u2019s installment is invisible to it', otherOrg && /INSTALLMENT_NOT_FOUND/.test(otherOrg.message), otherOrg?.message);
+    await q(`update re_installment_schedule set deleted_at = now() where id = $1`, [r2]);
+    const deletedSched = await errorOf(() => hook(r2, 1, 'REINST-hook-0009'));
+    check('104: a soft-deleted installment cannot take a payment', deletedSched && /INSTALLMENT_NOT_FOUND/.test(deletedSched.message), deletedSched?.message);
+    const [{ n: leftovers }] = await q(`select count(*)::int as n from re_payments where paystack_reference in ('REINST-hook-0006','REINST-hook-0007','REINST-hook-0008','REINST-hook-0009')`);
+    check('104: every refusal wrote nothing', leftovers === 0, String(leftovers));
+
+    const sigPk = 'public.re_record_paystack_payment(uuid, uuid, numeric, text, timestamptz, numeric, numeric, boolean, text, text)';
+    const [pkGrants] = await q(
+      `select has_function_privilege('service_role', $1, 'execute') as svc,
+              has_function_privilege('anon', $1, 'execute') as anon,
+              has_function_privilege('authenticated', $1, 'execute') as auth`, [sigPk]);
+    check('104: service_role can execute re_record_paystack_payment; anon and authenticated cannot',
+      pkGrants.svc && !pkGrants.anon && !pkGrants.auth, JSON.stringify(pkGrants));
+
+    const [{ n: ledger104 }] = await q(`select count(*)::int as n from schema_migrations where filename = '104_paystack_payment_lock.sql'`);
+    check('104: applied repeatedly, it is registered in the migrations ledger exactly once', ledger104 === 1, String(ledger104));
   }
 
   // ── Embed hints that name a constraint ──────────────────────────────────

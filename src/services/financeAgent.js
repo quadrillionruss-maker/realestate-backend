@@ -49,7 +49,9 @@ function buildInvestorReportHtml(report, branding) {
     .replace(/{{PERIOD}}/g, escapeHtml(report.period_end || lagosToday()))
     .replace(/{{TOTAL_GDV}}/g, escapeHtml(naira(report.totals.gross_development_value)))
     .replace(/{{TOTAL_CONTRACTED}}/g, escapeHtml(naira(report.totals.contracted_value)))
-    .replace(/{{TOTAL_COLLECTED}}/g, escapeHtml(naira(report.totals.collected_total)))
+    // The collected figure is unchanged; what a custodian still holds is footnoted.
+    .replace(/{{TOTAL_COLLECTED}}/g, escapeHtml(naira(report.totals.collected_total)
+      + (report.totals.collected_total_in_escrow > 0 ? ` (of which ${naira(report.totals.collected_total_in_escrow)} is held in escrow)` : '')))
     .replace(/{{TOTAL_OVERDUE}}/g, escapeHtml(naira(report.totals.receivables_overdue)))
     .replace(/{{ROWS_BLOCK}}/g, rows || '<tr><td colspan="6">No projects on record.</td></tr>')
     // AUDIT FIX (N2) — timeZone pinned to Africa/Lagos, not the server's own

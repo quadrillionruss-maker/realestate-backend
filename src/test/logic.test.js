@@ -1408,13 +1408,28 @@ test('refuses to parse a malformed reference rather than guessing', () => {
 //
 // supabaseAdmin.from is a plain reassignable property, so it can be swapped
 // per-table for the duration of one test and restored after.
+// A database that has not run migrations/104: the rpc is missing, so the webhook
+// takes its pre-104 path (the one these tests were written against). Pass
+// tables.__rpc to stand a function in instead.
+function fakeInsertResult(error = null) {
+  const data = error ? null : { id: 'pay-new' };
+  const result = Promise.resolve({ data, error });
+  result.select = () => ({ maybeSingle: async () => ({ data, error }) });
+  return result;
+}
+
 function withFakePaystackTables(tables, fn) {
   const original = supabaseAdmin.from;
+  // supabaseAdmin inherits rpc from supabaseRaw (orgContext.js), so the stub goes on
+  // the raw client — assigning it on supabaseAdmin would shadow every later suite's own.
+  const { supabaseRaw } = require('../middleware/orgContext');
+  const originalRpc = supabaseRaw.rpc;
   supabaseAdmin.from = (table) => {
     if (Object.prototype.hasOwnProperty.call(tables, table)) return tables[table]();
     throw new Error(`unexpected table in test stub: ${table}`);
   };
-  return fn().finally(() => { supabaseAdmin.from = original; });
+  supabaseRaw.rpc = tables.__rpc || (async () => ({ data: null, error: { code: 'PGRST202', message: 'function not found' } }));
+  return fn().finally(() => { supabaseAdmin.from = original; supabaseRaw.rpc = originalRpc; });
 }
 
 // A minimal chainable query builder: every non-terminal call returns itself,
@@ -1473,7 +1488,7 @@ async function runPaystackWebhookOrgTests() {
         // Duplicate-reference fast-path check: nothing recorded yet.
         re_payments: () => ({
           ...fakeQuery({ data: null }),
-          insert: () => { insertCalled = true; return Promise.resolve({ error: null }); },
+          insert: () => { insertCalled = true; return fakeInsertResult(); },
         }),
         // The schedule genuinely belongs to org-a.
         re_installment_schedule: () => fakeQuery({ data: { id: scheduleId, organization_id: 'org-a', amount_due: 100000 } }),
@@ -1496,7 +1511,7 @@ async function runPaystackWebhookOrgTests() {
       {
         re_payments: () => ({
           ...fakeQuery({ data: null }),
-          insert: () => { insertCalled = true; return Promise.resolve({ error: null }); },
+          insert: () => { insertCalled = true; return fakeInsertResult(); },
         }),
         re_installment_schedule: () => fakeQuery({ data: { id: scheduleId, organization_id: 'org-a', amount_due: 100000 } }),
       },
@@ -1516,7 +1531,7 @@ async function runPaystackWebhookOrgTests() {
       {
         re_payments: () => ({
           ...fakeQuery({ data: null }),
-          insert: () => { insertCalled = true; return Promise.resolve({ error: null }); },
+          insert: () => { insertCalled = true; return fakeInsertResult(); },
         }),
         re_installment_schedule: () => fakeQuery({ data: { id: scheduleId, organization_id: 'org-a', amount_due: 100000 } }),
       },
@@ -1541,7 +1556,7 @@ async function runPaystackWebhookOrgTests() {
       {
         re_payments: () => ({
           ...fakeQuery({ data: null }),
-          insert: () => { insertCalled = true; return Promise.resolve({ error: null }); },
+          insert: () => { insertCalled = true; return fakeInsertResult(); },
         }),
         re_installment_schedule: () => fakeQuery({ data: { id: scheduleId, organization_id: 'org-a', amount_due: 100000 } }),
       },
@@ -7327,7 +7342,7 @@ async function runPortalGapsTests() {
     assert.strictEqual(f.balance_kobo, f.contract_kobo - f.paid_kobo);
   });
 
-  test('it agrees with the buyer portal: same contract, same total paid, same balance', async () => {
+  await testAsync('it agrees with the buyer portal: same contract, same total paid, same balance', async () => {
     const data = statementData();
     const f = statementService.computeStatement(data, { now });
     const account = await withFakeTables({
@@ -7419,7 +7434,7 @@ async function runPortalGapsTests() {
   });
 
   test('the service worker was bumped for this frontend change', () => {
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v11';/);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v12';/);
   });
 }
 
@@ -8008,6 +8023,766 @@ async function runPortalGapsBatchTwoTests() {
   });
 }
 
+// ── Escrow-held funds and the forecast ────────────────────────────────────
+// Held money is shown separately ("In escrow") and is not an expected collection
+// until released. Overdue, the statement and the portal are untouched.
+async function runEscrowForecastTests() {
+  section('Escrow-held funds — excluded from expected, shown separately, never double-counted');
+  const nodeFs = require('fs');
+  const Module = require('module');
+  const fc = require('../services/forecastService');
+  const escrow = require('../services/escrowService');
+  const { supabaseAdmin } = require('../middleware/orgContext');
+  const NOW = new Date('2026-12-09T10:00:00Z');
+  const M = 1_000_000;
+
+  // One buyer, schedule-only mode (no model data), so every number is exact:
+  //   s0  ₦1,000,000 due 4 Dec, PAID 4 Dec   → this month's collected cash
+  //   s1  ₦1,000,000 due 20 Dec, pending     → expected this month, in full
+  //   s2  ₦1,000,000 due 20 Jan, pending
+  //   sx  ₦250,000   due 1 Nov, overdue      → the overdue stock
+  const book = (holdings = [], { payments } = {}) => ({
+    reservations: [{
+      id: 'r1', status: 'confirmed', customer_id: 'c1', sales_rep_id: 'rep-1', project_id: 'pA',
+      default_risk_score: null, escalation_stage: 'none',
+      plans: [{ id: 'pl1', status: 'active', schedule: [
+        { id: 's0', due_date: '2026-12-04', amount_due: M, status: 'paid', paid_at: '2026-12-04T09:00:00Z' },
+        { id: 's1', due_date: '2026-12-20', amount_due: M, status: 'pending', paid_at: null },
+        { id: 's2', due_date: '2027-01-20', amount_due: M, status: 'pending', paid_at: null },
+        { id: 'sx', due_date: '2026-11-01', amount_due: 250000, status: 'overdue', paid_at: null },
+      ] }],
+    }],
+    payments: payments || [{ id: 'pay1', schedule_id: 's0', amount: M, paid_at: '2026-12-04T09:00:00Z', reallocated_from_payment_id: null }],
+    outcomes: [],
+    customers: [{ id: 'c1', full_name: 'Buyer One', credit_score: 100, promise_reliability_score: null }],
+    projects: [{ id: 'pA', name: 'Alpha' }],
+    reps: [{ id: 'rep-1', name: 'Rep One' }],
+    escrow: holdings,
+  });
+  const holding = (over = {}) => ({
+    id: 'h1', reservation_id: 'r1', payment_id: null, amount_held: 400000, released_total: 0, received_on: '2026-12-04', ...over,
+  });
+  const run = (holdings, opts) => fc.assembleRevenueForecast(fc.buildRevenueModel(book(holdings, opts), { now: NOW }), { horizon: 3 });
+  const dec = (r) => r.months.find((m) => m.label === 'Dec 2026');
+  const baseline = run([]);
+
+  test('with nothing held the figures are exactly what they were: expected = collected + the instalment still to come', () => {
+    assert.strictEqual(dec(baseline).actual, M);
+    assert.strictEqual(dec(baseline).expected.base, 2 * M);
+    assert.strictEqual(baseline.in_escrow.total, 0);
+  });
+
+  // The assertion every mutation below is judged by.
+  function assertHeldFundsExcluded(result) {
+    assert.strictEqual(dec(result).actual, M, 'collected cash is a fact and does not change');
+    assert.strictEqual(dec(result).in_escrow, 400000, 'the held part is shown');
+    assert.strictEqual(dec(result).expected.base, 2 * M - 400000, 'but it is NOT an expected collection');
+    assert.strictEqual(dec(result).expected_parts.collected_to_date, M - 400000);
+    assert.strictEqual(result.totals.expected.base, baseline.totals.expected.base - 400000);
+  }
+
+  test('payment_id match: the linked payment is held, so expected drops by exactly the held amount', () => {
+    assertHeldFundsExcluded(run([holding({ payment_id: 'pay1' })]));
+  });
+
+  test('payment_id match is capped at the payment: ₦1.5m held against a ₦1m payment deducts ₦1m and leaves ₦0.5m unmatched', () => {
+    const r = run([holding({ payment_id: 'pay1', amount_held: 1_500_000 })]);
+    assert.strictEqual(dec(r).in_escrow, M);
+    assert.strictEqual(dec(r).expected.base, M, 'collected net of the held ₦1m, plus the ₦1m instalment still to come');
+    assert.strictEqual(r.in_escrow.total, 1_500_000);
+    assert.strictEqual(r.in_escrow.unmatched, 500000);
+    assert.strictEqual(r.in_escrow.unmatched_label, 'In escrow (not matched to a recorded payment)');
+  });
+
+  test('month match: with no payment_id, a payment on the same reservation in the received_on month is matched', () => {
+    assertHeldFundsExcluded(run([holding({ payment_id: null, received_on: '2026-12-15' })]));
+  });
+
+  test('month match is by month and by reservation: another month, or another reservation, matches nothing', () => {
+    const otherMonth = run([holding({ payment_id: null, received_on: '2026-11-10' })]);
+    assert.strictEqual(dec(otherMonth).expected.base, 2 * M);
+    assert.strictEqual(otherMonth.in_escrow.unmatched, 400000);
+    const otherReservation = run([holding({ payment_id: null, reservation_id: 'r-elsewhere' })]);
+    assert.strictEqual(dec(otherReservation).expected.base, 2 * M);
+  });
+
+  test('the unmatched remainder is displayed and NEVER deducted from anything', () => {
+    const r = run([holding({ payment_id: null, received_on: '2026-09-01' })]);
+    assert.strictEqual(dec(r).expected.base, dec(baseline).expected.base);
+    assert.strictEqual(r.totals.expected.base, baseline.totals.expected.base);
+    assert.strictEqual(dec(r).in_escrow, 0);
+    assert.strictEqual(r.in_escrow.total, 400000);
+    assert.strictEqual(r.in_escrow.unmatched, 400000);
+    assert.strictEqual(r.in_escrow.deducted_from_expected_this_month, 0);
+  });
+
+  test('a linked payment that is voided (not in the live payments) matches nothing — no fallback to another payment', () => {
+    const r = run([holding({ payment_id: 'pay-voided' })]);
+    assert.strictEqual(dec(r).expected.base, 2 * M);
+    assert.strictEqual(r.in_escrow.unmatched, 400000);
+  });
+
+  test('releases count as accessible: a partial release shrinks what is held, a full one removes the holding', () => {
+    assert.strictEqual(escrow.outstandingKobo({ amount_held: 1_000_000, released_total: 400000 }), 60_000_000);
+    const partial = run([holding({ payment_id: 'pay1', amount_held: 1_000_000, released_total: 600000 })]);
+    assert.strictEqual(dec(partial).in_escrow, 400000);
+    const full = run([holding({ payment_id: 'pay1', amount_held: 1_000_000, released_total: 1_000_000 })]);
+    assert.strictEqual(dec(full).in_escrow, 0);
+    assert.strictEqual(dec(full).expected.base, 2 * M);
+  });
+
+  test('a VOIDED release puts the money back in escrow (released_total is derived without it)', () => {
+    // The database derives released_total from live, non-voided releases only (migrations/096,
+    // asserted in the schema suite); here, the same holding before and after a void.
+    const releasedOnly = run([holding({ payment_id: 'pay1', amount_held: 400000, released_total: 400000 })]);
+    assert.strictEqual(dec(releasedOnly).expected.base, 2 * M);
+    const afterVoid = run([holding({ payment_id: 'pay1', amount_held: 400000, released_total: 0 })]);
+    assertHeldFundsExcluded(afterVoid);
+  });
+
+  test('two holdings cannot claim the same money twice: they share the payment\'s cap', () => {
+    const r = run([
+      holding({ id: 'h1', payment_id: 'pay1', amount_held: 700000, received_on: '2026-12-01' }),
+      holding({ id: 'h2', payment_id: 'pay1', amount_held: 700000, received_on: '2026-12-02' }),
+    ]);
+    assert.strictEqual(dec(r).in_escrow, M, 'never more than the ₦1m paid');
+    assert.strictEqual(r.in_escrow.unmatched, 400000);
+  });
+
+  test('overdue and scheduled are untouched by held funds — the buyer owes the instalment either way', () => {
+    const r = run([holding({ payment_id: 'pay1' })]);
+    assert.strictEqual(r.overdue.total, baseline.overdue.total);
+    assert.strictEqual(r.overdue.total, 250000);
+    assert.strictEqual(dec(r).scheduled, dec(baseline).scheduled);
+    assert.deepStrictEqual(r.months.map((m) => m.scheduled), baseline.months.map((m) => m.scheduled));
+  });
+
+  test('later months are not touched (no collected cash in them to subtract from)', () => {
+    const r = run([holding({ payment_id: 'pay1' })]);
+    const jan = r.months.find((m) => m.label === 'Jan 2027');
+    assert.strictEqual(jan.expected.base, baseline.months.find((m) => m.label === 'Jan 2027').expected.base);
+  });
+
+  test('the dashboard card is net of held funds and carries the in_escrow figures', () => {
+    const summary = fc.assembleRevenueSummary(fc.buildRevenueModel(book([holding({ payment_id: 'pay1' })]), { now: NOW }));
+    assert.strictEqual(summary.collected_so_far, M - 400000);
+    assert.strictEqual(summary.expected, 2 * M - 400000);
+    assert.strictEqual(summary.in_escrow.deducted_from_expected_this_month, 400000);
+  });
+
+  test('the accuracy view judges a past month against collections net of what is still held', () => {
+    const src = nodeFs.readFileSync(require.resolve('../services/forecastService'), 'utf8');
+    assert.ok(/sum\.actual\[gi\(p\.offset\)\] - sum\.escrow\[gi\(p\.offset\)\]/.test(src));
+  });
+
+  // ── The mutation check ──────────────────────────────────────────────────
+  // Re-compiles forecastService with the exclusion removed and proves the very
+  // same assertions FAIL — so a change that counts held funds in expected again
+  // cannot pass this suite.
+  function compileMutant(replaceFrom, replaceTo) {
+    const file = require.resolve('../services/forecastService');
+    const original = nodeFs.readFileSync(file, 'utf8');
+    assert.strictEqual(original.split(replaceFrom).length - 1, 1, `mutation target must exist exactly once: ${replaceFrom}`);
+    const m = new Module(file, module);
+    m.filename = file;
+    m.paths = Module._nodeModulePaths(require('path').dirname(file));
+    m._compile(original.replace(replaceFrom, replaceTo), file);
+    return m.exports;
+  }
+  const runWith = (mod) => mod.assembleRevenueForecast(
+    mod.buildRevenueModel(book([holding({ payment_id: 'pay1' })]), { now: NOW }), { horizon: 3 });
+
+  test('MUTATION: counting held funds as collected again makes the suite fail', () => {
+    const mutant = compileMutant('const collectedNetOfEscrow = (sum) => sum.actual[gi(0)] - sum.escrow[gi(0)];',
+      'const collectedNetOfEscrow = (sum) => sum.actual[gi(0)];');
+    assert.throws(() => assertHeldFundsExcluded(runWith(mutant)), /expected|assert/i, 'the mutant must be caught');
+    assertHeldFundsExcluded(runWith(fc)); // and the real code passes the same check
+  });
+
+  test('MUTATION: dropping the allocation (nothing ever matched) makes the suite fail', () => {
+    const mutant = compileMutant('escrow.allocateEscrow(input.escrow || [], escrowPayments)', 'escrow.allocateEscrow([], escrowPayments)');
+    assert.throws(() => assertHeldFundsExcluded(runWith(mutant)), /assert|expected/i);
+  });
+
+  test('MUTATION: ignoring the cap lets one payment be deducted twice — caught', () => {
+    const real = escrow.allocateEscrow;
+    // The real allocator never exceeds a payment; a mutant that did would break this.
+    const result = real([
+      { id: 'a', reservation_id: 'r', payment_id: 'p', amount_held: 900, released_total: 0, received_on: '2026-12-01' },
+      { id: 'b', reservation_id: 'r', payment_id: 'p', amount_held: 900, released_total: 0, received_on: '2026-12-02' },
+    ], [{ id: 'p', reservation_id: 'r', amount: 1000, paid_at: '2026-12-04T09:00:00Z' }]);
+    assert.strictEqual(result.matched_kobo, 100_000, 'matched can never exceed the ₦1,000 paid');
+  });
+
+  // ── Loader: soft-deleted holdings, released holdings, a missing table ───
+  function stubHoldings(rows, { missingTable = false } = {}) {
+    const original = supabaseAdmin.from;
+    supabaseAdmin.from = (table) => {
+      let result = rows;
+      const filters = [];
+      const builder = {
+        select: () => builder,
+        eq: (c, v) => { filters.push((r) => r[c] === v); return builder; },
+        is: (c, v) => { filters.push((r) => (r[c] ?? null) === v); return builder; },
+        in: (c, v) => { if (!c.includes('.')) filters.push((r) => v.includes(r[c])); return builder; },
+        then: (resolve, reject) => Promise.resolve(
+          missingTable ? { data: null, error: { code: '42P01', message: 'no table' } }
+            : { data: table === 're_escrow_holdings' ? result.filter((r) => filters.every((f) => f(r))) : [], error: null }
+        ).then(resolve, reject),
+      };
+      return builder;
+    };
+    return () => { supabaseAdmin.from = original; };
+  }
+  const row = (over) => ({ id: 'h', organization_id: 'org-1', reservation_id: 'r1', payment_id: null, amount_held: 100, released_total: 0, received_on: '2026-12-01', status: 'held', deleted_at: null, re_reservations: { sales_rep_id: null, re_units: { project_id: 'pA' } }, ...over });
+
+  await testAsync('a soft-deleted holding is never in escrow (the loader asks for deleted_at is null)', async () => {
+    const restore = stubHoldings([row({ id: 'live' }), row({ id: 'gone', deleted_at: '2026-12-01T00:00:00Z' })]);
+    try {
+      const held = await escrow.loadHeldHoldings('org-1');
+      assert.deepStrictEqual(held.map((h) => h.id), ['live']);
+    } finally { restore(); }
+  });
+
+  await testAsync('a fully released holding is not loaded; a partially released one is', async () => {
+    const restore = stubHoldings([row({ id: 'a', status: 'held' }), row({ id: 'b', status: 'partially_released' }), row({ id: 'c', status: 'released' })]);
+    try {
+      assert.deepStrictEqual((await escrow.loadHeldHoldings('org-1')).map((h) => h.id).sort(), ['a', 'b']);
+    } finally { restore(); }
+  });
+
+  await testAsync('a database without migration 096 reads as "nothing held", not an error', async () => {
+    const restore = stubHoldings([], { missingTable: true });
+    try {
+      assert.deepStrictEqual(await escrow.loadHeldHoldings('org-1'), []);
+      const position = await escrow.escrowPosition('org-1', { month: '2026-12' });
+      assert.strictEqual(position.in_escrow_total, 0);
+    } finally { restore(); }
+  });
+
+  // ── Where the footnote appears — and where the figure itself stays put ──
+  test('every collected total that now carries an "of which in escrow" line still computes the same figure', () => {
+    const read = (f) => nodeFs.readFileSync(require('path').join(__dirname, '..', f), 'utf8');
+    const dashboard = read('routes/dashboard.js');
+    assert.ok(/collected_this_month: sum\(paymentRows, 'amount'\)/.test(dashboard), 'dashboard figure unchanged');
+    assert.ok(/escrow: escrowFootnote/.test(dashboard) && /escrowService\.escrowPosition\(/.test(dashboard));
+    const group = read('services/groupService.js');
+    assert.ok(/collected_total: round2\(collected\)/.test(group) && /collected_total_in_escrow/.test(group));
+    const investor = read('services/investorReportService.js');
+    assert.ok(/collected_total: round2\(collected\)/.test(investor) && /collected_total_in_escrow/.test(investor));
+    const leaderboard = read('services/commissionService.js');
+    assert.ok(/total_collected: round2\(collected\)/.test(leaderboard) && /of_which_in_escrow/.test(leaderboard));
+    assert.ok(/this_month_of_which_in_escrow/.test(read('services/aiAssistantService.js')));
+  });
+
+  test('overdue, the statement and the portal never read escrow', () => {
+    const read = (f) => nodeFs.readFileSync(require('path').join(__dirname, '..', f), 'utf8').replace(/\/\/.*$/gm, '');
+    for (const file of ['services/overdueService.js', 'services/statementService.js', 'services/portalService.js']) {
+      assert.ok(!/escrow/i.test(read(file)), `${file} must not mention escrow`);
+    }
+  });
+
+  test('the investor report prints the footnote beside, not instead of, the collected figure', () => {
+    const { buildInvestorReportHtml } = require('../services/financeAgent');
+    const html = buildInvestorReportHtml({
+      period_end: '2026-12-09',
+      projects: [],
+      totals: { gross_development_value: 1, contracted_value: 1, collected_total: 5_000_000, collected_total_in_escrow: 400000, receivables_overdue: 0 },
+    }, { company_name: 'Co' });
+    assert.ok(html.includes('₦5,000,000'), 'the collected figure is unchanged');
+    assert.ok(/of which ₦400,000 is held in escrow/.test(html));
+    const none = buildInvestorReportHtml({ period_end: '2026-12-09', projects: [], totals: { gross_development_value: 1, contracted_value: 1, collected_total: 5_000_000, collected_total_in_escrow: 0, receivables_overdue: 0 } }, { company_name: 'Co' });
+    assert.ok(!/held in escrow/.test(none), 'no footnote when nothing is held');
+  });
+}
+
+// ── The Paystack webhook, end to end over HTTP, against an in-memory store ─────
+// The REAL route (routes/webhooks.js), the REAL signature check and the REAL
+// settlePaystackCharge, with the database replaced by the in-memory store and a
+// JS model of re_record_paystack_payment (migrations/104). The model keeps the
+// advisory lock honest — one reservation, one queue — and sleeps inside it, so
+// two deliveries that arrive together really do interleave if the lock is not
+// held. The SQL itself is exercised against Postgres by test:schema.
+//
+// The platform key is a throwaway made up here and set on the config object for
+// the duration of the suite only; nothing is written to a file or an env var.
+async function runPaystackWebhookEndToEndTests() {
+  section('Paystack webhook — signature, duplicates, unknown references, amounts, currency, racing a manual payment');
+  const express = require('express');
+  const http = require('http');
+  const nodeFs = require('fs');
+  const paymentEvents = require('../services/paymentEvents');
+  const auditService = require('../services/auditService');
+  const clientErrors = require('../services/clientErrorService');
+  const { supabaseRaw } = require('../middleware/orgContext');
+
+  const KEY = 'sk_test_throwaway_' + crypto.randomBytes(12).toString('hex');
+  const ORG = 'org-hook';
+  const SCHED = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+  const SCHED2 = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
+  const kobo = (n) => Math.round(Number(n || 0) * 100);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const freshDb = () => ({
+    re_installment_schedule: [
+      { id: SCHED, organization_id: ORG, plan_id: 'plan-h', amount_due: 500000, status: 'pending', due_date: '2027-01-01', waived_before_payment: false, deleted_at: null },
+      { id: SCHED2, organization_id: ORG, plan_id: 'plan-h', amount_due: 400000, status: 'pending', due_date: '2027-02-01', waived_before_payment: false, deleted_at: null },
+    ],
+    re_payments: [],
+    re_org_settings: [],
+    re_client_errors: [],
+  });
+  const UNIQUES = { re_payments: [['paystack_reference']] };
+
+  // ── A JS model of re_record_paystack_payment (migrations/104) ──────────────
+  // `lock: false` is the mutant: no serialisation, so a check-then-insert race
+  // is real. Everything else is the SQL's logic, line for line.
+  function chargeRpc(db, calls, { lock = true, sleepMs = 5 } = {}) {
+    let queue = Promise.resolve();
+    const store = fakeSupabaseStore(db, UNIQUES);
+    const manual = fakePaymentRpc(db, UNIQUES, 'model', []);
+    const live = (r) => !r.deleted_at;
+    const paidOn = (id) => db.re_payments.filter((p) => p.schedule_id === id && !p.voided_at && live(p)).reduce((s, p) => s + kobo(p.amount), 0);
+
+    const settle = async (name, args) => {
+      await sleep(sleepMs); // a concurrent caller gets in here unless the lock holds
+      if (name === 're_record_manual_payment') return manual(name, args);
+      const sched = db.re_installment_schedule.find((r) => r.id === args.p_schedule_id && r.organization_id === args.p_org_id && live(r));
+      if (!(Number(args.p_amount) > 0)) return { data: null, error: { code: '23514', message: 'AMOUNT_NOT_POSITIVE' } };
+      if (!sched) return { data: null, error: { code: 'P0002', message: 'INSTALLMENT_NOT_FOUND' } };
+      const existing = db.re_payments.find((p) => p.paystack_reference === args.p_reference && p.method === 'paystack' && live(p));
+      if (existing) return { data: { inserted: false, payment_id: existing.id, overpayment: existing.overpayment }, error: null };
+      const prior = paidOn(sched.id);
+      await sleep(sleepMs); // between the read and the insert — where the race lives
+      const excess = prior + kobo(args.p_amount) - kobo(sched.amount_due);
+      const overpayment = excess > 0 ? excess / 100 : 0;
+      const ins = await store('re_payments').insert({
+        organization_id: args.p_org_id, schedule_id: args.p_schedule_id, amount: args.p_amount,
+        method: 'paystack', paystack_reference: args.p_reference, paid_at: args.p_paid_at, overpayment,
+        vat_rate: args.p_vat_rate, vat_amount: args.p_vat_amount, vat_inclusive: args.p_vat_inclusive,
+        provider_currency: args.p_currency || null, review_reason: args.p_review_reason || null, voided_at: null,
+      }).select().single();
+      if (ins.error) {
+        const won = db.re_payments.find((p) => p.paystack_reference === args.p_reference && p.method === 'paystack' && live(p));
+        return { data: { inserted: false, payment_id: won && won.id, overpayment: won ? won.overpayment : 0 }, error: null };
+      }
+      return { data: { inserted: true, payment_id: ins.data.id, overpayment }, error: null };
+    };
+
+    return function rpc(name, args) {
+      calls.push(name);
+      if (name !== 're_record_paystack_payment' && name !== 're_record_manual_payment') {
+        return Promise.resolve({ data: null, error: { code: 'PGRST202', message: `Could not find the function public.${name}` } });
+      }
+      if (!lock) return settle(name, args);
+      const run = () => settle(name, args);
+      const result = queue.then(run, run);
+      queue = result.then(() => {}, () => {});
+      return result;
+    };
+  }
+
+  // ── Harness: the real route, signed requests, stubbed side effects ─────────
+  async function withHook(db, fn, { rpc = 'model', lock = true, mutateRoute = null } = {}) {
+    const events = []; const audits = []; const feed = []; const rpcCalls = [];
+    const realOnPayment = paymentEvents.onPaymentRecorded;
+    const realAudit = auditService.auditSystem;
+    const realReport = clientErrors.reportServerError;
+    const realFetch = global.fetch;
+    const realKey = env.paystack.secretKey;
+    const realRpc = supabaseRaw.rpc;
+    const realWarn = console.warn; const realInfo = console.info; const realError = console.error;
+    const routerPath = require.resolve('../routes/webhooks');
+
+    env.paystack.secretKey = KEY;
+    paymentEvents.onPaymentRecorded = async (args) => { await sleep(3); events.push(args); return { stubbed: true }; };
+    auditService.auditSystem = async (entry) => { audits.push(entry); };
+    clientErrors.reportServerError = async (args) => { feed.push(args); return { recorded: true }; };
+    global.fetch = async () => { throw new Error('network disabled in this test'); };
+    supabaseRaw.rpc = rpc === 'missing'
+      ? (async (name) => { rpcCalls.push(name); return { data: null, error: { code: 'PGRST202', message: 'not found' } }; })
+      : chargeRpc(db, rpcCalls, { lock });
+    console.warn = () => {}; console.info = () => {}; console.error = () => {};
+    delete require.cache[routerPath];
+    let router;
+    if (mutateRoute) {
+      // A mutant of the real route, compiled in place, to prove a test can fail.
+      const Module = require('module');
+      const mutated = mutateRoute(nodeFs.readFileSync(routerPath, 'utf8'));
+      const m = new Module(routerPath, module);
+      m.filename = routerPath;
+      m.paths = Module._nodeModulePaths(require('path').dirname(routerPath));
+      m._compile(mutated, routerPath);
+      router = m.exports;
+    } else {
+      router = require('../routes/webhooks'); // picks up the stubs above at require time
+    }
+    const app = express();
+    app.use('/api/webhooks', express.raw({ type: '*/*' }), router);
+    const server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
+
+    const send = (event, { key = KEY, signature } = {}) => new Promise((resolve, reject) => {
+      const raw = Buffer.from(typeof event === 'string' ? event : JSON.stringify(event));
+      const sig = signature !== undefined ? signature : crypto.createHmac('sha512', key).update(raw).digest('hex');
+      const headers = { 'content-type': 'application/json', 'content-length': raw.length };
+      if (sig !== null) headers['x-paystack-signature'] = sig;
+      const r = http.request({ port: server.address().port, path: '/api/webhooks/paystack', method: 'POST', headers }, (res) => {
+        let text = '';
+        res.on('data', (c) => { text += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+      });
+      r.on('error', reject);
+      r.end(raw);
+    });
+    // The route acknowledges before it runs side effects; wait for them.
+    const quiet = async () => { await sleep(80); };
+
+    try {
+      await withFakeStore(db, () => fn({ send, quiet, events, audits, feed, rpcCalls }), UNIQUES);
+    } finally {
+      server.close();
+      delete require.cache[routerPath];
+      paymentEvents.onPaymentRecorded = realOnPayment;
+      auditService.auditSystem = realAudit;
+      clientErrors.reportServerError = realReport;
+      global.fetch = realFetch;
+      env.paystack.secretKey = realKey;
+      supabaseRaw.rpc = realRpc;
+      console.warn = realWarn; console.info = realInfo; console.error = realError;
+    }
+  }
+
+  let seq = 0;
+  const charge = (over = {}, scheduleId = SCHED) => ({
+    event: 'charge.success',
+    data: {
+      reference: `REINST-${scheduleId}-${1750000000000 + (seq++)}`,
+      amount: 50000000, currency: 'NGN', paid_at: '2026-12-01T09:00:00.000Z', ...over,
+    },
+  });
+  const rowsOf = (db) => db.re_payments.filter((p) => p.method === 'paystack');
+
+  // ── 1. signature ────────────────────────────────────────────────────────
+  await testAsync('a valid signature records the payment, settles the installment and runs the side effects once', async () => {
+    const db = freshDb();
+    await withHook(db, async ({ send, quiet, events, rpcCalls }) => {
+      const ev = charge();
+      const r = await send(ev);
+      await quiet();
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(rowsOf(db).length, 1);
+      assert.strictEqual(Number(rowsOf(db)[0].amount), 500000);
+      assert.strictEqual(rowsOf(db)[0].paystack_reference, ev.data.reference);
+      assert.strictEqual(db.re_installment_schedule[0].status, 'paid');
+      assert.strictEqual(events.length, 1);
+      assert.strictEqual(events[0].orgId, ORG);
+      assert.strictEqual(events[0].source, 'paystack');
+      assert.strictEqual(events[0].paymentId, rowsOf(db)[0].id);
+      assert.ok(rpcCalls.includes('re_record_paystack_payment'), 'the locked function did the recording');
+    });
+  });
+
+  await testAsync('a bad signature is a 401 and writes nothing; so is a missing one, and one made with another key', async () => {
+    const db = freshDb();
+    await withHook(db, async ({ send, quiet, events, feed, audits }) => {
+      const ev = charge();
+      const bad = await send(ev, { signature: 'f'.repeat(128) });
+      const missing = await send(ev, { signature: null });
+      const wrongKey = await send(ev, { key: 'sk_test_some_other_key' });
+      await quiet();
+      assert.deepStrictEqual([bad.status, missing.status, wrongKey.status], [401, 401, 401]);
+      assert.strictEqual(db.re_payments.length, 0);
+      assert.strictEqual(events.length + feed.length + audits.length, 0);
+    });
+  });
+
+  await testAsync('a signature over a different body (the body was altered after signing) is refused', async () => {
+    const db = freshDb();
+    await withHook(db, async ({ send, quiet }) => {
+      const ev = charge();
+      const sigForOther = crypto.createHmac('sha512', KEY).update(Buffer.from(JSON.stringify(charge()))).digest('hex');
+      const r = await send(ev, { signature: sigForOther });
+      await quiet();
+      assert.strictEqual(r.status, 401);
+      assert.strictEqual(db.re_payments.length, 0);
+    });
+  });
+
+  // ── 2. duplicates ───────────────────────────────────────────────────────
+  await testAsync('a duplicate delivery is a 200, writes no second row and runs the side effects once', async () => {
+    const db = freshDb();
+    await withHook(db, async ({ send, quiet, events, audits }) => {
+      const ev = charge();
+      const a = await send(ev); await quiet();
+      const b = await send(ev); await quiet();
+      assert.deepStrictEqual([a.status, b.status], [200, 200]);
+      assert.strictEqual(rowsOf(db).length, 1);
+      assert.strictEqual(events.length, 1, 'the receipt / commission / notification chain ran once');
+      assert.strictEqual(audits.length, 0);
+    });
+  });
+
+  for (const rpcMode of ['model', 'missing']) {
+    await testAsync(`CONCURRENT duplicate deliveries (${rpcMode === 'model' ? 'migration 104 applied' : 'before 104'}): one row, side effects fire exactly once`, async () => {
+      const db = freshDb();
+      await withHook(db, async ({ send, quiet, events }) => {
+        const ev = charge();
+        const results = await Promise.all([send(ev), send(ev), send(ev)]);
+        await quiet();
+        assert.deepStrictEqual(results.map((r) => r.status), [200, 200, 200]);
+        assert.strictEqual(rowsOf(db).length, 1, 'the reference is recorded once');
+        assert.strictEqual(events.length, 1, `side effects fired ${events.length} times, not once`);
+      }, { rpc: rpcMode });
+    });
+  }
+
+  await testAsync('MUTATION: a route that ignores "did THIS call insert?" runs the chain on every concurrent delivery — the test above would catch it', async () => {
+    const db = freshDb();
+    await withHook(db, async ({ send, quiet, events }) => {
+      const ev = charge();
+      await Promise.all([send(ev), send(ev), send(ev)]);
+      await quiet();
+      assert.strictEqual(rowsOf(db).length, 1, 'still one row — the database holds');
+      assert.ok(events.length > 1, `the mutant ran the chain ${events.length} times`);
+    }, { mutateRoute: (src) => {
+      assert.ok(src.includes('if (!result.inserted) {'), 'mutation target exists');
+      return src.replace('if (!result.inserted) {', 'if (false) {');
+    } });
+    const route = nodeFs.readFileSync(require.resolve('../routes/webhooks'), 'utf8').replace(/\/\/.*$/gm, '');
+    assert.ok(!/alreadyRecorded/.test(route), 'and the real route no longer decides from a pre-check');
+  });
+
+  // ── 3. references the deployment cannot place ───────────────────────────
+  const unknown = 'cccccccc-3333-4333-8333-cccccccccccc';
+  await testAsync('an unknown, unparseable or soft-deleted REINST reference: 200, nothing written, and the admin feed is told', async () => {
+    const db = freshDb();
+    db.re_installment_schedule.push({ id: unknown, organization_id: ORG, plan_id: 'plan-x', amount_due: 1, status: 'pending', deleted_at: '2026-11-01T00:00:00Z' });
+    await withHook(db, async ({ send, quiet, events, feed }) => {
+      const missing = await send(charge({}, 'dddddddd-4444-4444-8444-dddddddddddd'));
+      const deleted = await send(charge({}, unknown));
+      const garbage = await send(charge({ reference: 'REINST-not-a-schedule-id' }));
+      await quiet();
+      assert.deepStrictEqual([missing.status, deleted.status, garbage.status], [200, 200, 200]);
+      assert.strictEqual(db.re_payments.length, 0);
+      assert.strictEqual(events.length, 0);
+      assert.strictEqual(feed.length, 3, 'each of the three reached the feed');
+      for (const f of feed) {
+        assert.strictEqual(f.statusCode, 200);
+        assert.match(f.err.message, /acknowledged with 200 but did not record/);
+        assert.ok(!/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(f.err.message), 'no schedule id in the feed message');
+        assert.ok(!/REINST/.test(f.err.message), 'no reference in the feed message');
+        assert.strictEqual(f.req.method, 'POST');
+        assert.strictEqual(f.req.baseUrl, '/api/webhooks');
+        assert.strictEqual(f.req.route.path, '/paystack');
+      }
+    });
+  });
+
+  await testAsync('a reference that is not this product\'s (no REINST- prefix) is a plain 200 — not ours, so not an alarm', async () => {
+    const db = freshDb();
+    await withHook(db, async ({ send, quiet, events, feed }) => {
+      const r = await send(charge({ reference: 'OTHERPRODUCT-12345' }));
+      await quiet();
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(db.re_payments.length + events.length + feed.length, 0);
+    });
+  });
+
+  await testAsync('the feed entry is masked and deduped by the real reportServerError: three identical drops write one row', async () => {
+    const db = freshDb();
+    const real = clientErrors.reportServerError;
+    clientErrors.resetServerErrorState();
+    await withHook(db, async ({ send, quiet }) => {
+      clientErrors.reportServerError = real; // the real one, writing through the fake store
+      for (let i = 0; i < 3; i++) await send(charge({}, 'eeeeeeee-5555-4555-8555-eeeeeeeeeeee'));
+      await quiet();
+      const rows = db.re_client_errors;
+      assert.strictEqual(rows.length, 1, 'deduped to one row');
+      assert.strictEqual(rows[0].app, 'server');
+      assert.strictEqual(rows[0].screen, 'POST /api/webhooks/paystack');
+      assert.match(rows[0].message, /^200: Paystack webhook acknowledged with 200 but did not record a charge for an installment that does not exist/);
+      assert.ok(!/eeeeeeee/.test(JSON.stringify(rows[0])), 'the schedule id never reaches the table');
+    });
+    clientErrors.resetServerErrorState();
+  });
+
+  // ── 4. amounts ──────────────────────────────────────────────────────────
+  await testAsync('wrong amount, short: recorded as a part payment — the installment stays open, side effects run', async () => {
+    const db = freshDb();
+    await withHook(db, async ({ send, quiet, events }) => {
+      await send(charge({ amount: 20000000 })); // ₦200,000 against ₦500,000 due
+      await quiet();
+      assert.strictEqual(rowsOf(db).length, 1);
+      assert.strictEqual(Number(rowsOf(db)[0].amount), 200000);
+      assert.strictEqual(Number(rowsOf(db)[0].overpayment), 0);
+      assert.strictEqual(db.re_installment_schedule[0].status, 'pending');
+      assert.strictEqual(events.length, 1);
+    });
+  });
+
+  await testAsync('wrong amount, long: recorded with its overpayment — even above the plan balance, which a manual record would refuse', async () => {
+    const db = freshDb();
+    await withHook(db, async ({ send, quiet, events }) => {
+      // ₦2,000,000 against ₦500,000 due and a ₦900,000 plan balance.
+      await send(charge({ amount: 200000000 }));
+      await quiet();
+      assert.strictEqual(rowsOf(db).length, 1, 'money that has moved is never refused for its size');
+      assert.strictEqual(Number(rowsOf(db)[0].amount), 2000000);
+      assert.strictEqual(Number(rowsOf(db)[0].overpayment), 1500000);
+      assert.strictEqual(db.re_installment_schedule[0].status, 'paid');
+      assert.strictEqual(events.length, 1);
+      assert.strictEqual(events[0].overpayment, 1500000, 'the side effects are told about the excess');
+    });
+  });
+
+  await testAsync('a zero or negative amount cannot be recorded: acknowledged (retrying never helps), nothing written, the feed told', async () => {
+    const db = freshDb();
+    await withHook(db, async ({ send, quiet, events, feed }) => {
+      const zero = await send(charge({ amount: 0 }));
+      const negative = await send(charge({ amount: -500 }));
+      await quiet();
+      assert.deepStrictEqual([zero.status, negative.status], [200, 200]);
+      assert.strictEqual(db.re_payments.length, 0);
+      assert.strictEqual(events.length, 0);
+      assert.strictEqual(feed.length >= 1, true);
+    });
+  });
+
+  // ── 5. currency ─────────────────────────────────────────────────────────
+  for (const rpcMode of ['model', 'missing']) {
+    await testAsync(`non-NGN currency (${rpcMode === 'model' ? 'migration 104 applied' : 'before 104'}): still recorded, flagged, audited, side effects still run`, async () => {
+      const db = freshDb();
+      await withHook(db, async ({ send, quiet, events, audits }) => {
+        const ev = charge({ currency: 'USD', amount: 50000000 });
+        const r = await send(ev);
+        await quiet();
+        assert.strictEqual(r.status, 200);
+        assert.strictEqual(rowsOf(db).length, 1, 'the money is recorded');
+        if (rpcMode === 'model') {
+          assert.strictEqual(rowsOf(db)[0].provider_currency, 'USD');
+          assert.match(rowsOf(db)[0].review_reason, /USD, not NGN/);
+        }
+        assert.strictEqual(audits.length, 1);
+        assert.strictEqual(audits[0].action, 'webhook.charge_needs_review');
+        assert.strictEqual(audits[0].orgId, ORG);
+        assert.strictEqual(audits[0].entityId, rowsOf(db)[0].id);
+        assert.deepStrictEqual(Object.keys(audits[0].metadata).sort(), ['currency', 'payment_id', 'reference']);
+        assert.strictEqual(events.length, 1);
+      }, { rpc: rpcMode });
+    });
+  }
+
+  await testAsync('NGN in any case, or no currency at all, is not flagged and writes no review audit entry', async () => {
+    const db = freshDb();
+    await withHook(db, async ({ send, quiet, audits }) => {
+      await send(charge({ currency: 'ngn', amount: 10000000 }));
+      const noCurrency = charge({ amount: 10000000 }); delete noCurrency.data.currency;
+      await send(noCurrency);
+      await quiet();
+      assert.strictEqual(rowsOf(db).length, 2);
+      assert.ok(rowsOf(db).every((p) => !p.review_reason));
+      assert.strictEqual(audits.length, 0);
+    });
+  });
+
+  // ── 6. racing a manual payment ──────────────────────────────────────────
+  // Due ₦500,000 on SCHED, ₦400,000 on SCHED2 in the same plan. Whatever the
+  // interleaving, the overpayments recorded on SCHED must add up to exactly what
+  // was paid above what was due — no unexplained credit, none counted twice.
+  const explained = (db) => {
+    const rows = db.re_payments.filter((p) => p.schedule_id === SCHED && !p.voided_at);
+    const paid = rows.reduce((s, p) => s + kobo(p.amount), 0);
+    const over = rows.reduce((s, p) => s + kobo(p.overpayment), 0);
+    return { paid, over, expected: Math.max(0, paid - kobo(500000)), n: rows.length };
+  };
+
+  await testAsync('a webhook and a manual payment on the same installment, in either order, leave the overpayment exactly explained', async () => {
+    for (const webhookFirst of [true, false]) {
+      const db = freshDb();
+      await withHook(db, async ({ send, quiet, rpcCalls }) => {
+        const manual = () => supabaseRaw.rpc('re_record_manual_payment', {
+          p_org_id: ORG, p_schedule_id: SCHED, p_amount: 300000, p_method: 'bank_transfer', p_reference: null,
+          p_payer_name: null, p_vat_rate: null, p_vat_amount: null, p_vat_inclusive: null, p_idempotency_key: null,
+        });
+        const hook = () => send(charge({ amount: 50000000 }));
+        const [a, b] = await Promise.all(webhookFirst ? [hook(), manual()] : [manual(), hook()]);
+        await quiet();
+        const m = webhookFirst ? b : a;
+        assert.ifError(m.error);
+        const e = explained(db);
+        assert.strictEqual(e.n, 2, 'both payments recorded');
+        assert.strictEqual(e.paid, kobo(800000));
+        assert.strictEqual(e.over, e.expected, `overpayment recorded ${e.over} kobo, but ${e.expected} kobo was paid above what was due (webhookFirst=${webhookFirst})`);
+        assert.strictEqual(e.over, kobo(300000));
+        assert.deepStrictEqual(rpcCalls.sort(), ['re_record_manual_payment', 're_record_paystack_payment']);
+      });
+    }
+  });
+
+  await testAsync('repeated, with several webhooks and manual payments in flight at once, the books still balance', async () => {
+    const db = freshDb();
+    await withHook(db, async ({ send, quiet }) => {
+      const manual = (amount) => supabaseRaw.rpc('re_record_manual_payment', {
+        p_org_id: ORG, p_schedule_id: SCHED, p_amount: amount, p_method: 'bank_transfer', p_reference: null,
+        p_payer_name: null, p_vat_rate: null, p_vat_amount: null, p_vat_inclusive: null, p_idempotency_key: null,
+      });
+      await Promise.all([
+        send(charge({ amount: 12000000 })), manual(100000), send(charge({ amount: 8000000 })),
+        manual(150000), send(charge({ amount: 30000000 })), manual(50000),
+      ]);
+      await quiet();
+      const e = explained(db);
+      assert.ok(e.n >= 4, `payments recorded: ${e.n}`);
+      assert.strictEqual(e.over, e.expected);
+    });
+  });
+
+  await testAsync('MUTATION: without the lock two payments racing on one installment leave credit unexplained — so the check can fail', async () => {
+    // Two charges for the same installment land together. With the lock each sees
+    // the other's row; without it both read the same "prior" total before either
+    // inserts, so each believes it settled the installment and the excess goes
+    // unrecorded. (The same arithmetic as the SQL, with the serialisation removed.)
+    const args = (reference, amount) => ({
+      p_org_id: ORG, p_schedule_id: SCHED, p_amount: amount, p_reference: reference, p_paid_at: '2026-12-01T09:00:00Z',
+      p_vat_rate: null, p_vat_amount: null, p_vat_inclusive: null, p_currency: 'NGN', p_review_reason: null,
+    });
+    const race = async (lock) => {
+      const db = freshDb();
+      await withHook(db, async () => {
+        await Promise.all([
+          supabaseRaw.rpc('re_record_paystack_payment', args('REINST-race-1', 500000)),
+          supabaseRaw.rpc('re_record_paystack_payment', args('REINST-race-2', 300000)),
+        ]);
+      }, { lock });
+      return explained(db);
+    };
+    const locked = await race(true);
+    assert.strictEqual(locked.over, locked.expected, 'with the lock the excess is fully recorded');
+    assert.strictEqual(locked.over, kobo(300000));
+    const unlocked = await race(false);
+    assert.notStrictEqual(unlocked.over, unlocked.expected, 'with the lock removed the overpayments do not add up');
+  });
+
+  // ── 7. the SQL's contract, read from the file ───────────────────────────
+  test('migration 104 takes the SAME advisory lock as 094, never refuses on balance, and conflicts on the reference', () => {
+    const sql = nodeFs.readFileSync(require('path').join(__dirname, '..', '..', 'migrations', '104_paystack_payment_lock.sql'), 'utf8')
+      .split('\n').filter((l) => !l.trim().startsWith('--')).join('\n');
+    const m094 = nodeFs.readFileSync(require('path').join(__dirname, '..', '..', 'migrations', '094_payment_record_lock.sql'), 'utf8');
+    const key = "pg_advisory_xact_lock(hashtext('payment:' || v_reservation_id::text))";
+    assert.ok(sql.includes(key) && m094.includes(key), 'one lock key, shared by both doors');
+    assert.ok(!/BALANCE_EXCEEDED/.test(sql), 'a settled charge is never refused for exceeding the balance');
+    assert.ok(/on conflict \(paystack_reference\)\s+where paystack_reference is not null and method = 'paystack' and deleted_at is null\s+do nothing/.test(sql));
+    assert.ok(/'inserted', true/.test(sql) && /'inserted', false/.test(sql));
+    assert.ok(/service_role/.test(sql) && /revoke execute/.test(sql));
+  });
+
+  test('settlePaystackCharge returns the outcome the route acts on; handleRealEstateCharge is still the boolean', () => {
+    const src = nodeFs.readFileSync(require.resolve('../services/paystackService'), 'utf8');
+    assert.ok(/async function handleRealEstateCharge[\s\S]{0,160}\.owned/.test(src));
+    assert.strictEqual(typeof require('../services/paystackService').settlePaystackCharge, 'function');
+  });
+}
+
 (async () => {
   // Each of these swaps supabaseAdmin.from for the duration of its own
   // suite and restores it afterward (see each function's own withFake*
@@ -8030,6 +8805,8 @@ async function runPortalGapsBatchTwoTests() {
   await runNdprTests();
   await runPortalGapsTests();
   await runPortalGapsBatchTwoTests();
+  await runEscrowForecastTests();
+  await runPaystackWebhookEndToEndTests();
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

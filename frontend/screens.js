@@ -230,7 +230,20 @@
       '<div class="stat-label">' + esc(label) + '</div>' +
       '<div class="stat-value' + (o.tone ? ' ' + o.tone : '') + '">' + esc(value) + '</div>' +
       (o.sub ? '<div class="stat-sub">' + esc(o.sub) + '</div>' : '') +
+      (o.notes || []).filter(Boolean).map(function (n) { return '<div class="stat-sub stat-note">' + esc(n) + '</div>'; }).join('') +
     '</div>';
+  }
+
+  // 'of which ₦X in escrow' — the money is a recorded payment (so the collected
+  // figure beside it is unchanged) that sits with a custodian, not with the
+  // developer. Nothing when nothing is held. Funds the system cannot tie to a
+  // recorded payment get their own line with the server's label.
+  function escrowNotes(matched, unmatched, label, money) {
+    var fmt = money || naira;
+    return [
+      matched > 0 ? 'of which ' + fmt(matched) + ' in escrow' : '',
+      unmatched > 0 ? fmt(unmatched) + ' ' + (label || 'In escrow (not matched to a recorded payment)').replace(/^In escrow/, 'in escrow') : '',
+    ];
   }
 
   function card(title, bodyHtml, opts) {
@@ -763,7 +776,10 @@
         // thing on a 4-up grid squeezed to one column — nairaShort's
         // ₦28.5m fits the tile instead of wrapping or overflowing it.
         '<div class="grid cols-4">' +
-          stat('Collected this month', kpiMoney(d.collected_this_month), { tone: 'moss', sub: R.plural(d.collected_this_month_count, 'payment') }) +
+          stat('Collected this month', kpiMoney(d.collected_this_month), {
+            tone: 'moss', sub: R.plural(d.collected_this_month_count, 'payment'),
+            notes: d.escrow ? escrowNotes(d.escrow.in_escrow_matched_in_month, d.escrow.in_escrow_unmatched, d.escrow.unmatched_label, kpiMoney) : [],
+          }) +
           stat('Outstanding', kpiMoney(d.outstanding_total), { sub: R.plural(d.outstanding_count, 'installment') }) +
           stat('Overdue', kpiMoney(d.overdue.amount), {
             tone: 'clay',
@@ -6910,7 +6926,10 @@
 
         '<div class="grid cols-4 mb-2">' +
           stat('Total buyers', String(totals.total_buyers)) +
-          stat('Total collections', naira(totals.collected_total), { tone: 'moss' }) +
+          stat('Total collections', naira(totals.collected_total), {
+            tone: 'moss',
+            notes: escrowNotes(totals.collected_total_in_escrow, totals.in_escrow_unmatched, totals.in_escrow_unmatched_label),
+          }) +
           stat('Total overdue', naira(totals.receivables_overdue), { tone: totals.receivables_overdue ? 'clay' : null }) +
           stat('Total GDV', naira(totals.gross_development_value)) +
         '</div>' +
@@ -6924,7 +6943,9 @@
             return '<tr>' +
               '<td class="cell-primary">' + esc(b.name) + '</td>' +
               '<td class="num hide-mobile">' + b.total_buyers + '</td>' +
-              '<td class="num moss">' + naira(b.collected_total) + '</td>' +
+              '<td class="num moss">' + naira(b.collected_total) +
+                (b.collected_total_in_escrow > 0 ? '<div class="page-sub">of which ' + naira(b.collected_total_in_escrow) + ' in escrow</div>' : '') +
+                (b.in_escrow_unmatched > 0 ? '<div class="page-sub">' + naira(b.in_escrow_unmatched) + ' in escrow, not matched to a recorded payment</div>' : '') + '</td>' +
               '<td class="num ' + (b.receivables_overdue ? 'clay' : 'muted') + '">' + naira(b.receivables_overdue) + '</td>' +
               '<td class="num hide-mobile">' + naira(b.gross_development_value) + '</td>' +
               (isOwner ? '<td class="right nowrap people-actions">' +
@@ -7871,6 +7892,7 @@
         sub: f.data_sufficient
           ? 'Next ' + f.horizon + ' months, ' + revScenarioLabel(sc).toLowerCase() + ' · of ' + nairaShort(f.totals.scheduled) + ' scheduled'
           : f.label,
+        notes: f.in_escrow ? escrowNotes(f.in_escrow.deducted_from_expected_this_month, f.in_escrow.unmatched, f.in_escrow.unmatched_label, revMoney).map(function (n, i) { return i === 0 && n ? n.replace('of which ', 'excludes ').replace(' in escrow', ' held in escrow') : n; }) : [],
       }) +
       stat('Overdue exposure', revMoney(f.overdue.total), {
         tone: f.overdue.total > 0 ? 'clay' : null,
@@ -8262,7 +8284,10 @@
     return '<div class="mt-2" id="rev-summary-card">' + card('Collections forecast — ' + s.period_label,
       '<div class="grid cols-3">' +
         stat('Expected this month', revMoney(s.expected), { sub: s.data_sufficient ? 'An estimate, not guaranteed' : s.label }) +
-        stat('Collected so far', revMoney(s.collected_so_far), { tone: 'moss', sub: 'Recorded payments' }) +
+        stat('Collected so far', revMoney(s.collected_so_far), {
+          tone: 'moss', sub: 'Recorded payments',
+          notes: s.in_escrow && s.in_escrow.deducted_from_expected_this_month > 0 ? ['net of ' + revMoney(s.in_escrow.deducted_from_expected_this_month) + ' held in escrow'] : [],
+        }) +
         stat('Remaining', revMoney(s.remaining), { sub: 'Still expected by month end' }) +
       '</div>',
       { actions: '<a class="btn-quiet" href="#/intelligence">Open Intelligence</a>' }) + '</div>';
@@ -8568,7 +8593,7 @@
           ? '<div class="grid cols-4 mb-2">' +
               stat('Gross development value', nairaShort(t.gross_development_value)) +
               stat('Contracted', nairaShort(t.contracted_value), { tone: 'gold' }) +
-              stat('Collected to date', nairaShort(t.collected_total), { tone: 'moss' }) +
+              stat('Collected to date', nairaShort(t.collected_total), { tone: 'moss', notes: escrowNotes(t.collected_total_in_escrow, t.in_escrow_unmatched, null, nairaShort) }) +
               stat('Receivables outstanding', nairaShort(t.receivables_outstanding), {
                 sub: t.receivables_overdue ? nairaShort(t.receivables_overdue) + ' overdue' : 'none overdue',
                 tone: t.receivables_overdue ? 'clay' : null,

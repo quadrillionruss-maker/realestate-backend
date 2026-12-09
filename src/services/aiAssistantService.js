@@ -28,6 +28,7 @@ const { lagosToday } = require('./overdueService');
 const defaultRisk = require('./defaultRiskService');
 const projectHealth = require('./projectHealthService');
 const commissions = require('./commissionService');
+const escrow = require('./escrowService');
 const outcomes = require('./outcomeService');
 const recoveryPlaybook = require('./recoveryPlaybookService');
 
@@ -178,11 +179,19 @@ async function gatherBaseContext(orgId, tokenizer) {
     agentSummary[row.agent_name][bucket] += 1;
   }
 
+  // What a custodian still holds, footnoting the collections below without
+  // changing them. Unreadable → no footnote (the answer must not depend on it).
+  const escrowPosition = await escrow.escrowPosition(orgId, { month: today.slice(0, 7) }).catch(() => null);
+
   return {
     today,
     collections: {
       this_month: round2((thisMonthPayments || []).reduce((s, p) => s + Number(p.amount || 0), 0)),
       last_month: round2((lastMonthPayments || []).reduce((s, p) => s + Number(p.amount || 0), 0)),
+      // Of this_month, the part still held by a custodian (not yet the developer's to spend).
+      this_month_of_which_in_escrow: escrowPosition ? escrowPosition.in_escrow_matched_in_month : 0,
+      in_escrow_total: escrowPosition ? escrowPosition.in_escrow_total : 0,
+      in_escrow_not_matched_to_a_recorded_payment: escrowPosition ? escrowPosition.in_escrow_unmatched : 0,
     },
     overdue: {
       total_amount: round2([...overdueByCustomer.values()].reduce((s, r) => s + r.overdue_amount, 0)),
@@ -254,6 +263,7 @@ async function gatherCategoryContext(orgId, category, tokenizer) {
     return {
       rep_leaderboard: rows.slice(0, 10).map((r) => ({
         rep_name: r.name, deals_closed: r.deals_closed, total_collected: r.total_collected,
+        of_which_in_escrow: r.of_which_in_escrow,
         collection_rate: r.collection_rate, commission_earned: r.commission_earned,
       })),
     };
@@ -284,7 +294,9 @@ const SYSTEM_PROMPT =
   'which project or buyer segment drove the change using the data given. When asked about risk, name specific ' +
   'buyers using their customer_ref token exactly as given (e.g. "BUYER_3") — it is replaced with their real name ' +
   'automatically before anyone reads your answer, so never invent a name and never write out a real name yourself. ' +
-  'When asked for recommendations, give actionable steps a collections officer can take today. Keep answers ' +
+  'When asked for recommendations, give actionable steps a collections officer can take today. ' +
+  'When collections.this_month_of_which_in_escrow is above zero, say that part is still held by a custodian ' +
+  'and not yet available to the developer. Keep answers ' +
   'concise — 3 to 5 sentences unless asked to elaborate. Never make up a number, a buyer, a project or a trend — ' +
   'if the context below does not contain the answer, say so plainly rather than guessing. Prior conversation ' +
   'turns are provided for continuity only — they may be stale or incomplete; the CONTEXT DATA below is always ' +
@@ -394,7 +406,9 @@ async function requestAnswerFromModel(question, context, history) {
 // stitching it together.
 function buildFallbackAnswer(context) {
   const lines = [
-    `Collections this month: ${naira(context.collections.this_month)} (last month: ${naira(context.collections.last_month)}).`,
+    `Collections this month: ${naira(context.collections.this_month)} (last month: ${naira(context.collections.last_month)}).`
+      + (context.collections.this_month_of_which_in_escrow > 0
+        ? ` Of this month's collections, ${naira(context.collections.this_month_of_which_in_escrow)} is still held in escrow.` : ''),
     `Overdue: ${naira(context.overdue.total_amount)} across ${context.overdue.buyer_count} buyer(s).`,
   ];
   if (context.top_defaulting_buyers?.length) {

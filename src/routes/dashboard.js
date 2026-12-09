@@ -5,6 +5,7 @@ const { lagosToday, overdueThroughDate, isOpenPastDue, isLiveReceivable, summari
 const { describeStage, isAtRisk } = require('../services/escalationService');
 const projectHealth = require('../services/projectHealthService');
 const onboarding = require('../services/onboardingService');
+const escrowService = require('../services/escrowService');
 const simpleImport = require('../services/simpleImportService');
 const router = express.Router();
 
@@ -127,7 +128,7 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
         're_installment_plans.re_reservations.sales_rep_id', ids);
     }
 
-    const [payments, schedule, units, tasks, brief, projects] = await Promise.all([
+    const [payments, schedule, units, tasks, brief, projects, escrowFootnote] = await Promise.all([
       paymentsQuery,
       scheduleQuery,
       unitsQuery,
@@ -146,6 +147,10 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
       // something to render without a second request on first paint.
       supabaseAdmin.from('re_projects')
         .select('id, name, location, status').eq('organization_id', orgId).order('name'),
+      // Same scope as the figure it footnotes (project, and a Sales Executive's own
+      // book). A failure here costs the footnote, never the dashboard.
+      escrowService.escrowPosition(orgId, { projectId, repIds: ownOnly ? repIds : null, month: today.slice(0, 7) })
+        .catch((err) => { console.warn('[dashboard] could not read escrow position:', err.message); return null; }),
     ]);
 
     for (const result of [payments, schedule, units, tasks, brief, projects]) {
@@ -227,6 +232,10 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
     res.json({
       project_id: projectId,
       projects: projects.data || [],
+      // Footnote to collected_this_month, never part of it: the matched share of this
+      // month's collections that a custodian still holds, plus held money we cannot
+      // tie to a recorded payment (shown, not deducted). Null when unreadable.
+      escrow: escrowFootnote,
       collected_this_month: sum(paymentRows, 'amount'),
       collected_this_month_count: paymentRows.length,
       collected_sales_this_month: sum(salesPayments, 'amount'),
