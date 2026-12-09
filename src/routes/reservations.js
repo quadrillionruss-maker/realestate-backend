@@ -1,8 +1,7 @@
 const express = require('express');
 const { isUpstreamUnavailable } = require('../middleware/errorHandler');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
-const { canAccess } = require('../services/permissions');
+const { can, requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
 const { createPlanWithSchedule } = require('../services/installmentService');
 const { lagosToday } = require('../services/overdueService');
 const { assess, preview, restructure } = require('../services/restructureService');
@@ -79,7 +78,7 @@ router.get('/', requirePermission('reservations.read'), async (req, res, next) =
     const { data, error } = await query;
     if (error) throw error;
 
-    if (!canAccess(req.orgRole, 'financial.view')) {
+    if (!can(req, 'financial.view')) {
       for (const reservation of data || []) stripFinancials(reservation);
     }
 

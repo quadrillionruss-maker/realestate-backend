@@ -2743,6 +2743,62 @@ table.data td.sched-detail-cell {
      this row, not table.data generally. */
   .sched-buyer-table thead { display: none; }
 
+  /* Escrow → Releases — the same idea as the buyer row above, for the same
+     reason: five columns do not fit a phone, and with Amount as the last one
+     it was the amount that scrolled out of sight. Each release restacks into
+     a small card and the table never scrolls sideways:
+
+         02 Nov 2026   Lagos State Land Registry    ₦10,000,000
+         Consent fee and stamp duty for the deed…
+         voided — Entered against the wrong holding      (voided rows)
+         REF-0042                                           [ Void ]
+
+     A grid rather than the buyer row's flex-wrap, because the reference/Void
+     line has to land below the first one whether or not there are notes, and
+     flex-wrap can only promise that with a spacer element. display:contents
+     on the recipient and amount cells (the .sched-main trick, below) promotes
+     the name, notes, amount and voided note to grid items in their own right.
+     Spacing is margin-top on each lower line rather than row-gap, so a
+     release with no notes or no reference does not pay for lines it lacks.
+     Voided rows keep .is-voided's dimming, and still get no Void button. */
+  .escrow-releases, .escrow-releases tbody { display: block; width: 100%; }
+  .escrow-releases thead { display: none; }
+  tr.escrow-release-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "date  name  amount"
+      "notes notes notes"
+      "void  void  void"
+      "ref   ref   actions";
+    column-gap: 12px;
+    align-items: baseline;
+    padding: 11px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  table.data tbody tr.escrow-release-row:last-child { border-bottom: none; }
+  tr.escrow-release-row > td { display: block; padding: 0; border-bottom: none; }
+  tr.escrow-release-row > td.rel-recipient,
+  tr.escrow-release-row > td.rel-amount { display: contents; }
+  /* The date is the one thing that must never break across lines. */
+  tr.escrow-release-row > td.rel-date { grid-area: date; white-space: nowrap; }
+  /* overflow-wrap:anywhere on every free-text line — a recipient or reference
+     with no spaces in it must wrap, not push the card wider than the screen. */
+  tr.escrow-release-row .rel-name { grid-area: name; min-width: 0; overflow-wrap: anywhere; }
+  tr.escrow-release-row .rel-amt { grid-area: amount; justify-self: end; white-space: nowrap; }
+  tr.escrow-release-row .rel-notes { grid-area: notes; margin-top: 3px; overflow-wrap: anywhere; }
+  /* td.num's nowrap and right-align are inherited through display:contents;
+     a sentence of reasoning needs to wrap, and reads better left-aligned
+     under the notes than hanging off the right edge. */
+  tr.escrow-release-row .rel-void-note { grid-area: void; margin-top: 3px; white-space: normal; text-align: left; overflow-wrap: anywhere; }
+  tr.escrow-release-row > td.rel-ref { grid-area: ref; min-width: 0; margin-top: 3px; font-size: 11.5px; overflow-wrap: anywhere; }
+  /* No reference on file: the table's "—" placeholder has nothing to say on
+     a card, so the cell goes rather than leaving a dash on its own line. */
+  tr.escrow-release-row > td.rel-ref.is-empty { display: none; }
+  tr.escrow-release-row > td.rel-actions { grid-area: actions; justify-self: end; margin-top: 3px; }
+  /* A role without escrow.manage gets an empty cell here. */
+  tr.escrow-release-row > td.rel-actions:empty { display: none; }
+
   /* Installment row — shared verbatim across the buyer drawer, the
      payments-accordion detail, the restructure preview and the buyer
      portal (see the 820px breakpoint above). display:contents on the
@@ -3000,3 +3056,26 @@ table.data td.sched-detail-cell {
 }
 .gate-consent input { width: 14px; height: 14px; margin-top: 2px; flex: none; accent-color: var(--accent); }
 .gate-consent a { color: var(--accent); text-decoration: underline; }
+
+/* Escrow (migrations/096). Status is a record of what a custodian reports,
+   so it reads informational: held and partially released in the in-progress
+   accent, released in moss like any money that has reached its destination. */
+.badge.escrow-held, .badge.escrow-partially_released {
+  background: var(--accent-soft); color: var(--accent); border-color: rgba(30, 79, 99, 0.24);
+}
+.badge.escrow-released {
+  background: var(--moss-soft); color: var(--moss); border-color: rgba(5, 150, 105, 0.28);
+}
+a.badge.escrow-held { text-decoration: none; }
+.escrow-custodian-filter { display: inline-flex; margin-left: auto; }
+.escrow-custodian-filter .input { min-width: 180px; }
+@media (max-width: 720px) {
+  .escrow-custodian-filter { margin-left: 0; width: 100%; }
+  .escrow-custodian-filter .input { width: 100%; min-width: 0; }
+}
+
+/* Branch Manager permissions editor (migrations/097). */
+.bm-toggle { align-items: flex-start; flex-wrap: nowrap; cursor: pointer; }
+.bm-toggle > span { flex: 1; min-width: 0; }
+.bm-toggle input { margin-top: 3px; flex: none; }
+.bm-toggle-hint { display: block; margin-top: 2px; }

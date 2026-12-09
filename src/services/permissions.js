@@ -29,9 +29,21 @@
 //   documentation   Documentation / Legal Officer. Generates and tracks
 //                   letters and deeds. Sees no money at all.
 //
+//   branch_manager  Manager of ONE branch inside a group (migrations/021,
+//                   097). Runs that branch day to day within what the owner
+//                   allows: a fixed base set plus per-manager toggles from
+//                   BRANCH_MANAGER_TOGGLES below. Never settings, provider
+//                   keys, the group, or anything owner-only — see
+//                   BRANCH_MANAGER_NEVER.
+//
 // A solo account has no team_members row; orgContext reads it as 'owner'.
 
-const ROLES = ['owner', 'sales_director', 'sales_rep', 'collections', 'documentation'];
+// The five roles the matrix below is written in terms of. branch_manager is
+// deliberately NOT one of them: it is resolved through its own base set and
+// toggles (branchManagerActions), so adding it changed nothing any existing
+// role may do.
+const MATRIX_ROLES = ['owner', 'sales_director', 'sales_rep', 'collections', 'documentation'];
+const ROLES = [...MATRIX_ROLES, 'branch_manager'];
 
 // What a human calls each one. Used by the invite form, the team list and the
 // workspace switcher, so the wording is written once.
@@ -41,15 +53,16 @@ const ROLE_LABELS = {
   sales_rep: 'Sales Executive',
   collections: 'Collections Officer',
   documentation: 'Documentation Officer',
+  branch_manager: 'Branch Manager',
 };
 
 // Roles that can be handed out through an invite. `owner` is absent
 // deliberately: ownership moves through POST /settings/team/transfer-owner,
 // which promotes one person and demotes the caller in the same request, and
 // never through an email.
-const INVITABLE_ROLES = ['sales_director', 'sales_rep', 'collections', 'documentation'];
+const INVITABLE_ROLES = ['sales_director', 'sales_rep', 'collections', 'documentation', 'branch_manager'];
 
-const ALL = ROLES;
+const ALL = MATRIX_ROLES;
 const OWNER = ['owner'];
 const DIRECTORS = ['owner', 'sales_director'];
 const MONEY_IN = ['owner', 'sales_director', 'collections'];
@@ -64,7 +77,7 @@ const SELLERS = ['owner', 'sales_director', 'sales_rep'];
 // chases money, documentation issues paperwork), so none of the three is
 // "lower" than either of the others. Only owner→director and director→(any
 // of the three) are ever a downgrade; moving between the three is lateral.
-const ROLE_RANK = { owner: 3, sales_director: 2, sales_rep: 1, collections: 1, documentation: 1 };
+const ROLE_RANK = { owner: 3, sales_director: 2, branch_manager: 2, sales_rep: 1, collections: 1, documentation: 1 };
 
 function isDowngrade(fromRole, toRole) {
   return ROLE_RANK[normalizeRole(toRole)] < ROLE_RANK[normalizeRole(fromRole)];
@@ -78,10 +91,11 @@ function isDowngrade(fromRole, toRole) {
 // exactly when it appears in that same array up above.
 const ROLE_LOSS_GROUPS = [
   { roles: OWNER, label: "owner-only actions — waiving a buyer's debt, deleting records from the bin, workspace settings and provider keys, the investor report, and marking commission paid out" },
-  { roles: DIRECTORS, label: 'director-level access — the whole sales book, restructuring plans and renewing tenancies, importing and exporting data, approving commissions, the daily brief, and managing the team' },
+  { roles: DIRECTORS, label: 'director-level access — the whole sales book, restructuring plans and renewing tenancies, importing and exporting data, approving commissions, the daily brief, recording escrow holdings and releases, and managing the team' },
   { roles: MONEY_IN, label: 'recording payments, logging payment promises, and sending buyers their portal link' },
   { roles: PAPERWORK, label: 'generating, updating and downloading documents' },
   { roles: SELLERS, label: 'creating buyers and reservations' },
+  { roles: ['branch_manager'], label: "running this branch — its team, and whatever the owner has switched on for its manager" },
 ];
 
 // Every group fromRole belongs to that toRole does not — this is why it stays
@@ -314,6 +328,12 @@ const PERMISSIONS = {
   // one. It was owner/admin before this model existed and stays at the
   // equivalent tier rather than widening to collections.
   'payments.void': DIRECTORS,
+  // FEATURE — escrow tracking (migrations/096). Recording a custodian's
+  // holding, a release against it, voiding a release and attaching the
+  // custodian's paperwork. Record-keeping only: Archta never holds or moves
+  // these funds, so this is the same DIRECTORS tier as voiding a payment —
+  // a correction to the financial record — not anything owner-only.
+  'escrow.manage': DIRECTORS,
 
   // FEATURE — call/visit notes. Everyone who actually talks to a buyer
   // (selling, or chasing them) may log one; Documentation's remit is letters
@@ -432,6 +452,12 @@ const PERMISSIONS = {
   'inventory.read': ALL,
   'search.read': ALL,
   'audit.readEntity': ALL,
+  // FEATURE — escrow tracking. Every role may open it, each seeing a
+  // different slice: routes/escrow.js narrows a Sales Executive to holdings
+  // on their own reservations (isOwnRecordsOnly/salesRepIdsFor), strips
+  // every naira figure for Documentation (financial.view below) and refuses
+  // them the custodian's files, which carry amounts of their own.
+  'escrow.read': ALL,
 
   // Not a route — a content gate. "Documentation CANNOT see payments,
   // commissions, or financial amounts", so every handler that returns money
@@ -447,13 +473,163 @@ const PERMISSIONS = {
 // they click the link.
 const MAX_WORKSPACES_PER_USER = 10;
 
-function canAccess(role, action) {
+// ── Branch manager ─────────────────────────────────────────────────────────
+// Resolved here and nowhere else. A branch manager is a member of exactly one
+// branch workspace, so every action below is automatically scoped to that
+// branch's organization_id by the same filter every other role relies on —
+// what this decides is only "which of that branch's doors open".
+//
+// BASE: always on. Reading the whole branch book (a manager is not narrowed
+// to their own records the way a Sales Executive is), the branch's money
+// figures, and building the branch's own team (canInviteRole narrows WHO).
+const BRANCH_MANAGER_BASE = [
+  'dashboard.read', 'inventory.read', 'search.read', 'audit.readEntity',
+  'customers.read', 'customers.readAll', 'reservations.read',
+  'payments.read', 'payments.schedule', 'promises.read', 'atRisk.read',
+  'documents.read', 'tasks.read', 'tasks.write', 'logs.read', 'logs.write',
+  'activities.write', 'salesReps.read', 'escrow.read', 'financial.view',
+  'team.read', 'team.workload', 'team.invite', 'team.manageMembers',
+];
+
+// TOGGLES: the fixed whitelist the owner configures per manager. Defaults
+// are conservative — the two things a branch manager exists to do every day
+// (sell, and chase money in) are on; editing inventory, issuing documents,
+// reporting, commission, corrections to financial records and escrow are
+// off until the owner switches them on.
+const BRANCH_MANAGER_TOGGLES = {
+  sales: {
+    label: 'Buyers and reservations',
+    hint: 'Add and edit buyers, create reservations and change their status, message buyers, send portal links.',
+    default: true,
+    actions: ['customers.create', 'customers.update', 'reservations.create', 'reservations.updateStatus',
+      'documents.create', 'customers.portalAccess', 'messages.read', 'messages.write'],
+  },
+  collections: {
+    label: 'Collections',
+    hint: 'Record payments, send payment links, log promises, reallocate overpayments, resend receipts.',
+    default: true,
+    actions: ['payments.record', 'payments.init', 'payments.reallocate', 'payments.receipt', 'promises.write'],
+  },
+  inventory: {
+    label: 'Projects and units',
+    hint: 'Create and edit projects and units, and update construction progress.',
+    default: false,
+    actions: ['inventory.write', 'construction.manage'],
+  },
+  documents: {
+    label: 'Documents',
+    hint: 'Generate allocation letters and other documents, update their status, download them.',
+    default: false,
+    actions: ['documents.generate', 'documents.updateStatus', 'documents.download'],
+  },
+  reporting: {
+    label: 'Branch reporting',
+    hint: "This branch's operational reports, CSV exports, the daily brief and the activity log.",
+    default: false,
+    actions: ['reports.collections', 'reports.rental', 'reports.vat', 'reports.referrals', 'reports.leaderboard',
+      'reports.customExport', 'reports.heatmap', 'reports.satisfaction', 'reports.export', 'brief.read', 'audit.read'],
+  },
+  commissions: {
+    label: 'Commissions',
+    hint: "See and approve this branch's commission, tag sales reps and set their rates.",
+    default: false,
+    actions: ['commissions.read', 'commissions.readAll', 'commissions.approve', 'salesReps.write'],
+  },
+  corrections: {
+    label: 'Corrections',
+    hint: 'Void payments, restructure plans, reassign reps, renew tenancies, review hardship requests.',
+    default: false,
+    actions: ['payments.void', 'reservations.restructure', 'reservations.reassign', 'reservations.renewTenancy', 'hardship.review'],
+  },
+  escrow: {
+    label: 'Escrow records',
+    hint: 'Record escrow holdings and releases held by a lawyer or other custodian.',
+    default: false,
+    actions: ['escrow.manage'],
+  },
+};
+
+// What no base action and no toggle may ever grant, whatever the owner
+// switches on: every owner-only action in the matrix (computed, so a new one
+// is covered the day it is added), plus the organisation-wide reads a
+// director has that are not "this branch's day-to-day" — workspace settings
+// and provider keys, the approval queue, the AI assistant over the whole
+// book, bulk imports and campaigns, and the bin. Checked at load time below
+// and asserted in src/test/logic.test.js.
+const BRANCH_MANAGER_NEVER = new Set([
+  ...Object.keys(PERMISSIONS).filter((a) => PERMISSIONS[a].length === 1 && PERMISSIONS[a][0] === 'owner'),
+  'settings.read', 'settings.write', 'settings.transferOwner', 'settings.backup',
+  'group.manage', 'workspace.delete', 'approvals.view', 'ai.ask', 'imports.write',
+  'campaigns.read', 'campaigns.write', 'campaigns.send', 'customers.bulkPortalLink', 'customers.whatsappOptOut',
+  'recycle.read', 'recycle.restore', 'recycle.delete', 'documents.bulkGenerate', 'brief.generate',
+]);
+
+(function assertBranchManagerWhitelist() {
+  const all = [...BRANCH_MANAGER_BASE, ...Object.values(BRANCH_MANAGER_TOGGLES).flatMap((t) => t.actions)];
+  for (const action of all) {
+    if (!PERMISSIONS[action]) throw new Error(`permissions.js: branch manager names unknown action ${action}`);
+    if (BRANCH_MANAGER_NEVER.has(action)) throw new Error(`permissions.js: branch manager may never hold ${action}`);
+  }
+})();
+
+// Stored booleans (team_members.branch_permissions) → the effective toggle
+// set. Only whitelisted keys are read and only a real boolean overrides a
+// default, so a malformed or hostile stored value can only ever fall back to
+// the defaults, never widen anything.
+function resolveBranchToggles(stored) {
+  const raw = stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
+  const out = {};
+  for (const [key, toggle] of Object.entries(BRANCH_MANAGER_TOGGLES)) {
+    out[key] = typeof raw[key] === 'boolean' ? raw[key] : toggle.default;
+  }
+  return out;
+}
+
+// Validates an owner's edit. Unknown keys and non-booleans are refused rather
+// than silently dropped, so the editor can never believe it saved something
+// it did not.
+function validateBranchToggles(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { error: 'permissions must be an object of toggle → true/false.' };
+  }
+  const clean = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (!BRANCH_MANAGER_TOGGLES[key]) return { error: `Unknown permission "${key}".` };
+    if (typeof value !== 'boolean') return { error: `"${key}" must be true or false.` };
+    clean[key] = value;
+  }
+  return { value: clean };
+}
+
+function branchManagerActions(stored) {
+  const toggles = resolveBranchToggles(stored);
+  const actions = new Set(BRANCH_MANAGER_BASE);
+  for (const [key, toggle] of Object.entries(BRANCH_MANAGER_TOGGLES)) {
+    if (toggles[key]) toggle.actions.forEach((a) => actions.add(a));
+  }
+  for (const never of BRANCH_MANAGER_NEVER) actions.delete(never);
+  return actions;
+}
+
+// The catalogue the owner's editor draws, with this manager's current values.
+function branchToggleCatalog(stored) {
+  const values = resolveBranchToggles(stored);
+  return Object.entries(BRANCH_MANAGER_TOGGLES).map(([key, t]) => ({
+    key, label: t.label, hint: t.hint, default: t.default, enabled: values[key],
+  }));
+}
+
+// `branchPermissions` is read only for a branch_manager; for every other role
+// it is ignored entirely, so the five matrix roles behave exactly as before.
+function canAccess(role, action, branchPermissions) {
   const allowed = PERMISSIONS[action];
   // An unknown action is a programming error, and the safe reading of one is
   // "nobody". Failing open here would mean a typo in a route silently removed
   // its own gate.
   if (!allowed) return false;
-  return allowed.includes(normalizeRole(role));
+  const normalized = normalizeRole(role);
+  if (normalized === 'branch_manager') return branchManagerActions(branchPermissions).has(action);
+  return allowed.includes(normalized);
 }
 
 // A solo workspace has no membership row, so req.user.role is null and the
@@ -471,19 +647,45 @@ function rolesFor(action) {
 // Every action a role may take. Used by GET /auth/me so the browser draws the
 // same model the server enforces, rather than a second copy of these rules
 // maintained by hand in screens.js.
-function actionsFor(role) {
-  const normalized = normalizeRole(role);
-  return Object.keys(PERMISSIONS).filter((action) => PERMISSIONS[action].includes(normalized));
+function actionsFor(role, branchPermissions) {
+  return Object.keys(PERMISSIONS).filter((action) => canAccess(role, action, branchPermissions));
 }
 
 // Only the owner may hand out the deputy's job. A sales director can build
 // their own team — reps, collections, documentation — but cannot appoint
 // another director, because that is the role that can then see the whole book.
+//
+// A branch manager is appointed by the owner alone too, and may in turn invite
+// only the three operational roles — never a Head of Sales and never another
+// branch manager. (Whether the workspace is actually a branch of a group is a
+// database fact, checked by inviteService and PATCH /settings/team/:id.)
+const OWNER_APPOINTED_ROLES = ['sales_director', 'branch_manager'];
+
 function canInviteRole(inviterRole, targetRole) {
   if (!INVITABLE_ROLES.includes(targetRole)) return false;
   if (!canAccess(inviterRole, 'team.invite')) return false;
-  if (targetRole === 'sales_director') return normalizeRole(inviterRole) === 'owner';
+  if (OWNER_APPOINTED_ROLES.includes(targetRole)) return normalizeRole(inviterRole) === 'owner';
   return true;
+}
+
+// May `callerRole` change (re-role or remove) a member who currently holds
+// `targetRole`? Returns null when allowed, or the sentence to refuse with.
+// Owner, Head of Sales and Branch Manager rows are the owner's to change:
+// otherwise a Head of Sales could remove the owner who appointed them (the
+// gap this closes), and a branch manager could demote a director or a peer.
+// Re-activating a row, or setting a role to the value it already has, is not
+// a change. The last-owner rule is separate and stays in the route, since
+// it needs a count.
+const PROTECTED_MEMBER_ROLES = ['owner', 'sales_director', 'branch_manager'];
+
+function memberChangeRefusal(callerRole, targetRole, { role, status } = {}) {
+  const changesRole = Boolean(role) && role !== targetRole;
+  const removes = status === 'removed';
+  if (!changesRole && !removes) return null;
+  if (normalizeRole(callerRole) === 'owner') return null;
+  if (!PROTECTED_MEMBER_ROLES.includes(targetRole)) return null;
+  return `Only the workspace owner can change or remove ${
+    targetRole === 'owner' ? 'an owner' : `a ${ROLE_LABELS[targetRole]}`}.`;
 }
 
 // True when adding one more workspace would put this person past the cap.
@@ -499,6 +701,12 @@ function wouldExceedWorkspaceCap(currentCount) {
 // true about their job, which "Forbidden" does not.
 function denialMessage(role, action) {
   const label = ROLE_LABELS[normalizeRole(role)] || 'This role';
+  if (normalizeRole(role) === 'branch_manager') {
+    const toggle = Object.values(BRANCH_MANAGER_TOGGLES).find((t) => t.actions.includes(action));
+    return toggle && !BRANCH_MANAGER_NEVER.has(action)
+      ? `${label} cannot do this unless the owner switches on "${toggle.label}" for you.`
+      : `${label} cannot do this.`;
+  }
   const who = rolesFor(action).map((r) => ROLE_LABELS[r] || r);
   return who.length
     ? `${label} cannot do this. Allowed: ${who.join(', ')}.`
@@ -507,6 +715,15 @@ function denialMessage(role, action) {
 
 module.exports = {
   ROLES,
+  MATRIX_ROLES,
+  BRANCH_MANAGER_BASE,
+  BRANCH_MANAGER_TOGGLES,
+  BRANCH_MANAGER_NEVER,
+  resolveBranchToggles,
+  validateBranchToggles,
+  branchToggleCatalog,
+  memberChangeRefusal,
+  PROTECTED_MEMBER_ROLES,
   ROLE_LABELS,
   INVITABLE_ROLES,
   PERMISSIONS,

@@ -92,10 +92,15 @@ async function createInvite({ orgId, inviterRole, inviterUserId, inviterEmail, e
     // Named specifically rather than generically: the one case a director
     // hits is trying to appoint another director, and "only the chairman can"
     // is the actual answer.
-    throw forbidden(role === 'sales_director'
-      ? 'Only the workspace owner can invite a Head of Sales.'
+    throw forbidden(role === 'sales_director' || role === 'branch_manager'
+      ? `Only the workspace owner can invite a ${ROLE_LABELS[role]}.`
       : `${ROLE_LABELS[inviterRole] || 'This role'} cannot invite a ${ROLE_LABELS[role] || role}.`);
   }
+
+  // A Branch Manager manages a BRANCH — a workspace that belongs to a group
+  // (migrations/021). In a standalone workspace the role would mean nothing
+  // the Head of Sales role does not already cover.
+  if (role === 'branch_manager') await assertIsBranch(orgId);
 
   // Self-invite at a lower role is how somebody would otherwise demote
   // themselves without another owner's say-so — canInviteRole above already
@@ -201,6 +206,15 @@ async function createInvite({ orgId, inviterRole, inviterUserId, inviterEmail, e
     // how the reset and verification flows stay testable locally.
     dev_invite_url: env.isDev && !env.resend.apiKey ? inviteUrl(token) : undefined,
   };
+}
+
+async function assertIsBranch(teamId) {
+  const { data, error } = await supabaseAdmin
+    .from('teams').select('id, parent_organization_id').eq('id', teamId).maybeSingle();
+  if (error) throw error;
+  if (!data || !data.parent_organization_id) {
+    throw badRequest('A Branch Manager can only be invited into a workspace that is a branch of a group.');
+  }
 }
 
 async function sendInviteEmail({ orgId, to, role, token, teamName, joinedDirectly }) {
@@ -388,4 +402,5 @@ module.exports = {
   claimPendingInvites,
   workspaceCountFor,
   inviteUrl,
+  assertIsBranch,
 };

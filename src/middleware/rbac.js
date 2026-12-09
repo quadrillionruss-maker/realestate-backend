@@ -29,10 +29,19 @@
 const { canAccess, denialMessage, normalizeRole } = require('../services/permissions');
 const { supabaseAdmin } = require('./orgContext');
 
+// can(req, 'financial.view') — the one way a handler asks a permission
+// question about the caller. It carries the branch manager's toggles
+// (req.orgBranchPermissions) along with the role; calling canAccess with
+// req.orgRole alone would silently answer as if every toggle were at its
+// default.
+function can(req, action) {
+  return canAccess(req.orgRole, action, req.orgBranchPermissions);
+}
+
 // requirePermission('payments.waive') — mounted per route, after orgContext.
 function requirePermission(action) {
   return function (req, res, next) {
-    if (!canAccess(req.orgRole, action)) {
+    if (!can(req, action)) {
       return res.status(403).json({
         success: false,
         code: 'forbidden',
@@ -48,7 +57,7 @@ function requirePermission(action) {
 // sales director and 'paid' for the owner alone, and that cannot be a
 // middleware because it depends on what was posted.
 function assertPermission(req, res, action) {
-  if (canAccess(req.orgRole, action)) return true;
+  if (can(req, action)) return true;
   res.status(403).json({
     success: false,
     code: 'forbidden',
@@ -100,6 +109,7 @@ function isOwnRecordsOnly(role) {
 const MATCHES_NOTHING = '00000000-0000-0000-0000-000000000000';
 
 module.exports = {
+  can,
   requirePermission,
   assertPermission,
   salesRepIdsFor,

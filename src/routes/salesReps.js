@@ -1,7 +1,6 @@
 const express = require('express');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { requirePermission } = require('../middleware/rbac');
-const { canAccess } = require('../services/permissions');
+const { can, requirePermission } = require('../middleware/rbac');
 const { audit } = require('../services/auditService');
 const router = express.Router();
 
@@ -11,7 +10,7 @@ const router = express.Router();
 // hide from that role ("Documentation never sees a naira figure",
 // CLAUDE.md) — same pattern routes/customers.js and routes/search.js
 // already use for their own financial fields.
-const stripCommissionRate = (req, rep) => (canAccess(req.orgRole, 'financial.view') ? rep : { ...rep, commission_rate: null });
+const stripCommissionRate = (req, rep) => (can(req, 'financial.view') ? rep : { ...rep, commission_rate: null });
 
 // A sales rep is a platform user tagged for this product, joined here to their
 // profile so the UI can show a name rather than a UUID.
@@ -163,7 +162,7 @@ router.get('/:id/summary', requirePermission('salesReps.read'), async (req, res,
       .neq('id', rep.id);
 
     // AUDIT FIX (R2/R3) — same commission_rate boundary as the list above.
-    const canSeeFinancials = canAccess(req.orgRole, 'financial.view');
+    const canSeeFinancials = can(req, 'financial.view');
 
     res.json({
       rep: {

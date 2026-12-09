@@ -1601,13 +1601,29 @@
   // map (owner, sales_director, and no role at all — a solo account) means
   // "everything", since neither role has a restricted list in the spec.
   var NAV_BY_ROLE = {
-    sales_rep: ['dashboard', 'customers', 'reservations', 'payments', 'commissions', 'projects', 'units'],
-    collections: ['dashboard', 'at-risk', 'payments', 'customers', 'tasks'],
-    documentation: ['dashboard', 'documents', 'customers', 'reservations'],
+    sales_rep: ['dashboard', 'customers', 'reservations', 'payments', 'escrow', 'commissions', 'projects', 'units'],
+    collections: ['dashboard', 'at-risk', 'payments', 'escrow', 'customers', 'tasks'],
+    documentation: ['dashboard', 'documents', 'customers', 'reservations', 'escrow'],
+  };
+
+  // A Branch Manager's nav is not a fixed list: the owner switches parts of
+  // the role on and off (migrations/097), so each item shows exactly when the
+  // permission behind it is in GET /auth/me's list. Group, approvals,
+  // campaigns and the AI assistant are organisation-wide and never appear.
+  var NAV_PERMISSION_FOR_BRANCH_MANAGER = {
+    dashboard: 'dashboard.read', customers: 'customers.read', reservations: 'reservations.read',
+    payments: 'payments.read', escrow: 'escrow.read', 'at-risk': 'atRisk.read', tasks: 'tasks.read',
+    logs: 'logs.read', projects: 'inventory.read', units: 'inventory.read', documents: 'documents.read',
+    commissions: 'commissions.read', reports: 'reports.collections', settings: 'team.read',
   };
 
   function applyNavForRole(role) {
     var visible = NAV_BY_ROLE[role] || null; // null = everything
+    if (role === 'branch_manager') {
+      visible = Object.keys(NAV_PERMISSION_FOR_BRANCH_MANAGER).filter(function (nav) {
+        return can(NAV_PERMISSION_FOR_BRANCH_MANAGER[nav]);
+      });
+    }
     qsa('[data-nav]').forEach(function (link) {
       var show = !visible || visible.indexOf(link.dataset.nav) !== -1;
       link.classList.toggle('hidden', !show);

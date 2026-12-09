@@ -9,8 +9,10 @@ const { audit } = require('../services/auditService');
 const auth = require('../services/authService');
 const invites = require('../services/inviteService');
 const {
-  ROLE_LABELS, INVITABLE_ROLES, canInviteRole, isDowngrade, capabilitiesLostGoingFrom, normalizeRole,
+  ROLE_LABELS, INVITABLE_ROLES, canInviteRole, isDowngrade, capabilitiesLostGoingFrom,
+  memberChangeRefusal, branchToggleCatalog,
 } = require('../services/permissions');
+const groups = require('../services/groupService');
 const { uploadTeamLogo } = require('../services/documentStorage');
 const { encrypt, last4 } = require('../utils/credentials');
 const { verifyPaystackKey } = require('../services/paystackService');
@@ -802,27 +804,34 @@ router.get('/team', requirePermission('team.read'), async (req, res, next) => {
     }
 
     const [team, members] = await Promise.all([
-      supabaseAdmin.from('teams').select('id, name, owner_id, logo_url, created_at').eq('id', req.orgId).maybeSingle(),
+      supabaseAdmin.from('teams').select('id, name, owner_id, logo_url, created_at, parent_organization_id').eq('id', req.orgId).maybeSingle(),
       // last_login_at answers the question an MD actually has about a team —
       // "is my collections officer working today?" — without any of the
       // keystroke-level monitoring that question usually turns into.
       supabaseAdmin.from('team_members')
-        .select('id, role, invited_role, invite_expires_at, status, invited_email, joined_at, users(id, email, full_name, last_login_at)')
+        .select('id, role, invited_role, invite_expires_at, status, invited_email, joined_at, branch_permissions, users(id, email, full_name, last_login_at)')
         .eq('team_id', req.orgId),
     ]);
     if (team.error) throw team.error;
     if (members.error) throw members.error;
 
     const presence = await presenceByUserId(req.orgId, (members.data || []).map((m) => m.users?.id).filter(Boolean));
+    // A Branch Manager only exists in a workspace that is a branch of a group
+    // (migrations/021, 097) — the role is not offered anywhere else.
+    const isBranch = Boolean(team.data?.parent_organization_id);
+    const canConfigureBranchManagers = isBranch && canInviteRole(req.orgRole, 'branch_manager');
 
     res.json({
       is_team: true,
       team: team.data,
+      is_branch: isBranch,
+      can_configure_branch_managers: canConfigureBranchManagers,
       // Which roles THIS caller may hand out, so the invite form draws the
       // right dropdown rather than offering a Head of Sales to a Head of Sales
       // and letting the API refuse it after they have typed the address.
       invitable_roles: INVITABLE_ROLES
         .filter((role) => canInviteRole(req.orgRole, role))
+        .filter((role) => role !== 'branch_manager' || isBranch)
         .map((role) => ({ role, label: ROLE_LABELS[role] })),
       members: (members.data || []).map((m) => ({
         id: m.id,
@@ -839,6 +848,12 @@ router.get('/team', requirePermission('team.read'), async (req, res, next) => {
         status: m.status,
         joined_at: m.joined_at,
         last_login_at: m.users?.last_login_at || null,
+        // Whether THIS caller may re-role or remove this row — the same
+        // permissions.memberChangeRefusal PATCH /team/:id enforces.
+        manageable: !memberChangeRefusal(req.orgRole, m.role, { status: 'removed' }),
+        // The owner's toggle editor for a branch manager (migrations/097).
+        branch_permissions: (m.role === 'branch_manager' || m.invited_role === 'branch_manager')
+          ? branchToggleCatalog(m.branch_permissions) : undefined,
         ...presenceFields(m.users?.id ? presence[m.users.id] : null),
       })),
     });
@@ -1075,6 +1090,28 @@ router.get('/team/:id/workload', requirePermission('team.workload'), async (req,
 // leaving "the owner left the company" with no route through the product at
 // all. Owner-only — a Head of Sales can manage members, but handing off the
 // workspace itself is the current owner's call alone.
+// A branch manager's toggles (migrations/097), from the branch's own team
+// settings. Whoever may appoint a Branch Manager (permissions.canInviteRole —
+// the owner) may configure one; the whitelist and its validation live in
+// permissions.js. Takes effect on the manager's very next request, since
+// auth.js reads branch_permissions fresh every time.
+router.patch('/team/:id/branch-permissions', async (req, res, next) => {
+  try {
+    if (!canInviteRole(req.orgRole, 'branch_manager')) {
+      return res.status(403).json({ error: 'Only the workspace owner can configure a Branch Manager.' });
+    }
+    const result = await groups.setBranchManagerPermissions(req.orgId, req.params.id, req.body?.permissions);
+    audit(req, {
+      action: 'team.branch_permissions_updated',
+      entityType: 'team_members',
+      entityId: req.params.id,
+      summary: 'Branch Manager permissions updated',
+      metadata: { before: result.before, after: result.after },
+    });
+    res.json({ id: result.id, permissions: result.permissions });
+  } catch (e) { next(e); }
+});
+
 router.post('/team/transfer-owner', requirePermission('settings.transferOwner'), async (req, res, next) => {
   try {
     const { member_id } = req.body || {};
@@ -1175,15 +1212,19 @@ router.patch('/team/:id', requirePermission('team.manageMembers'), async (req, r
 
     // canInviteRole above only checks the role being GRANTED, never the
     // target row's current one — so on its own it would let one director
-    // demote or remove a peer director with nothing but their own
-    // confirm_downgrade click. Only the owner may invite a director
-    // (canInviteRole), so only the owner may re-role or remove one, for the
-    // same reason: that is the role that can see the whole book.
-    if (member.role === 'sales_director' && normalizeRole(req.orgRole) !== 'owner'
-      && ((updates.role && updates.role !== 'sales_director') || updates.status === 'removed')) {
-      return res.status(403).json({
-        error: 'Only the workspace owner can change or remove a Head of Sales.',
-      });
+    // demote or remove a peer director, or the owner who appointed them,
+    // with nothing but their own confirm_downgrade click. Owner, Head of
+    // Sales and Branch Manager rows are the owner's alone to change
+    // (permissions.memberChangeRefusal — the one place this rule lives).
+    const refusal = memberChangeRefusal(req.orgRole, member.role, updates);
+    if (refusal) return res.status(403).json({ error: refusal });
+
+    if (updates.role === 'branch_manager' && member.role !== 'branch_manager') {
+      try {
+        await invites.assertIsBranch(req.orgId);
+      } catch (err) {
+        return res.status(err.statusCode || 400).json({ error: err.message });
+      }
     }
 
     // Removing or demoting the LAST owner leaves a workspace nobody can

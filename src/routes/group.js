@@ -9,7 +9,21 @@
 const express = require('express');
 const { requirePermission } = require('../middleware/rbac');
 const group = require('../services/groupService');
+const invites = require('../services/inviteService');
+const auth = require('../services/authService');
+const { audit } = require('../services/auditService');
+const { ROLE_LABELS } = require('../services/permissions');
 const router = express.Router();
+
+// Branch-manager actions taken from the group screen are recorded in the
+// BRANCH's own audit log — that is the workspace whose team changed — not in
+// whichever workspace the group owner's browser happens to be switched into.
+function auditInBranch(req, teamId, entry) {
+  return audit({
+    orgId: teamId, userId: req.userId, user: req.user,
+    headers: req.headers, ip: req.ip, socket: req.socket,
+  }, entry);
+}
 
 // A caller who owns no group and holds no branch grant gets an honest "you
 // don't have one" rather than a 403 — this isn't a permission the caller
@@ -78,6 +92,62 @@ router.delete('/branches/:teamId/access/:userId', requirePermission('group.manag
   try {
     const result = await group.revokeBranchAccess(req.userId, req.params.teamId, req.params.userId);
     res.json(result);
+  } catch (e) { next(e); }
+});
+
+// ── Branch managers (migrations/097) ─────────────────────────────────────
+// The group owner (MD) inviting into a specific branch — a full team invite
+// through inviteService, the same seven-day link, pending row, claim at
+// registration and ten-workspace cap as any other. Acts as that branch's
+// owner, which group ownership already implies (attachBranch requires the
+// group owner to own each branch they fold in).
+router.post('/branches/:teamId/invite', requirePermission('group.manage'), async (req, res, next) => {
+  try {
+    const team = await group.assertOwnsBranch(req.userId, req.params.teamId);
+    const email = auth.normalizeEmail(req.body?.email);
+    if (!email) return res.status(400).json({ error: 'email is required' });
+
+    const result = await invites.createInvite({
+      orgId: team.id,
+      inviterRole: 'owner',
+      inviterUserId: req.userId,
+      inviterEmail: req.user.email,
+      email,
+      role: req.body?.role || 'branch_manager',
+      teamName: team.name,
+    });
+
+    auditInBranch(req, team.id, {
+      action: 'team.invited',
+      entityType: 'team_members',
+      entityId: result.member.id,
+      summary: `Invited ${email} as ${ROLE_LABELS[result.invited_role] || result.invited_role} from the group dashboard`
+        + (result.joined_immediately ? ' — they already had an account and joined immediately' : ''),
+      metadata: { email, role: result.invited_role, existing_account: result.joined_immediately, emailed: result.emailed, via: 'group' },
+    });
+    res.status(201).json(result);
+  } catch (e) { next(e); }
+});
+
+router.get('/branches/:teamId/managers', requirePermission('group.manage'), async (req, res, next) => {
+  try {
+    const team = await group.assertOwnsBranch(req.userId, req.params.teamId);
+    res.json({ branch_id: team.id, branch_name: team.name, managers: await group.listBranchManagers(team.id) });
+  } catch (e) { next(e); }
+});
+
+router.patch('/branches/:teamId/managers/:memberId', requirePermission('group.manage'), async (req, res, next) => {
+  try {
+    const team = await group.assertOwnsBranch(req.userId, req.params.teamId);
+    const result = await group.setBranchManagerPermissions(team.id, req.params.memberId, req.body?.permissions);
+    auditInBranch(req, team.id, {
+      action: 'team.branch_permissions_updated',
+      entityType: 'team_members',
+      entityId: req.params.memberId,
+      summary: 'Branch Manager permissions updated from the group dashboard',
+      metadata: { before: result.before, after: result.after },
+    });
+    res.json({ id: result.id, permissions: result.permissions });
   } catch (e) { next(e); }
 });
 

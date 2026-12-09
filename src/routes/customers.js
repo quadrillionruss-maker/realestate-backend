@@ -1,7 +1,6 @@
 const express = require('express');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { requirePermission, isOwnRecordsOnly, assertPermission, MATCHES_NOTHING } = require('../middleware/rbac');
-const { canAccess } = require('../services/permissions');
+const { can, requirePermission, isOwnRecordsOnly, assertPermission, MATCHES_NOTHING } = require('../middleware/rbac');
 const { issuePortalToken, portalUrl } = require('../services/portalService');
 const notify = require('../services/notificationService');
 const { audit } = require('../services/auditService');
@@ -135,7 +134,7 @@ router.get('/', requirePermission('customers.read'), async (req, res, next) => {
     // SECTION 3 — credit_score is a judgment built from payment behaviour,
     // the same category of fact as an amount. Documentation, who "must
     // never see what a buyer paid", does not see this either.
-    const rows = canAccess(req.orgRole, 'financial.view')
+    const rows = can(req, 'financial.view')
       ? data
       : (data || []).map((c) => ({ ...c, credit_score: null }));
 
@@ -230,7 +229,7 @@ router.get('/:id', requirePermission('customers.read'), async (req, res, next) =
       return res.status(404).json({ error: 'Customer not found' });
     }
 
-    if (canAccess(req.orgRole, 'financial.view')) {
+    if (can(req, 'financial.view')) {
       // Paid-so-far per installment, so the buyer panel can show a part
       // payment and pre-fill Record with what is actually still owed —
       // the same figures GET /payments/schedule gives the Payments panel:
@@ -258,7 +257,7 @@ router.get('/:id', requirePermission('customers.read'), async (req, res, next) =
     // only (the same tier that reviews these requests — permissions.js's
     // hardship.review — since a count with no way to act on it is just a
     // number nobody else on the team needs).
-    if (canAccess(req.orgRole, 'hardship.review')) {
+    if (can(req, 'hardship.review')) {
       const { data: hardshipRows } = await supabaseAdmin
         .from('re_hardship_requests')
         .select('status')
@@ -274,7 +273,7 @@ router.get('/:id', requirePermission('customers.read'), async (req, res, next) =
 
     // FEATURE — unread message badge on the buyer drawer, for whoever can
     // read this thread at all (messages.read — same tier that can open it).
-    if (canAccess(req.orgRole, 'messages.read')) {
+    if (can(req, 'messages.read')) {
       data.unread_messages = await messages.unreadCountForCustomer(req.orgId, data.id, 'buyer');
     }
 
@@ -298,7 +297,7 @@ router.get('/:id/decisions', requirePermission('customers.read'), async (req, re
     if (!customer) return res.status(404).json({ error: 'Customer not found' });
 
     const rows = await decisionLedger.getForCustomer(req.orgId, customer.id);
-    res.json(canAccess(req.orgRole, 'financial.view')
+    res.json(can(req, 'financial.view')
       ? rows
       : rows.map((r) => ({ ...r, amount_recovered: null })));
   } catch (e) { next(e); }
@@ -649,7 +648,7 @@ router.post('/:id/unblacklist', requirePermission('customers.blacklist'), async 
 // any other financial content on this buyer.
 router.get('/:id/credit-score', requirePermission('customers.read'), async (req, res, next) => {
   try {
-    if (!canAccess(req.orgRole, 'financial.view')) {
+    if (!can(req, 'financial.view')) {
       return res.status(403).json({ success: false, error: 'This role cannot view financial standing.' });
     }
 

@@ -1,9 +1,8 @@
 const express = require('express');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
+const { can, requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
 const { lagosToday } = require('../services/overdueService');
 const { describeStage, isAtRisk } = require('../services/escalationService');
-const { canAccess } = require('../services/permissions');
 const projectHealth = require('../services/projectHealthService');
 const onboarding = require('../services/onboardingService');
 const router = express.Router();
@@ -116,10 +115,11 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
       unitsQuery,
       supabaseAdmin.from('re_tasks')
         .select('id, source').eq('organization_id', orgId).eq('status', 'open'),
-      // The brief is Owner/Sales Director only — Collections and a Sales
-      // Executive get no strategic brief at all (their own narrower reasons
-      // are handled below), so there is nothing to fetch for them.
-      (req.orgRole === 'owner' || req.orgRole === 'sales_director')
+      // The brief is brief.read — Owner/Sales Director, plus a Branch Manager
+      // whose owner switched on reporting. Collections and a Sales Executive
+      // get no strategic brief at all (their own narrower reasons are handled
+      // below), so there is nothing to fetch for them.
+      can(req, 'brief.read')
         ? supabaseAdmin.from('re_ai_briefs')
             .select('summary, payload, brief_date, generated_by').eq('organization_id', orgId)
             .order('brief_date', { ascending: false }).limit(1).maybeSingle()
@@ -139,7 +139,7 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
     // (projectHealthService.criticalProjects), not a single supabaseAdmin
     // call the generic error-check loop just above could validate the
     // same way.
-    const criticalProjects = canAccess(req.orgRole, 'projectHealth.read')
+    const criticalProjects = can(req, 'projectHealth.read')
       ? await projectHealth.criticalProjects(orgId).catch((err) => {
           console.warn('[dashboard] could not load critical projects:', err.message);
           return [];

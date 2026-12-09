@@ -406,6 +406,15 @@ changes, `connect-src` in `frontend/vercel.json` needs the same update
 `frontend/config.js` does — JSON has no comment syntax to leave a note
 in-file, which is why this paragraph is where that note lives instead.
 
+`connect-src` also names the **production Supabase project's origin**,
+because `R.openRemoteFile()` fetches a signed Storage URL as a blob (so the
+token never sits in a tab's address bar). Without it every document,
+receipt and escrow-document download fails with "Failed to fetch" — which
+it did, from the day `openRemoteFile` shipped until this host was added.
+Moving to a different Supabase project means updating that entry too.
+`server.js`'s own helmet CSP derives the same origin from `SUPABASE_URL`, so
+it needs no edit.
+
 ## Before first use
 
 1. Run every file in `migrations/`, in numeric order, in the Supabase SQL

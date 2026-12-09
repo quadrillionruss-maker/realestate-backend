@@ -38,6 +38,10 @@ const DELETABLE = new Set([
   're_projects', 're_units', 're_customers', 're_sales_reps', 're_reservations',
   're_installment_plans', 're_installment_schedule', 're_payments', 're_documents',
   're_tasks', 're_commissions', 're_payment_promises', 're_ai_briefs',
+  // Escrow (migrations/096): only a holding is deleted directly (recycle.js
+  // 'escrow'). Its releases are never deleted on their own — a wrong release
+  // is voided — they leave and come back with their holding.
+  're_escrow_holdings',
 ]);
 
 // What a delete takes with it, and the column that links child to parent.
@@ -79,7 +83,9 @@ const CHILDREN = {
     ['re_hardship_requests', 'reservation_id'],
     ['re_satisfaction_surveys', 'reservation_id'],
     ['re_joint_sales', 'reservation_id'],
+    ['re_escrow_holdings', 'reservation_id'],
   ],
+  re_escrow_holdings: [['re_escrow_releases', 'holding_id'], ['re_escrow_documents', 'holding_id']],
   re_installment_plans: [['re_installment_schedule', 'plan_id']],
   re_installment_schedule: [['re_payments', 'schedule_id'], ['re_payment_promises', 'schedule_id']],
   re_payments: [['re_commissions', 'payment_id']],

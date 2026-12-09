@@ -55,7 +55,12 @@ app.use(helmet({
       // NOTE: this is what the served app itself may call out to, not who may
       // call in — env.cors.allowedOrigins (below, in the CORS section) answers
       // the opposite question and does not belong here.
-      connectSrc: ["'self'", 'https://accounts.google.com'],
+      // The Supabase project's own origin: R.openRemoteFile() fetches a
+      // signed Storage URL as a blob (so the token never sits in a tab's
+      // address), and without this every document, receipt and escrow
+      // download was refused by this very policy. Exactly this project's
+      // origin, from config — never a *.supabase.co wildcard.
+      connectSrc: ["'self'", 'https://accounts.google.com', new URL(env.supabase.url).origin],
       frameSrc: ['https://accounts.google.com'],
       objectSrc: ["'none'"],
       baseUri: ["'self'"],
@@ -177,6 +182,9 @@ const UPLOAD_JSON_ROUTES = [
   // it can exceed the 2mb default.
   ['/api/re/customers/import', '6mb'],
   ['/api/re/units/import', '6mb'],
+  // Escrow custodian documents: same 6MB ceiling as a snagging photo
+  // (documentStorage.uploadPrivateMedia).
+  ['/api/re/escrow/:id/documents', '10mb'],
 ];
 for (const [path, limit] of UPLOAD_JSON_ROUTES) {
   app.use(path, express.json({ limit }));

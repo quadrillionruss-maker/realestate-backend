@@ -335,7 +335,9 @@ router.get('/me', authenticate, async (req, res, next) => {
       // What THIS role may do, resolved once here so the browser draws the
       // same model the server enforces rather than a second copy of the
       // rules maintained by hand in screens.js.
-      permissions: actionsFor(role),
+      // For a branch_manager this includes the owner's toggles for this
+      // branch (migrations/097); for every other role they are ignored.
+      permissions: actionsFor(role, req.user.branch_permissions),
       workspaces,
       is_group_owner: groups.length > 0,
       is_branch_viewer: grantedBranches.length > 0,

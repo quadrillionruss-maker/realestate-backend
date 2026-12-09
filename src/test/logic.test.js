@@ -356,7 +356,12 @@ async function testAsync(name, fn) {
 // returns the same { code: '23505', message, details } PostgREST does.
 function fakeSupabaseStore(tables, uniques = {}) {
   const rowsOf = (table) => (tables[table] = tables[table] || []);
-  const val = (row, col) => (row[col] === undefined ? null : row[col]);
+  // A dotted column ('re_reservations.sales_rep_id') is PostgREST's filter on
+  // an embedded resource; here it follows the same path into the seeded row.
+  const val = (row, col) => {
+    const v = col.includes('.') ? col.split('.').reduce((o, k) => (o == null ? undefined : o[k]), row) : row[col];
+    return v === undefined ? null : v;
+  };
   let nextId = 1;
   return function from(table) {
     const filters = [];
@@ -420,6 +425,461 @@ async function withFakeStore(tables, fn, uniques) {
   try { return await fn(); } finally { supabaseRaw.from = original; }
 }
 
+
+async function runEscrowTests() {
+  section('Escrow tracking — permissions, the hard rule, redaction, cascade (migrations/096)');
+  const escrow = require('../services/escrowService');
+  const { CHILDREN, softDelete, restore } = require('../services/softDelete');
+  const { SOFT_DELETABLE } = require('../middleware/orgContext');
+  const ORG = 'org-esc';
+
+  test('escrow.manage is owner and sales director only', () => {
+    assert.ok(canAccess('owner', 'escrow.manage'));
+    assert.ok(canAccess('sales_director', 'escrow.manage'));
+    for (const role of ['sales_rep', 'collections', 'documentation']) {
+      assert.strictEqual(canAccess(role, 'escrow.manage'), false, role);
+    }
+  });
+
+  test('every role can open escrow; collections views, documentation has no financial.view', () => {
+    for (const role of ['owner', 'sales_director', 'sales_rep', 'collections', 'documentation']) {
+      assert.ok(canAccess(role, 'escrow.read'), role);
+    }
+    assert.ok(canAccess('collections', 'financial.view'));
+    assert.strictEqual(canAccess('documentation', 'financial.view'), false);
+  });
+
+  test('the hard rule: escrowService imports nothing that can move money or message anyone', () => {
+    const source = require('fs').readFileSync(require.resolve('../services/escrowService'), 'utf8');
+    const requires = [...source.matchAll(/require\(\s*['"]([^'"]+)['"]\s*\)/g)].map((m) => m[1]);
+    for (const banned of ['paystack', 'notification', 'whatsapp', 'campaign', 'portalNotification', 'push']) {
+      assert.ok(!requires.some((r) => r.toLowerCase().includes(banned.toLowerCase())), `escrowService requires ${banned}: ${requires.join(', ')}`);
+    }
+    const routeSource = require('fs').readFileSync(require.resolve('../routes/escrow'), 'utf8');
+    assert.ok(!/paystack|notificationService/i.test(routeSource.replace(/\/\/.*$/gm, '')), 'routes/escrow.js must not reach a money mover');
+  });
+
+  test('the disclaimer is the exact sentence every escrow screen shows', () => {
+    assert.strictEqual(escrow.DISCLAIMER, 'Archta records this information only. It does not hold or move these funds.');
+  });
+
+  test('redactHolding leaves no naira figure anywhere for documentation', () => {
+    const redacted = escrow.redactHolding({
+      id: 'h1', amount_held: 5000000, released_total: 2000000, outstanding: 3000000, custodian_name: 'Adeyemi & Co',
+      releases: [{ id: 'r1', amount: 2000000, recipient: 'Developer' }],
+      payment: { id: 'p1', amount: 5000000, paid_at: '2026-01-01' },
+    });
+    assert.strictEqual(redacted.amount_held, null);
+    assert.strictEqual(redacted.released_total, null);
+    assert.strictEqual(redacted.outstanding, null);
+    assert.strictEqual(redacted.releases[0].amount, null);
+    assert.strictEqual(redacted.payment.amount, null);
+    assert.strictEqual(redacted.custodian_name, 'Adeyemi & Co', 'non-money facts stay');
+    assert.strictEqual(redacted.releases[0].recipient, 'Developer');
+  });
+
+  test('totals add held and released (voids already excluded by the database), outstanding is the difference', () => {
+    assert.deepStrictEqual(escrow.totalsFor([
+      { amount_held: '10000000.00', released_total: '4000000.00' },
+      { amount_held: '2500000.50', released_total: '0' },
+    ]), { count: 2, amount_held: 12500000.5, released: 4000000, outstanding: 8500000.5 });
+  });
+
+  test('the database refusing an over-release becomes a 409 a person can read', () => {
+    const err = escrow.translateDbError({ message: 'ESCROW_RELEASE_EXCEEDS_HELD', detail: '10000000' });
+    assert.strictEqual(err.statusCode, 409);
+    assert.match(err.message, /past the amount held/);
+    assert.strictEqual(escrow.translateDbError({ message: 'ESCROW_RELEASE_IMMUTABLE' }).statusCode, 409);
+    const other = { message: 'connection reset' };
+    assert.strictEqual(escrow.translateDbError(other), other, 'anything else propagates as itself');
+  });
+
+  test('amounts must be positive naira with at most two decimals', () => {
+    assert.strictEqual(escrow.parseAmount('1500000.25'), 1500000.25);
+    assert.throws(() => escrow.parseAmount(0), /positive/);
+    assert.throws(() => escrow.parseAmount(-5), /positive/);
+    assert.throws(() => escrow.parseAmount('1.234'), /two decimal/);
+  });
+
+  test('soft-delete wiring: reservation → holding → releases and documents; all three live-filtered', () => {
+    assert.ok(CHILDREN.re_reservations.some(([t, fk]) => t === 're_escrow_holdings' && fk === 'reservation_id'));
+    assert.deepStrictEqual(CHILDREN.re_escrow_holdings,
+      [['re_escrow_releases', 'holding_id'], ['re_escrow_documents', 'holding_id']]);
+    for (const t of ['re_escrow_holdings', 're_escrow_releases', 're_escrow_documents']) assert.ok(SOFT_DELETABLE.has(t), t);
+  });
+
+  const seed = () => ({
+    re_reservations: [
+      { id: 'res-mine', organization_id: ORG, sales_rep_id: 'rep-me', status: 'confirmed', unit_id: null, deleted_at: null },
+      { id: 'res-other', organization_id: ORG, sales_rep_id: 'rep-other', status: 'confirmed', unit_id: null, deleted_at: null },
+    ],
+    re_sales_reps: [
+      { id: 'rep-me', organization_id: ORG, user_id: 'u-rep', deleted_at: null },
+      { id: 'rep-other', organization_id: ORG, user_id: 'u-other', deleted_at: null },
+    ],
+    re_escrow_holdings: [
+      { id: 'h-mine', organization_id: ORG, reservation_id: 'res-mine', custodian_name: 'A Chambers', amount_held: 1000000,
+        released_total: 400000, status: 'partially_released', received_on: '2026-01-01', deleted_at: null,
+        re_reservations: { id: 'res-mine', sales_rep_id: 'rep-me', status: 'confirmed' } },
+      { id: 'h-other', organization_id: ORG, reservation_id: 'res-other', custodian_name: 'B Chambers', amount_held: 3000000,
+        released_total: 0, status: 'held', received_on: '2026-01-02', deleted_at: null,
+        re_reservations: { id: 'res-other', sales_rep_id: 'rep-other', status: 'confirmed' } },
+    ],
+    re_escrow_releases: [
+      { id: 'rel-1', organization_id: ORG, holding_id: 'h-mine', amount: 400000, recipient: 'Developer', voided_at: null, deleted_at: null },
+    ],
+    re_escrow_documents: [
+      { id: 'doc-1', organization_id: ORG, holding_id: 'h-mine', storage_path: 'x/y.pdf', doc_kind: 'custodian_confirmation', deleted_at: null },
+    ],
+  });
+  const reqAs = (role, userId = 'u-1') => ({
+    orgId: ORG, orgRole: role, userId, user: { email: `${role}@example.test` }, headers: {}, ip: '127.0.0.1',
+  });
+
+  await testAsync('a sales rep lists only holdings on their own reservations (via re_sales_reps, not users)', async () => {
+    const result = await withFakeStore(seed(), () => escrow.listHoldings(reqAs('sales_rep', 'u-rep')));
+    assert.deepStrictEqual(result.holdings.map((h) => h.id), ['h-mine']);
+  });
+
+  await testAsync('a sales rep with no re_sales_reps row sees nothing, not everything', async () => {
+    const result = await withFakeStore(seed(), () => escrow.listHoldings(reqAs('sales_rep', 'u-untagged')));
+    assert.deepStrictEqual(result.holdings, []);
+  });
+
+  await testAsync('a sales rep opening another rep\'s holding gets a 404', async () => {
+    await assert.rejects(
+      withFakeStore(seed(), () => escrow.getHolding(reqAs('sales_rep', 'u-rep'), 'h-other')),
+      (err) => err.statusCode === 404);
+  });
+
+  await testAsync('collections lists every holding with figures and totals', async () => {
+    const result = await withFakeStore(seed(), () => escrow.listHoldings(reqAs('collections')));
+    assert.strictEqual(result.holdings.length, 2);
+    assert.deepStrictEqual(result.totals, { count: 2, amount_held: 4000000, released: 400000, outstanding: 3600000 });
+    assert.strictEqual(result.disclaimer, escrow.DISCLAIMER);
+  });
+
+  await testAsync('documentation sees every holding but no naira figure, list or detail, and cannot download files', async () => {
+    const db = seed();
+    const list = await withFakeStore(db, () => escrow.listHoldings(reqAs('documentation')));
+    assert.strictEqual(list.totals, null);
+    for (const h of list.holdings) {
+      assert.strictEqual(h.amount_held, null);
+      assert.strictEqual(h.released_total, null);
+      assert.strictEqual(h.outstanding, null);
+    }
+    const detail = await withFakeStore(db, () => escrow.getHolding(reqAs('documentation'), 'h-mine'));
+    assert.strictEqual(detail.holding.amount_held, null);
+    assert.ok(detail.holding.releases.every((r) => r.amount === null));
+    assert.strictEqual(detail.can_download_documents, false);
+    const json = JSON.stringify(detail);
+    assert.ok(!json.includes('1000000') && !json.includes('400000'), 'no figure survives anywhere in the payload');
+    await assert.rejects(
+      withFakeStore(db, () => escrow.documentDownloadUrl(reqAs('documentation'), 'h-mine', 'doc-1')),
+      (err) => err.statusCode === 403);
+    const summary = await withFakeStore(db, () => escrow.summaryForReservations(reqAs('documentation'), ['res-mine']));
+    assert.strictEqual(summary[0].amount_held, null);
+  });
+
+  await testAsync('voiding a release needs a reason, stamps it, and cannot be repeated', async () => {
+    const db = seed();
+    await assert.rejects(
+      withFakeStore(db, () => escrow.voidRelease(reqAs('owner'), 'h-mine', 'rel-1', '  ')),
+      (err) => err.statusCode === 400);
+    const voided = await withFakeStore(db, () => escrow.voidRelease(reqAs('owner', 'u-owner'), 'h-mine', 'rel-1', 'entered twice'));
+    assert.ok(voided.voided_at);
+    assert.strictEqual(voided.void_reason, 'entered twice');
+    assert.strictEqual(voided.voided_by, 'u-owner');
+    assert.strictEqual(db.re_escrow_releases[0].amount, 400000, 'the release row keeps its amount — voided, not erased');
+    await assert.rejects(
+      withFakeStore(db, () => escrow.voidRelease(reqAs('owner'), 'h-mine', 'rel-1', 'again')),
+      (err) => err.statusCode === 409);
+  });
+
+  await testAsync('a release on another org\'s holding is a 404, not a write', async () => {
+    const db = seed();
+    await assert.rejects(
+      withFakeStore(db, () => escrow.recordRelease({ ...reqAs('owner'), orgId: 'org-else' }, 'h-mine',
+        { amount: 1, released_on: '2026-02-01', recipient: 'X' })),
+      (err) => err.statusCode === 404);
+    assert.strictEqual(db.re_escrow_releases.length, 1);
+  });
+
+  await testAsync('deleting a reservation soft-deletes its holding, releases and documents; restore brings all back', async () => {
+    const db = seed();
+    const req = reqAs('owner', 'u-owner');
+    await withFakeStore(db, () => softDelete(req, 're_reservations', 'res-mine'));
+    const stamp = db.re_reservations.find((r) => r.id === 'res-mine').deleted_at;
+    assert.ok(stamp);
+    assert.strictEqual(db.re_escrow_holdings.find((h) => h.id === 'h-mine').deleted_at, stamp);
+    assert.strictEqual(db.re_escrow_releases[0].deleted_at, stamp);
+    assert.strictEqual(db.re_escrow_documents[0].deleted_at, stamp);
+    assert.strictEqual(db.re_escrow_holdings.find((h) => h.id === 'h-other').deleted_at, null, 'other holdings untouched');
+
+    await withFakeStore(db, () => restore(req, 're_reservations', 'res-mine'));
+    assert.strictEqual(db.re_escrow_holdings.find((h) => h.id === 'h-mine').deleted_at, null);
+    assert.strictEqual(db.re_escrow_releases[0].deleted_at, null);
+    assert.strictEqual(db.re_escrow_documents[0].deleted_at, null);
+  });
+}
+
+async function runBranchManagerTests() {
+  section('RBAC — branch manager (migrations/097)');
+  const perms = require('../services/permissions');
+  const { can } = require('../middleware/rbac');
+  const FIVE = ['owner', 'sales_director', 'sales_rep', 'collections', 'documentation'];
+  const allOn = Object.fromEntries(Object.keys(perms.BRANCH_MANAGER_TOGGLES).map((k) => [k, true]));
+  const allOff = Object.fromEntries(Object.keys(perms.BRANCH_MANAGER_TOGGLES).map((k) => [k, false]));
+  const TOGGLE_SETS = [null, {}, allOn, allOff, { reporting: true, escrow: true }, { bogus: true, sales: 'yes' }];
+  const reqAs = (role, branchPermissions) => ({ orgRole: role, orgBranchPermissions: branchPermissions });
+
+  test('existing roles are untouched: can(req) equals canAccess(role) for every action, whatever toggles are present', () => {
+    for (const role of [...FIVE, null, 'super-admin']) {
+      for (const action of Object.keys(perms.PERMISSIONS)) {
+        const expected = perms.PERMISSIONS[action].includes(perms.normalizeRole(role));
+        for (const toggles of TOGGLE_SETS) {
+          assert.strictEqual(can(reqAs(role, toggles), action), expected, `${role}/${action}/${JSON.stringify(toggles)}`);
+        }
+      }
+    }
+  });
+
+  test('branch_manager is a recognised role, not read as a Sales Executive', () => {
+    assert.strictEqual(perms.normalizeRole('branch_manager'), 'branch_manager');
+    assert.strictEqual(perms.ROLE_LABELS.branch_manager, 'Branch Manager');
+  });
+
+  test('branch manager defaults: runs the branch book, sells and collects; nothing else switched on', () => {
+    const bm = (action) => perms.canAccess('branch_manager', action, null);
+    for (const a of ['dashboard.read', 'customers.readAll', 'reservations.read', 'payments.read', 'financial.view',
+      'team.invite', 'team.manageMembers', 'escrow.read', 'customers.create', 'reservations.create', 'payments.record', 'promises.write']) {
+      assert.ok(bm(a), `allowed by default: ${a}`);
+    }
+    for (const a of ['inventory.write', 'documents.generate', 'reports.collections', 'reports.export', 'brief.read',
+      'commissions.readAll', 'commissions.approve', 'payments.void', 'reservations.restructure', 'escrow.manage', 'audit.read']) {
+      assert.strictEqual(bm(a), false, `off by default: ${a}`);
+    }
+  });
+
+  test('each toggle grants exactly its own actions, and switching one off removes them', () => {
+    for (const [key, toggle] of Object.entries(perms.BRANCH_MANAGER_TOGGLES)) {
+      for (const action of toggle.actions) {
+        assert.ok(perms.canAccess('branch_manager', action, { ...allOff, [key]: true }), `${key} grants ${action}`);
+        const inBase = perms.BRANCH_MANAGER_BASE.includes(action);
+        assert.strictEqual(perms.canAccess('branch_manager', action, allOff), inBase, `${key} off removes ${action}`);
+      }
+    }
+  });
+
+  test('no toggle combination can grant group-level, organisation-wide, provider-key or owner-only access', () => {
+    const neverEver = ['group.manage', 'settings.read', 'settings.write', 'settings.transferOwner', 'settings.backup',
+      'reports.investor', 'reports.forecast', 'reports.reconciliation', 'analytics.outcomes', 'analytics.developerDna',
+      'payments.waive', 'recycle.delete', 'recycle.restore', 'workspace.delete', 'approvals.view', 'ai.ask',
+      'campaigns.send', 'imports.write', 'audit.export', 'commissions.markPaid', 'financing.manage', 'legal.manage'];
+    for (const toggles of TOGGLE_SETS) {
+      for (const a of neverEver) assert.strictEqual(perms.canAccess('branch_manager', a, toggles), false, `${a} with ${JSON.stringify(toggles)}`);
+    }
+    // And structurally: every owner-only action is in NEVER, and nothing in
+    // base or any toggle is.
+    for (const a of Object.keys(perms.PERMISSIONS).filter((x) => perms.PERMISSIONS[x].join() === 'owner')) {
+      assert.ok(perms.BRANCH_MANAGER_NEVER.has(a), `owner-only ${a} is in BRANCH_MANAGER_NEVER`);
+    }
+    const reachable = [...perms.BRANCH_MANAGER_BASE, ...Object.values(perms.BRANCH_MANAGER_TOGGLES).flatMap((t) => t.actions)];
+    for (const a of reachable) assert.ok(!perms.BRANCH_MANAGER_NEVER.has(a), a);
+  });
+
+  test('stored toggles: unknown keys and non-booleans fall back to defaults; the editor rejects them outright', () => {
+    const resolved = perms.resolveBranchToggles({ bogus: true, sales: 'yes', reporting: true });
+    assert.strictEqual(resolved.bogus, undefined);
+    assert.strictEqual(resolved.sales, true, 'non-boolean ignored → default');
+    assert.strictEqual(resolved.reporting, true);
+    assert.deepStrictEqual(perms.resolveBranchToggles(['reporting']), perms.resolveBranchToggles({}));
+    assert.ok(perms.validateBranchToggles({ group_dashboard: true }).error);
+    assert.ok(perms.validateBranchToggles({ reporting: 'true' }).error);
+    assert.ok(perms.validateBranchToggles(null).error);
+    assert.deepStrictEqual(perms.validateBranchToggles({ reporting: true, sales: false }).value, { reporting: true, sales: false });
+  });
+
+  test('actionsFor(branch_manager, toggles) agrees with canAccess for every action and toggle set', () => {
+    for (const toggles of TOGGLE_SETS) {
+      const actions = perms.actionsFor('branch_manager', toggles);
+      for (const a of Object.keys(perms.PERMISSIONS)) {
+        assert.strictEqual(actions.includes(a), perms.canAccess('branch_manager', a, toggles), `${a}/${JSON.stringify(toggles)}`);
+      }
+    }
+  });
+
+  test('who can invite whom: only the owner appoints a branch manager; a branch manager invites only the three operational roles', () => {
+    assert.ok(perms.canInviteRole('owner', 'branch_manager'));
+    assert.strictEqual(perms.canInviteRole('sales_director', 'branch_manager'), false);
+    for (const r of ['sales_rep', 'collections', 'documentation']) {
+      assert.ok(perms.canInviteRole('branch_manager', r), `branch_manager → ${r}`);
+      assert.strictEqual(perms.canInviteRole(r, 'branch_manager'), false, `${r} → branch_manager`);
+    }
+    assert.strictEqual(perms.canInviteRole('branch_manager', 'branch_manager'), false);
+    assert.strictEqual(perms.canInviteRole('branch_manager', 'sales_director'), false);
+    assert.strictEqual(perms.canInviteRole('branch_manager', 'owner'), false);
+    // Toggles change nothing here — team.invite is base, the target rule is fixed.
+    assert.strictEqual(perms.canInviteRole('branch_manager', 'sales_director'), false);
+  });
+
+  test('PATCH /team/:id guard: a sales director can no longer remove or demote an owner (the closed gap)', () => {
+    assert.ok(perms.memberChangeRefusal('sales_director', 'owner', { status: 'removed' }));
+    assert.ok(perms.memberChangeRefusal('sales_director', 'owner', { role: 'sales_rep' }));
+    assert.match(perms.memberChangeRefusal('sales_director', 'owner', { status: 'removed' }), /Only the workspace owner/);
+  });
+
+  test('PATCH /team/:id guard: unchanged for directors; branch managers cannot touch owner, director or peer rows', () => {
+    // Pre-existing rule, same answers as before.
+    assert.ok(perms.memberChangeRefusal('sales_director', 'sales_director', { status: 'removed' }));
+    assert.ok(perms.memberChangeRefusal('sales_director', 'sales_director', { role: 'sales_rep' }));
+    assert.strictEqual(perms.memberChangeRefusal('sales_director', 'sales_rep', { status: 'removed' }), null);
+    assert.strictEqual(perms.memberChangeRefusal('sales_director', 'collections', { role: 'documentation' }), null);
+    assert.strictEqual(perms.memberChangeRefusal('owner', 'sales_director', { status: 'removed' }), null);
+    assert.strictEqual(perms.memberChangeRefusal('owner', 'owner', { role: 'sales_director' }), null, 'last-owner rule stays in the route');
+    // Not a change at all.
+    assert.strictEqual(perms.memberChangeRefusal('sales_director', 'owner', { role: 'owner' }), null);
+    assert.strictEqual(perms.memberChangeRefusal('sales_director', 'owner', { status: 'active' }), null);
+    // Branch manager.
+    for (const target of ['owner', 'sales_director', 'branch_manager']) {
+      assert.ok(perms.memberChangeRefusal('branch_manager', target, { status: 'removed' }), `bm removes ${target}`);
+      assert.ok(perms.memberChangeRefusal('sales_director', target, { status: 'removed' }), `director removes ${target}`);
+    }
+    assert.strictEqual(perms.memberChangeRefusal('branch_manager', 'sales_rep', { status: 'removed' }), null);
+    assert.ok(perms.memberChangeRefusal('owner', 'branch_manager', { status: 'removed' }) === null);
+  });
+
+  test('a branch manager\'s 403 names the toggle the owner would have to switch on', () => {
+    assert.match(perms.denialMessage('branch_manager', 'reports.export'), /Branch reporting/);
+    assert.doesNotMatch(perms.denialMessage('branch_manager', 'settings.write'), /switches on/);
+  });
+
+  // ── Cross-branch and group-level denial, through the real code paths ─────
+  const { authenticate } = require('../middleware/auth');
+  const { orgContext } = require('../middleware/orgContext');
+
+  function fakeAuthDb({ memberships, missingColumn = false }) {
+    const original = supabaseAdmin.from;
+    supabaseAdmin.from = (table) => {
+      if (table === 'users') {
+        return { select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: { token_version: 0, email_verified_at: '2026-01-01' }, error: null }) }) }) };
+      }
+      if (table === 'team_members') {
+        return {
+          select: (cols) => ({
+            eq: () => ({
+              eq: () => ({
+                order: async () => (missingColumn && cols.includes('branch_permissions')
+                  ? { data: null, error: { code: '42703', message: 'column team_members.branch_permissions does not exist' } }
+                  : { data: memberships.map((m) => (cols.includes('branch_permissions') ? m : { team_id: m.team_id, role: m.role })), error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 're_sessions') {
+        return {
+          select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+          upsert: () => Promise.resolve({ data: null, error: null }),
+        };
+      }
+      return original(table);
+    };
+    return () => { supabaseAdmin.from = original; };
+  }
+
+  async function authAs(memberships, headerWorkspace, opts = {}) {
+    const token = jwt.sign({ id: 'bm-user', tv: 0 }, env.jwt.secret, { algorithm: 'HS256' });
+    const req = { headers: { authorization: `Bearer ${token}`, ...(headerWorkspace ? { 'x-workspace-id': headerWorkspace } : {}) } };
+    const res = { status() { return this; }, json() { return this; } };
+    const restore = fakeAuthDb({ memberships, ...opts });
+    try {
+      let ok = false;
+      await authenticate(req, res, () => { ok = true; });
+      assert.ok(ok, 'authenticated');
+      orgContext(req, res, () => {});
+      return req;
+    } finally { restore(); }
+  }
+
+  const BRANCH_A = '11111111-aaaa-4aaa-8aaa-111111111111';
+  const BRANCH_B = '22222222-bbbb-4bbb-8bbb-222222222222';
+  const bmRow = { team_id: BRANCH_A, role: 'branch_manager', branch_permissions: { reporting: true } };
+
+  await testAsync('cross-branch: naming another branch in X-Workspace-Id is ignored — the request stays in the manager\'s own branch', async () => {
+    const req = await authAs([bmRow], BRANCH_B);
+    assert.strictEqual(req.orgId, BRANCH_A);
+    assert.strictEqual(req.orgRole, 'branch_manager');
+    assert.ok(can(req, 'reports.export'), 'own toggles applied');
+  });
+
+  await testAsync('a person in two branches gets each branch\'s own role and toggles, never a mix', async () => {
+    const both = [bmRow, { team_id: BRANCH_B, role: 'sales_rep', branch_permissions: { reporting: true } }];
+    const inB = await authAs(both, BRANCH_B);
+    assert.strictEqual(inB.orgId, BRANCH_B);
+    assert.strictEqual(inB.orgRole, 'sales_rep');
+    assert.strictEqual(can(inB, 'reports.export'), false, 'branch A\'s toggles do not follow them into branch B');
+    const inA = await authAs(both, BRANCH_A);
+    assert.ok(can(inA, 'reports.export'));
+  });
+
+  await testAsync('before migration 097 is applied, team members still resolve to their team (no fall-through to solo owner)', async () => {
+    const req = await authAs([{ team_id: BRANCH_A, role: 'sales_director' }], null, { missingColumn: true });
+    assert.strictEqual(req.orgId, BRANCH_A);
+    assert.strictEqual(req.orgRole, 'sales_director');
+  });
+
+  await testAsync('group-level: a branch manager gets no group dashboard and cannot manage the group', async () => {
+    const group = require('../services/groupService');
+    const dashboard = await withFakeStore({
+      parent_organizations: [{ id: 'grp-1', owner_id: 'md-user', name: 'Group' }],
+      teams: [{ id: BRANCH_A, parent_organization_id: 'grp-1', name: 'Branch A' }],
+      re_branch_access_grants: [],
+    }, () => group.getDashboard('bm-user'));
+    assert.strictEqual(dashboard, null);
+    for (const toggles of TOGGLE_SETS) assert.strictEqual(perms.canAccess('branch_manager', 'group.manage', toggles), false);
+    await assert.rejects(
+      withFakeStore({
+        parent_organizations: [{ id: 'grp-1', owner_id: 'md-user' }],
+        teams: [{ id: BRANCH_B, parent_organization_id: 'grp-1', name: 'Branch B' }],
+      }, () => group.assertOwnsBranch('bm-user', BRANCH_B)),
+      (err) => err.statusCode === 404);
+  });
+
+  await testAsync('group owner configures toggles only for a branch_manager row in that exact branch, whitelist-validated', async () => {
+    const group = require('../services/groupService');
+    const db = {
+      team_members: [
+        { id: 'm-bm', team_id: BRANCH_A, role: 'branch_manager', branch_permissions: {} },
+        { id: 'm-rep', team_id: BRANCH_A, role: 'sales_rep', branch_permissions: {} },
+        { id: 'm-other', team_id: BRANCH_B, role: 'branch_manager', branch_permissions: {} },
+      ],
+    };
+    const ok = await withFakeStore(db, () => group.setBranchManagerPermissions(BRANCH_A, 'm-bm', { reporting: true }));
+    assert.deepStrictEqual(db.team_members[0].branch_permissions, { reporting: true });
+    assert.ok(ok.permissions.find((p) => p.key === 'reporting').enabled);
+    await assert.rejects(withFakeStore(db, () => group.setBranchManagerPermissions(BRANCH_A, 'm-rep', { reporting: true })), (e) => e.statusCode === 404);
+    await assert.rejects(withFakeStore(db, () => group.setBranchManagerPermissions(BRANCH_A, 'm-other', { reporting: true })), (e) => e.statusCode === 404,
+      'a manager in another branch cannot be reached through this branch');
+    await assert.rejects(withFakeStore(db, () => group.setBranchManagerPermissions(BRANCH_A, 'm-bm', { settings: true })), (e) => e.statusCode === 400);
+    assert.deepStrictEqual(db.team_members[2].branch_permissions, {});
+  });
+
+  await testAsync('invites: a Branch Manager only into a group branch; a director cannot appoint one; a manager cannot appoint a director', async () => {
+    const invites = require('../services/inviteService');
+    const base = { inviterUserId: 'u', inviterEmail: 'owner@example.test', email: 'new@example.test', teamName: 'T' };
+    const db = { teams: [{ id: 'standalone', parent_organization_id: null }, { id: BRANCH_A, parent_organization_id: 'grp-1' }], users: [], team_members: [] };
+    await assert.rejects(withFakeStore(db, () => invites.createInvite({ ...base, orgId: 'standalone', inviterRole: 'owner', role: 'branch_manager' })),
+      (e) => e.statusCode === 400 && /branch of a group/.test(e.message));
+    await assert.rejects(withFakeStore(db, () => invites.createInvite({ ...base, orgId: BRANCH_A, inviterRole: 'sales_director', role: 'branch_manager' })),
+      (e) => e.statusCode === 403);
+    await assert.rejects(withFakeStore(db, () => invites.createInvite({ ...base, orgId: BRANCH_A, inviterRole: 'branch_manager', role: 'sales_director' })),
+      (e) => e.statusCode === 403);
+    await assert.rejects(withFakeStore(db, () => invites.createInvite({ ...base, orgId: BRANCH_A, inviterRole: 'branch_manager', role: 'branch_manager' })),
+      (e) => e.statusCode === 403);
+    assert.strictEqual(db.team_members.length, 0, 'no refused invite wrote a row');
+  });
+}
 
 async function runImportPagingTests() {
   section('CSV import wizard — duplicate lookup reads every page (MW-1)');
@@ -5080,6 +5540,8 @@ test('no items at all — clean, not a division-by-zero artifact', () => {
   await runRestoreConflictTests();
   await runPaymentEdgeCaseTests();
   await runImportPagingTests();
+  await runEscrowTests();
+  await runBranchManagerTests();
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

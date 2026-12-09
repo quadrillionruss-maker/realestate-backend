@@ -50,5 +50,6 @@ router.use('/campaigns', require('./campaigns'));
 router.use('/analytics', require('./analytics'));
 router.use('/ai', require('./ai'));
 router.use('/approvals', require('./approvals'));
+router.use('/escrow', require('./escrow'));
 
 module.exports = router;

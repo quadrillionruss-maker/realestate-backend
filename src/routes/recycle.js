@@ -41,6 +41,7 @@ const RESOURCES = {
   documents: 're_documents',
   tasks: 're_tasks',
   promises: 're_payment_promises',
+  escrow: 're_escrow_holdings',
 };
 
 // What a delete will take with it, in plain language, so the confirmation the
@@ -53,6 +54,7 @@ const CONSEQUENCES = {
   documents: 'nothing else',
   tasks: 'nothing else',
   promises: 'nothing else',
+  escrow: 'its recorded releases and attached custodian documents',
 };
 
 function resolve(req, res) {

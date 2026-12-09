@@ -170,14 +170,25 @@ async function authenticate(req, res, next) {
   // not an active member of is ignored, not honoured.
   let teamId = null;
   let role = null;
+  let branchPermissions = null;
   let memberships = [];
   try {
-    const { data: rows, error } = await supabaseAdmin
+    // branch_permissions (migrations/097) rides along with the role. On a
+    // database that has not run 097 yet the column is missing (42703): retry
+    // without it rather than falling through to the "no team_members table"
+    // branch below, which would sign every team member into an empty solo
+    // workspace. No branch_manager row can exist before 097 either, so
+    // nothing is lost by the narrower read.
+    const membershipQuery = (columns) => supabaseAdmin
       .from('team_members')
-      .select('team_id, role')
+      .select(columns)
       .eq('user_id', userId)
       .eq('status', 'active')
       .order('joined_at', { ascending: true });
+    let { data: rows, error } = await membershipQuery('team_id, role, branch_permissions');
+    if (error && error.code === '42703') {
+      ({ data: rows, error } = await membershipQuery('team_id, role'));
+    }
 
     if (error) {
       // Mirrors the token_version check above, exactly: 42703/42P01 =
@@ -216,6 +227,7 @@ async function authenticate(req, res, next) {
     const chosen = (requested && memberships.find((m) => m.team_id === requested)) || memberships[0];
     teamId = chosen.team_id;
     role = chosen.role;
+    branchPermissions = chosen.branch_permissions || null;
   }
 
   // SECTION 3 — session revocation. Checked BEFORE next() so a session
@@ -277,6 +289,9 @@ async function authenticate(req, res, next) {
     email: decoded.email || null,
     team_id: teamId,
     role,
+    // The owner's toggles for a branch_manager in THIS workspace (migrations/
+    // 097); read only by permissions.canAccess, and only for that role.
+    branch_permissions: branchPermissions,
     // Every workspace this person can switch into, resolved once here so
     // /auth/me can render the switcher without a second membership read.
     memberships,

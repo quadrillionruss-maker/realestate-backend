@@ -95,6 +95,9 @@ const SOFT_DELETABLE = new Set([
   // re_community_posts above; the existing hand-written filters at the
   // other call sites are now redundant but harmless.
   're_activities',
+  // FEATURE — escrow tracking (migrations/096). All three carry deleted_at
+  // and cascade from a reservation through softDelete.js's CHILDREN map.
+  're_escrow_holdings', 're_escrow_releases', 're_escrow_documents',
 ]);
 
 const supabaseAdmin = Object.create(supabaseRaw);
@@ -141,6 +144,9 @@ function orgContext(req, res, next) {
   // that honest — a null (solo) reads as 'owner', and anything unrecognised
   // reads as the least-privileged role rather than being trusted.
   req.orgRole = normalizeRole(req.user.role);
+  // A branch manager's per-person toggles (migrations/097). Ignored by
+  // permissions.canAccess for every other role.
+  req.orgBranchPermissions = req.user.branch_permissions || null;
   next();
 }
 

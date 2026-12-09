@@ -47,7 +47,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -95,7 +95,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -3299,6 +3299,217 @@ function check(name, cond, detail) {
               has_function_privilege('authenticated', $1, 'execute') as auth`, [sig]);
     check('094: service_role can execute re_record_manual_payment; anon and authenticated cannot',
       grants.svc && !grants.anon && !grants.auth, JSON.stringify(grants));
+  }
+
+  // ── Escrow tracking (migrations/096) — record-keeping only. The release
+  // ceiling, derived status and release immutability are the database's job,
+  // so they are asserted here against the real engine. ────────────────────
+  {
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const holdingCols = await colsOf('re_escrow_holdings');
+    check('096: re_escrow_holdings has every column escrowService selects',
+      ['id', 'organization_id', 'reservation_id', 'payment_id', 'custodian_name', 'custodian_type', 'custodian_firm',
+        'custodian_contact', 'custodian_account_ref', 'amount_held', 'released_total', 'received_on', 'transaction_ref',
+        'status', 'notes', 'created_by', 'created_at', 'updated_at', 'deleted_at', 'deleted_by']
+        .every((c) => holdingCols.includes(c)), holdingCols.join(', '));
+    const releaseCols = await colsOf('re_escrow_releases');
+    check('096: re_escrow_releases has every column escrowService selects',
+      ['id', 'organization_id', 'holding_id', 'amount', 'released_on', 'recipient', 'reference', 'notes', 'recorded_by',
+        'created_at', 'voided_at', 'void_reason', 'voided_by', 'deleted_at', 'deleted_by']
+        .every((c) => releaseCols.includes(c)), releaseCols.join(', '));
+    const docCols = await colsOf('re_escrow_documents');
+    check('096: re_escrow_documents has every column escrowService selects',
+      ['id', 'organization_id', 'holding_id', 'release_id', 'doc_kind', 'file_name', 'content_type', 'storage_path',
+        'uploaded_by', 'created_at', 'deleted_at', 'deleted_by'].every((c) => docCols.includes(c)), docCols.join(', '));
+
+    const [{ id: escProject }] = await q(
+      `insert into re_projects (organization_id, name) values ($1,'Escrow Estate') returning id`, [userId]);
+    const [{ id: escUnit }] = await q(
+      `insert into re_units (organization_id, project_id, unit_number, list_price)
+       values ($1,$2,'ESC-1',50000000) returning id`, [userId, escProject]);
+    const [{ id: escCustomer }] = await q(
+      `insert into re_customers (organization_id, full_name) values ($1,'Escrow Buyer') returning id`, [userId]);
+    const [{ id: escRes }] = await q(
+      `insert into re_reservations (organization_id, unit_id, customer_id) values ($1,$2,$3) returning id`,
+      [userId, escUnit, escCustomer]);
+
+    const otherOrg = '99999999-9999-4999-8999-999999999999';
+    const crossOrg = await errorOf(() => q(
+      `insert into re_escrow_holdings (organization_id, reservation_id, custodian_name, amount_held, received_on)
+       values ($1,$2,'Wrong Org Chambers',1000,'2026-01-01')`, [otherOrg, escRes]));
+    check('096: a holding cannot name another organization\'s reservation',
+      crossOrg && /ESCROW_RESERVATION_NOT_IN_ORG/.test(crossOrg.message), crossOrg?.message);
+
+    const [holding] = await q(
+      `insert into re_escrow_holdings (organization_id, reservation_id, custodian_name, custodian_type, amount_held, received_on, status, released_total)
+       values ($1,$2,'Adeyemi & Co','lawyer',10000000,'2026-01-10','released',999) returning id, status, released_total`,
+      [userId, escRes]);
+    check('096: a new holding is derived as held with nothing released, whatever the insert said',
+      holding.status === 'held' && Number(holding.released_total) === 0, JSON.stringify(holding));
+
+    const crossRelease = await errorOf(() => q(
+      `insert into re_escrow_releases (organization_id, holding_id, amount, released_on, recipient)
+       values ($1,$2,1,'2026-02-01','X')`, [otherOrg, holding.id]));
+    check('096: a release cannot be filed under another organization',
+      crossRelease && /ESCROW_HOLDING_NOT_IN_ORG/.test(crossRelease.message), crossRelease?.message);
+
+    const release = (amount) => q(
+      `insert into re_escrow_releases (organization_id, holding_id, amount, released_on, recipient)
+       values ($1,$2,$3,'2026-02-01','Developer') returning id`, [userId, holding.id, amount]);
+    const holdingNow = async () => (await q(
+      `select status, released_total from re_escrow_holdings where id = $1`, [holding.id]))[0];
+
+    await release(4000000);
+    let h = await holdingNow();
+    check('096: a partial release derives partially_released and the released total',
+      h.status === 'partially_released' && Number(h.released_total) === 4000000, JSON.stringify(h));
+
+    const over = await errorOf(() => release(6000000.01));
+    check('096: a release taking the total one kobo past the amount held is refused',
+      over && /ESCROW_RELEASE_EXCEEDS_HELD/.test(over.message), over?.message);
+    const [{ n: afterOver }] = await q(`select count(*)::int as n from re_escrow_releases where holding_id = $1`, [holding.id]);
+    check('096: a refused release writes nothing', afterOver === 1, String(afterOver));
+
+    const [r2] = await release(6000000);
+    h = await holdingNow();
+    check('096: releasing exactly the remainder derives released',
+      h.status === 'released' && Number(h.released_total) === 10000000, JSON.stringify(h));
+
+    const lower = await errorOf(() => q(`update re_escrow_holdings set amount_held = 9000000 where id = $1`, [holding.id]));
+    check('096: amount_held cannot drop below what has been released',
+      lower && /ESCROW_RELEASE_EXCEEDS_HELD/.test(lower.message), lower?.message);
+
+    await q(`update re_escrow_holdings set status = 'held', released_total = 0 where id = $1`, [holding.id]);
+    h = await holdingNow();
+    check('096: status and released_total typed by hand are overwritten by the derivation',
+      h.status === 'released' && Number(h.released_total) === 10000000, JSON.stringify(h));
+
+    const edit = await errorOf(() => q(`update re_escrow_releases set amount = 1 where id = $1`, [r2.id]));
+    check('096: a recorded release cannot be edited',
+      edit && /ESCROW_RELEASE_IMMUTABLE/.test(edit.message), edit?.message);
+
+    const noReason = await errorOf(() => q(`update re_escrow_releases set voided_at = now() where id = $1`, [r2.id]));
+    check('096: voiding a release requires a reason', Boolean(noReason), noReason?.message);
+
+    await q(`update re_escrow_releases set voided_at = now(), void_reason = 'entered twice' where id = $1`, [r2.id]);
+    h = await holdingNow();
+    check('096: a voided release stops counting — back to partially_released',
+      h.status === 'partially_released' && Number(h.released_total) === 4000000, JSON.stringify(h));
+
+    const unvoid = await errorOf(() => q(`update re_escrow_releases set voided_at = null, void_reason = null where id = $1`, [r2.id]));
+    check('096: a void cannot be undone', unvoid && /ESCROW_RELEASE_ALREADY_VOIDED/.test(unvoid.message), unvoid?.message);
+
+    const [r3] = await release(6000000);
+    h = await holdingNow();
+    check('096: after a void, the freed amount can be released again',
+      Boolean(r3) && h.status === 'released', JSON.stringify(h));
+
+    // Soft delete the way softDelete.cascade() does it — children first, then
+    // the holding — then restore parent first, as uncascade() does.
+    const stamp = '2026-03-01T00:00:00Z';
+    await q(`update re_escrow_releases set deleted_at = $2 where holding_id = $1 and deleted_at is null`, [holding.id, stamp]);
+    await q(`update re_escrow_holdings set deleted_at = $2 where id = $1`, [holding.id, stamp]);
+    await q(`update re_escrow_holdings set deleted_at = null where id = $1 and deleted_at = $2`, [holding.id, stamp]);
+    await q(`update re_escrow_releases set deleted_at = null where holding_id = $1 and deleted_at = $2`, [holding.id, stamp]);
+    h = await holdingNow();
+    check('096: soft-delete then restore of a holding and its releases re-derives the same status',
+      h.status === 'released' && Number(h.released_total) === 10000000, JSON.stringify(h));
+
+    const [grants] = await q(
+      `select has_table_privilege('service_role','public.re_escrow_holdings','select,insert,update') as h_rw,
+              has_table_privilege('service_role','public.re_escrow_releases','select,insert,update') as r_rw,
+              has_table_privilege('service_role','public.re_escrow_documents','select,insert,update') as d_rw,
+              has_table_privilege('service_role','public.re_escrow_holdings','delete') as h_del,
+              has_table_privilege('service_role','public.re_escrow_releases','delete') as r_del,
+              has_table_privilege('service_role','public.re_escrow_documents','delete') as d_del,
+              has_table_privilege('anon','public.re_escrow_holdings','select') as anon_h,
+              has_table_privilege('authenticated','public.re_escrow_releases','select') as auth_r`);
+    check('096: service_role reads and writes the escrow tables but holds no delete; anon/authenticated nothing',
+      grants.h_rw && grants.r_rw && grants.d_rw && !grants.h_del && !grants.r_del && !grants.d_del && !grants.anon_h && !grants.auth_r,
+      JSON.stringify(grants));
+
+    const [rls] = await q(
+      `select bool_and(relrowsecurity) as on from pg_class
+        where relname in ('re_escrow_holdings','re_escrow_releases','re_escrow_documents')`);
+    const [{ n: policies }] = await q(
+      `select count(*)::int as n from pg_policies
+        where tablename in ('re_escrow_holdings','re_escrow_releases','re_escrow_documents')`);
+    check('096: RLS is enabled on the escrow tables with no policies', rls.on && policies === 0,
+      `rls=${rls.on} policies=${policies}`);
+
+    // admin_wipe_organization (migrations/039) deletes reservations first;
+    // escrow rows must go with them through their FKs — including a holding
+    // linked to a payment, whose ON DELETE SET NULL fires the holding trigger
+    // mid-wipe — and nothing in another org may be touched.
+    const wipeOrg = '88888888-8888-4888-8888-888888888888';
+    const [{ id: wProject }] = await q(`insert into re_projects (organization_id, name) values ($1,'Wipe Estate') returning id`, [wipeOrg]);
+    const [{ id: wUnit }] = await q(`insert into re_units (organization_id, project_id, unit_number, list_price) values ($1,$2,'W-1',1000) returning id`, [wipeOrg, wProject]);
+    const [{ id: wCustomer }] = await q(`insert into re_customers (organization_id, full_name) values ($1,'Wipe Buyer') returning id`, [wipeOrg]);
+    const [{ id: wRes }] = await q(`insert into re_reservations (organization_id, unit_id, customer_id) values ($1,$2,$3) returning id`, [wipeOrg, wUnit, wCustomer]);
+    const [{ id: wPlan }] = await q(`insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date) values ($1,$2,1000,1,'2026-01-01') returning id`, [wipeOrg, wRes]);
+    const [{ id: wSched }] = await q(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due) values ($1,$2,1,'2026-01-01',1000) returning id`, [wipeOrg, wPlan]);
+    const [{ id: wPay }] = await q(`insert into re_payments (organization_id, schedule_id, amount, method) values ($1,$2,500,'bank_transfer') returning id`, [wipeOrg, wSched]);
+    const [{ id: wHold }] = await q(
+      `insert into re_escrow_holdings (organization_id, reservation_id, payment_id, custodian_name, amount_held, received_on)
+       values ($1,$2,$3,'Wipe Chambers',500,'2026-01-02') returning id`, [wipeOrg, wRes, wPay]);
+    const [{ id: wRel }] = await q(`insert into re_escrow_releases (organization_id, holding_id, amount, released_on, recipient) values ($1,$2,100,'2026-01-03','Dev') returning id`, [wipeOrg, wHold]);
+    await q(`insert into re_escrow_documents (organization_id, holding_id, release_id, storage_path) values ($1,$2,$3,'w/x.pdf')`, [wipeOrg, wHold, wRel]);
+    const errWipe = await errorOf(() => q(`select admin_wipe_organization($1)`, [wipeOrg]));
+    const [left] = await q(
+      `select (select count(*) from re_escrow_holdings where organization_id = $1)::int as h,
+              (select count(*) from re_escrow_releases where organization_id = $1)::int as r,
+              (select count(*) from re_escrow_documents where organization_id = $1)::int as d,
+              (select count(*) from re_escrow_holdings where organization_id = $2)::int as other`, [wipeOrg, userId]);
+    check('096: admin_wipe_organization removes an org\'s escrow rows and leaves other orgs\' alone',
+      !errWipe && left.h === 0 && left.r === 0 && left.d === 0 && left.other === 1, errWipe ? errWipe.message : JSON.stringify(left));
+  }
+
+  // ── Branch manager role (migrations/097) ────────────────────────────────
+  {
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const memberCols097 = await colsOf('team_members');
+    check('097: team_members has branch_permissions (auth.js selects it)', memberCols097.includes('branch_permissions'), memberCols097.join(', '));
+
+    const [{ id: bmTeam }] = await q(`insert into teams (name, owner_id) values ('Branch Co', $1) returning id`, [userId]);
+    const [{ id: bmUser }] = await q(`insert into users (email, full_name) values ('bm-097@example.com','BM') returning id`);
+    const [bmRow] = await q(
+      `insert into team_members (team_id, user_id, role) values ($1,$2,'branch_manager') returning branch_permissions`, [bmTeam, bmUser]);
+    check('097: branch_manager is accepted by the role check, with branch_permissions defaulting to {}',
+      bmRow && JSON.stringify(bmRow.branch_permissions) === '{}', JSON.stringify(bmRow));
+
+    const pending = await errorOf(() => q(
+      `insert into team_members (team_id, invited_email, role, invited_role, status) values ($1,'bm-pending@example.com','branch_manager','branch_manager','invited')`, [bmTeam]));
+    check('097: a pending invite may carry invited_role branch_manager', !pending, pending?.message);
+
+    const bogus = await errorOf(() => q(
+      `insert into team_members (team_id, invited_email, role, status) values ($1,'bogus@example.com','regional_god','invited')`, [bmTeam]));
+    check('097: an unknown role is still refused', bogus && /check/i.test(bogus.message), bogus?.message);
+
+    const notObject = await errorOf(() => q(
+      `update team_members set branch_permissions = '["reporting"]'::jsonb where team_id = $1 and user_id = $2`, [bmTeam, bmUser]));
+    check('097: branch_permissions must be a JSON object', notObject && /check|branch_permissions_object/i.test(notObject.message), notObject?.message);
+
+    for (const role of ['owner', 'sales_director', 'sales_rep', 'collections', 'documentation']) {
+      const ok = await errorOf(() => q(
+        `insert into team_members (team_id, invited_email, role, status) values ($1,$2,$3,'invited')`, [bmTeam, `${role}-097@example.com`, role]));
+      check(`097: existing role ${role} is still accepted`, !ok, ok?.message);
+    }
+  }
+
+  // ── Embed hints that name a constraint ──────────────────────────────────
+  // re_branch_access_grants has two FKs to users (user_id, granted_by), so
+  // groupService.listBranchGrants must embed users!<constraint>(…) — a bare
+  // users(…) is refused by PostgREST as ambiguous, which blanked the group
+  // dashboard. The hint names the constraint, so the name is load-bearing.
+  {
+    const fks = (await q(
+      `select conname from pg_constraint where conrelid = 're_branch_access_grants'::regclass and contype = 'f'
+         and confrelid = 'users'::regclass order by 1`)).map((r) => r.conname);
+    check('093: re_branch_access_grants has exactly the two user FKs the embed hint distinguishes',
+      fks.join() === 're_branch_access_grants_granted_by_fkey,re_branch_access_grants_user_id_fkey', fks);
+    const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'services', 'groupService.js'), 'utf8');
+    check('093: groupService embeds users through the user_id constraint, never bare users(…) on grants',
+      src.includes('users!re_branch_access_grants_user_id_fkey(') && !/re_branch_access_grants'\)\s*\.select\([^)]*[\s,]users\(/.test(src));
   }
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

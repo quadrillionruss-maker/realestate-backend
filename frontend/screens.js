@@ -3602,6 +3602,9 @@
             : '') +
         '</div>' +
 
+        // Escrow (migrations/096) — filled in below once the panel is up.
+        '<div id="d-escrow"></div>' +
+
         reservations.map(function (r) {
           var unit = r.re_units || {};
           var project = unit.re_projects || {};
@@ -3744,6 +3747,11 @@
             '</div>'
           : '');
       R.applyDynamicStyles(panel.body);
+
+      escrowSummaryFor(reservations.map(function (r) { return r.id; })).then(function (holdings) {
+        var slot = R.qs('#d-escrow', panel.body);
+        if (slot) slot.innerHTML = escrowSummaryHtml(holdings);
+      });
 
       // R.onClick — same reasoning as the unit-row Reserve buttons: shows a
       // spinner and blocks a double-click while the modal's own
@@ -4295,6 +4303,7 @@
               '<td>' + badge(r.status) + (r.escalation_stage && r.escalation_stage !== 'none' ? ' ' + badge(r.escalation_stage) : '') +
                 // FEATURE — joint sales.
                 (asArray(r.re_joint_sales).length ? ' <span class="badge joint-sale">Joint sale</span>' : '') +
+                ' <span data-escrow-slot="' + esc(r.id) + '"></span>' +
               '</td>' +
               '<td class="right nowrap">' +
                 (rental
@@ -4325,6 +4334,17 @@
                 emptyAction: '<button class="btn primary" id="btn-empty-res">New reservation</button>',
               }
         ), { flush: true });
+
+      // "Held in escrow" (migrations/096): one summary request for every row
+      // on screen, painted into each row's slot once it answers.
+      escrowSummaryFor(reservations.map(function (r) { return r.id; }).slice(0, 200)).then(function (holdings) {
+        holdings.forEach(function (h) {
+          var slot = R.qs('[data-escrow-slot="' + h.reservation_id + '"]', view);
+          if (slot && !slot.innerHTML) {
+            slot.innerHTML = '<a class="badge escrow-held" href="#/escrow/' + esc(h.id) + '">In escrow</a>';
+          }
+        });
+      });
 
       R.qsa('[data-open-buyer]', view).forEach(function (node) {
         node.addEventListener('click', function () { openCustomer(node.dataset.openBuyer); });
@@ -5557,6 +5577,7 @@
       [['all', 'All'], ['overdue', 'Overdue'], ['due_week', 'Due this week'], ['history', 'History']].map(function (t) {
         return '<a class="pill' + (active === t[0] ? ' is-on' : '') + '" href="#/payments?tab=' + t[0] + '">' + t[1] + '</a>';
       }).join('') +
+      (R.can('escrow.read') ? '<a class="pill" href="#/escrow">Escrow</a>' : '') +
     '</div>';
   }
 
@@ -5976,6 +5997,453 @@
     });
   }
 
+  /* ══ ESCROW — RECORD-KEEPING ONLY (migrations/096) ══════════════════════
+     Money a buyer paid into a lawyer's or other custodian's account. Archta
+     RECORDS the holding and the releases the custodian reports; it never
+     holds or moves the funds, and every escrow surface says so in
+     ESCROW_DISCLAIMER's exact words. Status is derived by the database
+     from the releases — nothing here ever sends one. Documentation gets
+     every amount as null from the server; this screen shows "—" for it. */
+  var ESCROW_DISCLAIMER = 'Archta records this information only. It does not hold or move these funds.';
+  var ESCROW_STATUSES = [['held', 'Held'], ['partially_released', 'Partially released'], ['released', 'Released']];
+  var CUSTODIAN_TYPES = [['lawyer', 'Lawyer'], ['solicitor', 'Solicitor'], ['other', 'Other authorised third party']];
+  var ESCROW_DOC_KINDS = [['custodian_confirmation', 'Custodian confirmation'], ['release_proof', 'Proof of release'], ['other', 'Other']];
+
+  function escrowDisclaimer() {
+    return '<div class="notice info mb-2 escrow-disclaimer">' + esc(ESCROW_DISCLAIMER) + '</div>';
+  }
+
+  function escrowMoney(value) {
+    return value == null ? '—' : naira(value);
+  }
+
+  function escrowStatusLabel(status) {
+    var found = ESCROW_STATUSES.filter(function (s) { return s[0] === status; })[0];
+    return found ? found[1] : status;
+  }
+
+  function escrowBadge(status) {
+    return '<span class="badge escrow-' + esc(status) + '">' + esc(escrowStatusLabel(status)) + '</span>';
+  }
+
+  function escrowOptions(pairs, selected) {
+    return pairs.map(function (p) {
+      return '<option value="' + esc(p[0]) + '"' + (p[0] === selected ? ' selected' : '') + '>' + esc(p[1]) + '</option>';
+    }).join('');
+  }
+
+  function readFileBase64(file) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result).split(',')[1]); };
+      reader.onerror = function () { reject(new Error('could not be read')); };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // The "Held in escrow" line on the buyer panel and the reservation list.
+  // One request for every reservation on screen; a failure is silent because
+  // this is a summary beside the real content, never the content itself.
+  async function escrowSummaryFor(reservationIds) {
+    if (!R.can('escrow.read') || !reservationIds.length) return [];
+    try {
+      var result = await api('/escrow/summary?reservation_ids=' + reservationIds.map(encodeURIComponent).join(','));
+      return result.holdings || [];
+    } catch (err) {
+      return [];
+    }
+  }
+
+  function escrowSummaryHtml(holdings) {
+    if (!holdings.length) return '';
+    return '<div class="drawer-section">' +
+      '<div class="card-title mb-1">Held in escrow</div>' +
+      holdings.map(function (h) {
+        return '<div class="flex-row justify-between gap-10 mb-1">' +
+          '<a class="name-link" href="#/escrow/' + esc(h.id) + '">' + esc(h.custodian_name) + '</a>' +
+          '<span>' + (h.amounts_hidden ? '' : '<span class="num">' + esc(escrowMoney(h.outstanding)) + ' held</span> ') +
+            escrowBadge(h.status) + '</span>' +
+        '</div>';
+      }).join('') +
+      '<p class="field-hint">' + esc(ESCROW_DISCLAIMER) + '</p>' +
+    '</div>';
+  }
+
+  function newEscrowHoldingModal(preset) {
+    var p = preset || {};
+    return new Promise(function (resolve, reject) {
+      (p.reservationId ? Promise.resolve([]) : api('/reservations')).then(function (reservations) {
+        var panel = R.modal({
+          title: 'Record an escrow holding',
+          wide: true,
+          body:
+            escrowDisclaimer() +
+            (p.reservationId
+              ? '<input type="hidden" name="reservation_id" value="' + esc(p.reservationId) + '">' +
+                (p.label ? '<p class="muted mb-2">' + esc(p.label) + '</p>' : '')
+              : '<div class="field"><label for="esc-res">Reservation</label>' +
+                  '<select class="select" id="esc-res" name="reservation_id" required>' +
+                    '<option value="">Choose a reservation…</option>' +
+                    reservations.map(function (r) {
+                      var unit = r.re_units || {};
+                      return '<option value="' + esc(r.id) + '">' +
+                        esc(((r.re_customers && r.re_customers.full_name) || 'Buyer') + ' — ' +
+                          (unit.unit_number || 'unit') + ((unit.re_projects && unit.re_projects.name) ? ', ' + unit.re_projects.name : '')) +
+                      '</option>';
+                    }).join('') +
+                  '</select></div>') +
+            formSection('Custodian',
+              '<div class="grid cols-2">' +
+                '<div class="field"><label for="esc-cname">Name</label>' +
+                  '<input class="input" id="esc-cname" name="custodian_name" required placeholder="Barr. Adeyemi"></div>' +
+                '<div class="field"><label for="esc-ctype">Type</label>' +
+                  '<select class="select" id="esc-ctype" name="custodian_type">' + escrowOptions(CUSTODIAN_TYPES, 'lawyer') + '</select></div>' +
+                '<div class="field"><label for="esc-firm">Firm</label>' +
+                  '<input class="input" id="esc-firm" name="custodian_firm" placeholder="Adeyemi & Co"></div>' +
+                '<div class="field"><label for="esc-contact">Contact</label>' +
+                  '<input class="input" id="esc-contact" name="custodian_contact" placeholder="Phone or email"></div>' +
+                '<div class="field"><label for="esc-acct">Account reference</label>' +
+                  '<input class="input" id="esc-acct" name="custodian_account_ref" placeholder="Client account name or number"></div>' +
+              '</div>') +
+            formSection('Funds',
+              '<div class="grid cols-2">' +
+                '<div class="field"><label for="esc-amount">Amount held (₦)</label>' +
+                  '<div class="input-money"><input class="input" id="esc-amount" name="amount_held" type="number" min="0.01" step="0.01" required></div></div>' +
+                '<div class="field"><label for="esc-date">Date received by custodian</label>' +
+                  '<input class="input" id="esc-date" name="received_on" type="date" required max="' + R.todayISO() + '"></div>' +
+                '<div class="field"><label for="esc-ref">Transaction reference</label>' +
+                  '<input class="input" id="esc-ref" name="transaction_ref"></div>' +
+              '</div>' +
+              '<div class="field"><label for="esc-notes">Notes</label>' +
+                '<textarea class="textarea" id="esc-notes" name="notes" rows="2"></textarea></div>'),
+          submitLabel: 'Record holding',
+          onSubmit: async function (form, close) {
+            var v = R.values(form);
+            if (!v.reservation_id) throw new Error('Choose the reservation this money is held for.');
+            var created = await api.post('/escrow', v);
+            close();
+            toast('Escrow holding recorded.', 'ok');
+            resolve(created);
+          },
+        });
+        qsaCloseWatch(panel, resolve);
+      }, reject);
+    });
+  }
+
+  function escrowReleaseModal(holding) {
+    return new Promise(function (resolve) {
+      var panel = R.modal({
+        title: 'Record a release',
+        body:
+          escrowDisclaimer() +
+          '<p class="muted mb-2">' + esc(holding.custodian_name) + ' reports paying out part or all of what they hold. ' +
+            (holding.outstanding != null ? 'Still held: ' + esc(naira(holding.outstanding)) + '.' : '') + '</p>' +
+          '<div class="grid cols-2">' +
+            '<div class="field"><label for="rel-amount">Amount (₦)</label>' +
+              '<div class="input-money"><input class="input" id="rel-amount" name="amount" type="number" min="0.01" step="0.01" required' +
+                (holding.outstanding != null ? ' max="' + esc(holding.outstanding) + '"' : '') + '></div></div>' +
+            '<div class="field"><label for="rel-date">Date released</label>' +
+              '<input class="input" id="rel-date" name="released_on" type="date" required max="' + R.todayISO() + '"></div>' +
+            '<div class="field"><label for="rel-to">Recipient</label>' +
+              '<input class="input" id="rel-to" name="recipient" required placeholder="Developer, buyer, …"></div>' +
+            '<div class="field"><label for="rel-ref">Reference</label>' +
+              '<input class="input" id="rel-ref" name="reference"></div>' +
+          '</div>' +
+          '<div class="field"><label for="rel-notes">Notes</label>' +
+            '<textarea class="textarea" id="rel-notes" name="notes" rows="2"></textarea>' +
+            '<p class="field-hint">A recorded release cannot be edited. A mistake is voided with a reason.</p></div>',
+        submitLabel: 'Record release',
+        onSubmit: async function (form, close) {
+          await api.post('/escrow/' + holding.id + '/releases', R.values(form));
+          close();
+          toast('Release recorded.', 'ok');
+          resolve(true);
+        },
+      });
+      qsaCloseWatch(panel, resolve);
+    });
+  }
+
+  function escrowVoidModal(holdingId, release) {
+    return new Promise(function (resolve) {
+      var panel = R.modal({
+        title: 'Void this release',
+        body:
+          '<p class="muted mb-2">' + esc(escrowMoney(release.amount)) + ' to ' + esc(release.recipient) +
+            '. The entry stays on the record, marked voided, and stops counting toward what has been released.</p>' +
+          '<div class="field"><label for="rel-void-reason">Reason</label>' +
+            '<textarea class="textarea" id="rel-void-reason" name="reason" rows="3" required placeholder="Why was this entered wrongly?"></textarea>' +
+            '<p class="field-hint">Recorded in the activity log. A void cannot be undone.</p></div>',
+        submitLabel: 'Void release',
+        onSubmit: async function (form, close) {
+          var v = R.values(form);
+          if (!v.reason) throw new Error('A reason is required.');
+          await api.post('/escrow/' + holdingId + '/releases/' + release.id + '/void', { reason: v.reason });
+          close();
+          toast('Release voided.', 'ok');
+          resolve(true);
+        },
+      });
+      var submit = R.qs('[type="submit"]', panel.root);
+      if (submit) { submit.classList.remove('primary'); submit.classList.add('danger'); }
+      qsaCloseWatch(panel, resolve);
+    });
+  }
+
+  function escrowDocumentModal(holding) {
+    return new Promise(function (resolve) {
+      var liveReleases = (holding.releases || []).filter(function (r) { return !r.voided_at; });
+      var panel = R.modal({
+        title: 'Attach a document',
+        body:
+          '<div class="grid cols-2">' +
+            '<div class="field"><label for="ed-kind">Kind</label>' +
+              '<select class="select" id="ed-kind" name="doc_kind">' + escrowOptions(ESCROW_DOC_KINDS, 'custodian_confirmation') + '</select></div>' +
+            '<div class="field"><label for="ed-release">For release (optional)</label>' +
+              '<select class="select" id="ed-release" name="release_id"><option value="">—</option>' +
+                liveReleases.map(function (r) {
+                  return '<option value="' + esc(r.id) + '">' + esc(fmtDate(r.released_on) + ' — ' + r.recipient) + '</option>';
+                }).join('') +
+              '</select></div>' +
+          '</div>' +
+          '<div class="field"><label for="ed-file">File</label>' +
+            '<input class="input" id="ed-file" type="file" accept="image/jpeg,image/png,image/webp,application/pdf" required>' +
+            '<p class="field-hint">PDF, JPEG, PNG or WebP, up to 6MB. Stored privately; downloads are short-lived links.</p></div>',
+        submitLabel: 'Attach',
+        onSubmit: async function (form, close) {
+          var file = (R.el('ed-file').files || [])[0];
+          if (!file) throw new Error('Choose a file.');
+          if (file.size > 6 * 1024 * 1024) throw new Error('That file is larger than 6MB.');
+          var v = R.values(form);
+          await api.post('/escrow/' + holding.id + '/documents', {
+            content: await readFileBase64(file),
+            content_type: file.type,
+            file_name: file.name,
+            doc_kind: v.doc_kind,
+            release_id: v.release_id || null,
+          });
+          close();
+          toast('Document attached.', 'ok');
+          resolve(true);
+        },
+      });
+      qsaCloseWatch(panel, resolve);
+    });
+  }
+
+  function escrowDeleteModal(holding) {
+    var panel = R.modal({
+      title: 'Delete this escrow holding?',
+      body:
+        '<div class="notice mb-2">This also removes its recorded releases and attached documents.</div>' +
+        '<p class="muted mb-2">Nothing is permanently erased — the records stay in the database and in the ' +
+        'activity log, and you can restore them from the bin in Settings.</p>' +
+        '<div class="field"><label for="esc-del-reason">Reason (optional)</label>' +
+          '<input class="input" id="esc-del-reason" name="reason" placeholder="Recorded against the wrong buyer"></div>',
+      submitLabel: 'Delete',
+      onSubmit: async function (form, close) {
+        await api('/recycle/escrow/' + holding.id, {
+          method: 'DELETE',
+          body: JSON.stringify({ reason: R.values(form).reason || null }),
+        });
+        close();
+        toast('Escrow holding deleted. Restore from Settings → Bin.', 'ok');
+        R.go('#/escrow');
+      },
+    });
+    var submit = R.qs('[type="submit"]', panel.root);
+    if (submit) { submit.classList.remove('primary'); submit.classList.add('danger'); }
+  }
+
+  async function renderEscrowDetail(view, holdingId) {
+    var result = await api('/escrow/' + encodeURIComponent(holdingId));
+    var h = result.holding;
+    var canManage = R.can('escrow.manage');
+    var hidden = Boolean(h.amounts_hidden);
+
+    // The rel-* classes and the two <span>s are the hooks realestate.css's
+    // 640px block uses to restack each release as a card (date, recipient and
+    // amount on one line; notes, voided reason, reference and Void beneath).
+    // Above 640px none of them match a rule, so the table is the table it was.
+    var releasesHtml = (h.releases || []).length
+      ? '<div class="table-wrap"><table class="data escrow-releases"><thead><tr>' +
+          '<th>Date</th><th>Recipient</th><th>Reference</th><th class="num">Amount</th><th></th>' +
+        '</tr></thead><tbody>' +
+        h.releases.map(function (r) {
+          return '<tr class="escrow-release-row' + (r.voided_at ? ' is-voided' : '') + '">' +
+            '<td class="muted rel-date">' + esc(fmtDate(r.released_on)) + '</td>' +
+            '<td class="cell-primary rel-recipient"><span class="rel-name">' + esc(r.recipient) + '</span>' +
+              (r.notes ? '<div class="cell-meta rel-notes">' + esc(r.notes) + '</div>' : '') + '</td>' +
+            '<td class="muted rel-ref' + (r.reference ? '' : ' is-empty') + '">' + esc(r.reference || '—') + '</td>' +
+            '<td class="num rel-amount"><span class="rel-amt">' + esc(escrowMoney(r.amount)) + '</span>' +
+              (r.voided_at ? '<div class="cell-meta rel-void-note">voided — ' + esc(r.void_reason || '') + '</div>' : '') + '</td>' +
+            '<td class="right nowrap rel-actions">' + (r.voided_at
+              ? '<span class="muted">Voided</span>'
+              : (canManage ? '<button class="btn-quiet" data-void-release="' + esc(r.id) + '">Void</button>' : '')) + '</td>' +
+          '</tr>';
+        }).join('') +
+        '</tbody></table></div>'
+      : R.emptyState('No releases recorded.', 'When the custodian pays out part or all of what they hold, record it here.');
+
+    var docsHtml = (h.documents || []).length
+      ? h.documents.map(function (d) {
+          var kind = ESCROW_DOC_KINDS.filter(function (k) { return k[0] === d.doc_kind; })[0];
+          return '<div class="flex-row justify-between gap-10 mb-1">' +
+            '<div><b>' + esc(d.file_name || 'Document') + '</b>' +
+              '<div class="page-sub">' + esc((kind ? kind[1] : d.doc_kind) + ' · ' + fmtDate(d.created_at)) + '</div></div>' +
+            (result.can_download_documents
+              ? '<button class="btn-quiet" data-escrow-doc="' + esc(d.id) + '">Download</button>'
+              : '<span class="muted">Not available to your role</span>') +
+          '</div>';
+        }).join('')
+      : '<p class="muted">No documents attached.</p>';
+
+    var payment = h.payment;
+    var paymentHtml = payment
+      ? (payment.missing
+          ? '<p class="muted">Linked payment no longer exists in the live record.</p>'
+          : '<p>' + esc(fmtDate(payment.paid_at)) + ' · ' + esc(String(payment.method || '').replace(/_/g, ' ')) +
+              (payment.amount != null ? ' · ' + esc(naira(payment.amount)) : '') +
+              (payment.voided_at ? ' · <span class="clay">voided</span>' : '') + '</p>')
+      : '';
+
+    var custodianType = (CUSTODIAN_TYPES.filter(function (t) { return t[0] === h.custodian_type; })[0] || [null, h.custodian_type])[1];
+
+    view.innerHTML =
+      head('Escrow — ' + h.custodian_name,
+        [(h.customer && h.customer.full_name), (h.unit && 'Unit ' + h.unit.unit_number), (h.project && h.project.name)]
+          .filter(Boolean).join(' · '),
+        '<a class="btn" href="#/escrow">All holdings</a>' +
+        (canManage ? '<button class="btn" id="btn-escrow-doc">Attach document</button>' : '') +
+        (canManage && h.status !== 'released' ? '<button class="btn primary" id="btn-escrow-release">Record release</button>' : '') +
+        (R.can('recycle.delete') ? '<button class="btn" id="btn-escrow-delete">Delete</button>' : '')) +
+      escrowDisclaimer() +
+      (hidden ? '' :
+        '<div class="grid cols-3 mb-2">' +
+          stat('Held', escrowMoney(h.amount_held)) +
+          stat('Released', escrowMoney(h.released_total), { tone: 'moss' }) +
+          stat('Still held', escrowMoney(h.outstanding)) +
+        '</div>') +
+      card('Custodian',
+        '<div class="flex-row justify-between gap-10 mb-1"><b>' + esc(h.custodian_name) + '</b>' + escrowBadge(h.status) + '</div>' +
+        '<p class="page-sub">' + esc([custodianType, h.custodian_firm, h.custodian_contact].filter(Boolean).join(' · ')) + '</p>' +
+        (h.custodian_account_ref ? '<p class="page-sub">Account: ' + esc(h.custodian_account_ref) + '</p>' : '') +
+        '<p class="page-sub">Received ' + esc(fmtDate(h.received_on)) +
+          (h.transaction_ref ? ' · Ref ' + esc(h.transaction_ref) : '') + '</p>' +
+        (h.notes ? '<p class="mt-1">' + esc(h.notes) + '</p>' : '') +
+        (paymentHtml ? '<div class="mt-2"><div class="form-section-label">Recorded payment</div>' + paymentHtml + '</div>' : '')) +
+      card('Releases', releasesHtml, { flush: (h.releases || []).length > 0 }) +
+      card('Documents', docsHtml);
+
+    R.onClick(view, '#btn-escrow-release', async function () {
+      if (await escrowReleaseModal(h)) R.reload();
+    });
+    R.onClick(view, '#btn-escrow-doc', async function () {
+      if (await escrowDocumentModal(h)) R.reload();
+    });
+    R.onClick(view, '#btn-escrow-delete', function () { escrowDeleteModal(h); });
+    R.onClick(view, '[data-void-release]', async function (button) {
+      var release = h.releases.filter(function (r) { return r.id === button.dataset.voidRelease; })[0];
+      if (release && await escrowVoidModal(h.id, release)) R.reload();
+    });
+    R.onClick(view, '[data-escrow-doc]', async function (button) {
+      var file = await api('/escrow/' + h.id + '/documents/' + button.dataset.escrowDoc + '/download');
+      await R.openRemoteFile(file.download_url, file.file_name || undefined);
+    });
+  }
+
+  R.screens.escrow = {
+    render: async function (view, params, query) {
+      if (params[0]) return renderEscrowDetail(view, params[0]);
+
+      var qs = [];
+      if (query.project) qs.push('project_id=' + encodeURIComponent(query.project));
+      if (query.status) qs.push('status=' + encodeURIComponent(query.status));
+      if (query.custodian) qs.push('custodian=' + encodeURIComponent(query.custodian));
+      var results = await Promise.all([
+        api('/escrow' + (qs.length ? '?' + qs.join('&') : '')),
+        api('/projects'),
+      ]);
+      var data = results[0];
+      var projects = results[1] || [];
+      var canManage = R.can('escrow.manage');
+
+      var link = function (changes) {
+        var next = { project: query.project || '', status: query.status || '', custodian: query.custodian || '' };
+        Object.keys(changes).forEach(function (k) { next[k] = changes[k]; });
+        var parts = Object.keys(next).filter(function (k) { return next[k]; })
+          .map(function (k) { return k + '=' + encodeURIComponent(next[k]); });
+        return '#/escrow' + (parts.length ? '?' + parts.join('&') : '');
+      };
+
+      var t = data.totals;
+      view.innerHTML =
+        head('Escrow', 'Money held by a lawyer or other custodian, and what they have released.',
+          (canManage ? '<button class="btn primary" id="btn-new-escrow">Record holding</button>' : '')) +
+        escrowDisclaimer() +
+        (t
+          ? '<div class="grid cols-3 mb-2">' +
+              stat('Held', naira(t.amount_held), { sub: R.plural(t.count, 'holding') }) +
+              stat('Released', naira(t.released), { tone: 'moss' }) +
+              stat('Still held', naira(t.outstanding)) +
+            '</div>'
+          : '') +
+        (projects.length > 1
+          ? '<div class="filter-row">' +
+              '<a class="pill' + (query.project ? '' : ' is-on') + '" href="' + esc(link({ project: '' })) + '">All projects</a>' +
+              projects.map(function (p) {
+                return '<a class="pill' + (query.project === p.id ? ' is-on' : '') + '" href="' + esc(link({ project: p.id })) + '">' + esc(p.name) + '</a>';
+              }).join('') +
+            '</div>'
+          : '') +
+        '<div class="filter-row">' +
+          '<a class="pill' + (query.status ? '' : ' is-on') + '" href="' + esc(link({ status: '' })) + '">Any status</a>' +
+          ESCROW_STATUSES.map(function (s) {
+            return '<a class="pill' + (query.status === s[0] ? ' is-on' : '') + '" href="' + esc(link({ status: s[0] })) + '">' + esc(s[1]) + '</a>';
+          }).join('') +
+          '<form id="escrow-custodian-form" class="escrow-custodian-filter">' +
+            '<input class="input" name="custodian" aria-label="Filter by custodian" placeholder="Custodian…" value="' + esc(query.custodian || '') + '">' +
+          '</form>' +
+        '</div>' +
+        card(null, table(
+          [{ label: 'Custodian' }, { label: 'Buyer' }, { label: 'Unit', hideMobile: true },
+            { label: 'Received', hideMobile: true }, { label: 'Held', num: true }, { label: 'Released', num: true, hideMobile: true },
+            { label: 'Status' }],
+          data.holdings,
+          function (h) {
+            return '<tr>' +
+              '<td class="cell-primary"><a class="name-link" href="#/escrow/' + esc(h.id) + '">' + esc(h.custodian_name) + '</a>' +
+                '<div class="cell-meta">' + esc(h.custodian_firm || '') + '</div></td>' +
+              '<td>' + esc((h.customer && h.customer.full_name) || '—') + '</td>' +
+              '<td class="muted hide-mobile">' + esc((h.unit && h.unit.unit_number) || '—') +
+                '<div class="cell-meta">' + esc((h.project && h.project.name) || '') + '</div></td>' +
+              '<td class="muted hide-mobile">' + esc(fmtDate(h.received_on)) + '</td>' +
+              '<td class="num">' + esc(escrowMoney(h.amount_held)) + '</td>' +
+              '<td class="num moss hide-mobile">' + esc(escrowMoney(h.released_total)) + '</td>' +
+              '<td>' + escrowBadge(h.status) + '</td>' +
+            '</tr>';
+          },
+          {
+            emptyTitle: 'No escrow holdings recorded.',
+            emptyHint: 'When a buyer pays into a lawyer\'s or other custodian\'s account, record it here to track what is held and what has been released.',
+          }
+        ), { flush: true });
+
+      R.onClick(view, '#btn-new-escrow', async function () {
+        var created = await newEscrowHoldingModal();
+        if (created) R.go('#/escrow/' + created.id);
+      });
+      var custodianForm = R.el('escrow-custodian-form');
+      if (custodianForm) {
+        custodianForm.addEventListener('submit', function (e) {
+          e.preventDefault();
+          R.go(link({ custodian: (R.values(custodianForm).custodian || '').trim() }));
+        });
+      }
+    },
+  };
+
   /* ══ OVERPAYMENT ALLOCATION ═════════════════════════════════════════════
      A buyer sends more than one installment required. The excess is real
      money already recorded — what it is not yet is ASSIGNED to anything, and
@@ -6295,11 +6763,64 @@
      no access management. The two states share one render path because the
      numbers themselves are identical in shape either way — only the actions
      available around them differ. */
+
+  /* ══ BRANCH MANAGER PERMISSIONS (migrations/097) ═══════════════════════
+     The owner's editor for one Branch Manager's toggles. The list, its
+     labels and its defaults come from the server (permissions.js's
+     BRANCH_MANAGER_TOGGLES via branchToggleCatalog) — nothing about what a
+     toggle grants is written here. `save(toggles)` is whichever endpoint the
+     caller uses: the branch's own team settings or the group screen. */
+  function openBranchPermissionsModal(opts) {
+    var catalog = opts.permissions || [];
+    return new Promise(function (resolve) {
+      var panel = R.modal({
+        title: 'Permissions — ' + (opts.name || 'Branch Manager'),
+        body:
+          '<p class="muted mb-2">Always included: this branch’s buyers, reservations, payments and dashboard, ' +
+            'and inviting Sales Executives, Collections and Documentation Officers into this branch. ' +
+            'Never included, whatever is switched on: other branches, the group dashboard, workspace settings, ' +
+            'provider keys, billing or anything owner-only.</p>' +
+          catalog.map(function (t) {
+            return '<label class="flex-row gap-10 mb-2 bm-toggle">' +
+              '<input type="checkbox" name="bm_' + esc(t.key) + '"' + (t.enabled ? ' checked' : '') + '>' +
+              '<span><b>' + esc(t.label) + '</b>' + (t.default ? ' <span class="muted">(on by default)</span>' : '') +
+                '<span class="page-sub bm-toggle-hint">' + esc(t.hint) + '</span></span>' +
+            '</label>';
+          }).join(''),
+        submitLabel: 'Save permissions',
+        onSubmit: async function (form, close) {
+          var toggles = {};
+          catalog.forEach(function (t) {
+            var box = R.qs('[name="bm_' + t.key + '"]', form);
+            toggles[t.key] = Boolean(box && box.checked);
+          });
+          await opts.save(toggles);
+          close();
+          toast('Permissions saved. They apply on the manager’s next request.', 'ok');
+          resolve(true);
+        },
+      });
+      qsaCloseWatch(panel, resolve);
+    });
+  }
+
   R.screens.group = {
     render: async function (view) {
       var data = await api('/group/dashboard');
 
       if (!data.is_group_owner && !data.is_branch_viewer) {
+        // Only someone who can actually create one is offered the button —
+        // a Branch Manager (or any non-owner) typing #/group by hand used to
+        // get a "Create a group" the server then refused with a 403.
+        if (!R.can('group.manage')) {
+          view.innerHTML = head('Group dashboard', 'A consolidated view across every branch of a group.') +
+            card(null, R.emptyState(
+              'Nothing to show here',
+              'The group dashboard belongs to the group’s owner. Your own branch’s numbers are on the Command Center.',
+              '<a class="btn" href="#/dashboard">Go to Command Center</a>'
+            ));
+          return;
+        }
         view.innerHTML = head('Group dashboard', 'A consolidated view across every branch workspace you own.') +
           card(null, R.emptyState(
             'You do not own a group yet',
@@ -6365,7 +6886,10 @@
               '<td class="num moss">' + naira(b.collected_total) + '</td>' +
               '<td class="num ' + (b.receivables_overdue ? 'clay' : 'muted') + '">' + naira(b.receivables_overdue) + '</td>' +
               '<td class="num hide-mobile">' + naira(b.gross_development_value) + '</td>' +
-              (isOwner ? '<td class="right"><button class="btn-quiet" data-remove-branch="' + esc(b.branch_id) + '" data-name="' + esc(b.name) + '">Remove</button></td>' : '') +
+              (isOwner ? '<td class="right nowrap people-actions">' +
+                '<button class="btn-quiet" data-branch-invite="' + esc(b.branch_id) + '" data-name="' + esc(b.name) + '">Invite</button> ' +
+                '<button class="btn-quiet" data-branch-managers="' + esc(b.branch_id) + '" data-name="' + esc(b.name) + '">Managers</button> ' +
+                '<button class="btn-quiet" data-remove-branch="' + esc(b.branch_id) + '" data-name="' + esc(b.name) + '">Remove</button></td>' : '') +
             '</tr>';
           },
           { emptyTitle: 'No branches yet', emptyHint: isOwner ? 'Add a workspace you own to start rolling up its numbers here.' : 'Nothing has been granted to you yet.' }
@@ -6409,6 +6933,66 @@
             toast('Branch added.', 'ok');
             R.reload();
           },
+        });
+      });
+
+      // Branch managers (migrations/097): a full team invite into ONE branch,
+      // through the same invite flow as the branch's own team settings.
+      R.onClick(view, '[data-branch-invite]', async function (button) {
+        var teamId = button.dataset.branchInvite;
+        R.modal({
+          title: 'Invite into ' + button.dataset.name,
+          body:
+            '<div class="field"><label for="bi-email">Email</label>' +
+              '<input class="input" id="bi-email" name="email" type="email" required placeholder="name@example.com"></div>' +
+            '<div class="field"><label for="bi-role">Role</label>' +
+              '<select class="select" id="bi-role" name="role">' +
+                [['branch_manager', 'Branch Manager'], ['sales_director', 'Head of Sales'], ['sales_rep', 'Sales Executive'],
+                  ['collections', 'Collections Officer'], ['documentation', 'Documentation Officer']].map(function (r) {
+                  return '<option value="' + r[0] + '">' + esc(r[1]) + '</option>';
+                }).join('') +
+              '</select></div>' +
+            '<p class="field-hint">They join this branch only — never the group dashboard or any other branch. ' +
+              'Someone without an account yet gets a seven-day link and joins when they sign up with this address. ' +
+              'A Branch Manager starts with buyers, reservations and collections switched on; change that under Managers.</p>',
+          submitLabel: 'Send invite',
+          onSubmit: async function (form, close) {
+            var values = R.values(form);
+            var result = await api.post('/group/branches/' + teamId + '/invite', { email: values.email, role: values.role });
+            close();
+            toast(result.joined_immediately ? 'Added — they already had an account.' : 'Invitation sent.', 'ok');
+          },
+        });
+      });
+
+      R.onClick(view, '[data-branch-managers]', async function (button) {
+        var teamId = button.dataset.branchManagers;
+        var data = await api('/group/branches/' + teamId + '/managers');
+        var panel = R.modal({
+          title: 'Branch Managers — ' + button.dataset.name,
+          body: data.managers.length
+            ? data.managers.map(function (m) {
+                var on = m.permissions.filter(function (p) { return p.enabled; }).map(function (p) { return p.label; });
+                return '<div class="flex-row justify-between gap-10 mb-2">' +
+                  '<div><b>' + esc(m.full_name || m.email) + '</b> ' + badge(m.status) +
+                    '<div class="page-sub">' + esc(on.length ? on.join(', ') : 'Base access only') + '</div></div>' +
+                  '<button class="btn-quiet" type="button" data-edit-manager="' + esc(m.id) + '">Permissions</button>' +
+                '</div>';
+              }).join('')
+            : '<p class="muted">No Branch Manager in this branch yet. Use Invite to appoint one.</p>',
+        });
+        R.qsa('[data-edit-manager]', panel.root).forEach(function (editButton) {
+          editButton.addEventListener('click', async function () {
+            var manager = data.managers.filter(function (m) { return m.id === editButton.dataset.editManager; })[0];
+            panel.close();
+            await openBranchPermissionsModal({
+              name: manager.full_name || manager.email,
+              permissions: manager.permissions,
+              save: function (toggles) {
+                return api.patch('/group/branches/' + teamId + '/managers/' + manager.id, { permissions: toggles });
+              },
+            });
+          });
         });
       });
 
@@ -7732,6 +8316,12 @@
   /* ══ SETTINGS ═══════════════════════════════════════════════════════════ */
   R.screens.settings = {
     render: async function (view, params, query) {
+      // A Branch Manager (migrations/097) runs their branch's team and nothing
+      // else in Settings — no workspace identity, provider keys, templates or
+      // bin — so they get the Team tab alone, whatever the URL asks for.
+      if (R.state.user && R.state.user.role === 'branch_manager') {
+        return teamTab(view, '<div class="filter-row"><a class="pill is-on" href="#/settings?tab=team">Team &amp; reps</a></div>');
+      }
       var tab = query.tab || 'workspace';
 
       var tabs = '<div class="filter-row">' +
@@ -8413,7 +9003,10 @@
 
   async function teamTab(view, tabs) {
     var results = await Promise.all([
-      api('/settings/team'), api('/sales-reps?include_inactive=true'), api('/settings'),
+      api('/settings/team'), api('/sales-reps?include_inactive=true'),
+      // Workspace settings (settings.read) only feed the logo widget below,
+      // which needs settings.write anyway; a Branch Manager has neither.
+      R.can('settings.read') ? api('/settings') : Promise.resolve({}),
     ]);
     var team = results[0], reps = results[1], settings = results[2];
 
@@ -8452,7 +9045,10 @@
           { label: 'Last active', hideMobile: true }, { label: 'Membership' }, { label: '' }],
         team.members,
         function (m) {
-          var canManage = m.role !== 'owner' && m.id && R.can('team.manageMembers');
+          // m.manageable is the server's own answer (permissions.
+          // memberChangeRefusal) — an owner, Head of Sales or Branch Manager
+          // row is the owner's alone to change.
+          var canManage = m.role !== 'owner' && m.id && R.can('team.manageMembers') && m.manageable !== false;
           // Item 10 — "online" is real presence (re_sessions.last_used_at
           // within the last 5 minutes, computed server-side), not the
           // Membership badge beside it, which only ever says whether this
@@ -8486,7 +9082,10 @@
                 ? '<button class="btn-quiet" data-make-owner="' + esc(m.id) + '" data-name="' +
                   esc(m.full_name || m.email || 'this person') + '">Make owner</button> '
                 : ''
-            ) + (m.role !== 'owner' && m.status !== 'removed' && m.id && R.can('team.manageMembers')
+            ) + (m.branch_permissions && team.can_configure_branch_managers && m.status !== 'removed'
+              ? '<button class="btn-quiet" data-branch-perms="' + esc(m.id) + '">Permissions</button> '
+              : ''
+            ) + (m.role !== 'owner' && m.status !== 'removed' && m.id && R.can('team.manageMembers') && m.manageable !== false
               ? '<button class="btn-quiet" data-remove="' + esc(m.id) + '" data-name="' +
                 esc(m.full_name || m.email || 'this person') + '">Remove</button>'
               : '') + '</td>' +
@@ -8511,7 +9110,9 @@
             '<td>' + badge(rep.active ? 'active' : 'none') + '</td>' +
             '<td class="right nowrap">' +
               '<button class="btn-quiet" data-profile="' + esc(rep.id) + '">Profile</button> ' +
-              '<button class="btn-quiet" data-rate="' + esc(rep.id) + '" data-current="' + esc(rep.commission_rate || 0) + '">Set rate</button>' +
+              (R.can('salesReps.write')
+                ? '<button class="btn-quiet" data-rate="' + esc(rep.id) + '" data-current="' + esc(rep.commission_rate || 0) + '">Set rate</button>'
+                : '') +
             '</td>' +
           '</tr>';
         },
@@ -8519,7 +9120,7 @@
           emptyTitle: 'No sales reps yet',
           emptyHint: 'A rep is a person in your workspace tagged for this product. Reservations are assigned to them and commission accrues on every payment.',
         }
-      ), { flush: true, actions: '<button class="btn-quiet" id="btn-add-rep">Add a rep</button>' });
+      ), { flush: true, actions: R.can('salesReps.write') ? '<button class="btn-quiet" id="btn-add-rep">Add a rep</button>' : '' });
 
     var logoUpload = R.qs('#logo-upload', view);
     if (logoUpload) {
@@ -8568,6 +9169,19 @@
         }
       });
     }
+
+    R.onClick(view, '[data-branch-perms]', async function (button) {
+      var member = team.members.filter(function (m) { return m.id === button.dataset.branchPerms; })[0];
+      if (!member) return;
+      var saved = await openBranchPermissionsModal({
+        name: member.full_name || member.email,
+        permissions: member.branch_permissions,
+        save: function (toggles) {
+          return api.patch('/settings/team/' + member.id + '/branch-permissions', { permissions: toggles });
+        },
+      });
+      if (saved) R.reload();
+    });
 
     var invite = R.qs('#btn-invite', view);
     if (invite) {

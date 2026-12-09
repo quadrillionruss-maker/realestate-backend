@@ -288,9 +288,13 @@ async function listBranchGrants(granterId) {
   if (!ownedGroups.length) return [];
 
   const groupIds = ownedGroups.map((g) => g.id);
+  // The table has TWO foreign keys to users (user_id, granted_by —
+  // migrations/093), so a bare users(...) embed is ambiguous and PostgREST
+  // refuses the whole query: "more than one relationship was found". That
+  // took down the group dashboard for every group owner. Name the one meant.
   const { data, error } = await supabaseAdmin
     .from('re_branch_access_grants')
-    .select('id, team_id, user_id, group_id, status, created_at, teams(name), users(full_name, email)')
+    .select('id, team_id, user_id, group_id, status, created_at, teams(name), users!re_branch_access_grants_user_id_fkey(full_name, email)')
     .in('group_id', groupIds)
     .eq('status', 'active')
     .order('created_at', { ascending: false });
@@ -378,7 +382,76 @@ async function detachBranch(userId, teamId) {
   return { id: teamId, parent_organization_id: null };
 }
 
+// ── Branch managers (migrations/097) ─────────────────────────────────────
+// A branch manager is an ordinary team_members row in ONE branch, invited
+// through inviteService like every other role. These helpers only let the
+// group owner do, from the group screen, what the branch's own owner can do
+// from its team settings: invite into that branch, and configure a branch
+// manager's toggles. Ownership is checked the same way every other group
+// route checks it — parent_organizations.owner_id — never from the caller's
+// currently selected workspace.
+async function assertOwnsBranch(userId, teamId) {
+  const { data: team, error: teamErr } = await supabaseAdmin
+    .from('teams').select('id, name, parent_organization_id').eq('id', teamId).maybeSingle();
+  if (teamErr) throw teamErr;
+  if (!team || !team.parent_organization_id) {
+    throw Object.assign(new Error('Branch not found.'), { statusCode: 404 });
+  }
+  const { data: group, error: groupErr } = await supabaseAdmin
+    .from('parent_organizations').select('owner_id').eq('id', team.parent_organization_id).maybeSingle();
+  if (groupErr) throw groupErr;
+  if (!group || group.owner_id !== userId) {
+    throw Object.assign(new Error('Branch not found.'), { statusCode: 404 });
+  }
+  return team;
+}
+
+async function listBranchManagers(teamId) {
+  const { branchToggleCatalog } = require('./permissions');
+  const { data, error } = await supabaseAdmin
+    .from('team_members')
+    .select('id, status, invited_email, branch_permissions, users(id, email, full_name)')
+    .eq('team_id', teamId)
+    .or('role.eq.branch_manager,invited_role.eq.branch_manager')
+    .neq('status', 'removed');
+  if (error) throw error;
+  return (data || []).map((m) => ({
+    id: m.id,
+    status: m.status,
+    email: m.users?.email || m.invited_email,
+    full_name: m.users?.full_name || null,
+    permissions: branchToggleCatalog(m.branch_permissions),
+  }));
+}
+
+// Merges the owner's edit over what is stored, after permissions.js has
+// validated every key against the fixed whitelist. Only a branch_manager row
+// in THIS team can be changed — the team id comes from the route, the row id
+// from the body, and both must match.
+async function setBranchManagerPermissions(teamId, memberId, input) {
+  const { validateBranchToggles, branchToggleCatalog } = require('./permissions');
+  const checked = validateBranchToggles(input);
+  if (checked.error) throw Object.assign(new Error(checked.error), { statusCode: 400 });
+
+  const { data: member, error: findErr } = await supabaseAdmin
+    .from('team_members').select('id, role, invited_role, branch_permissions')
+    .eq('id', memberId).eq('team_id', teamId).maybeSingle();
+  if (findErr) throw findErr;
+  if (!member || (member.role !== 'branch_manager' && member.invited_role !== 'branch_manager')) {
+    throw Object.assign(new Error('Branch manager not found in this branch.'), { statusCode: 404 });
+  }
+
+  const before = member.branch_permissions || {};
+  const next = { ...before, ...checked.value };
+  const { error } = await supabaseAdmin
+    .from('team_members').update({ branch_permissions: next })
+    .eq('id', memberId).eq('team_id', teamId);
+  if (error) throw error;
+  return { id: memberId, before, after: next, permissions: branchToggleCatalog(next) };
+}
+
 module.exports = {
   getGroupsOwnedBy, getDashboard, createGroup, attachBranch, detachBranch,
   getBranchesGrantedTo, grantBranchAccess, revokeBranchAccess, listBranchGrants,
+  assertOwnsBranch, listBranchManagers, setBranchManagerPermissions,
 };

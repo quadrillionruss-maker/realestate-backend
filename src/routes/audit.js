@@ -5,8 +5,7 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { requirePermission } = require('../middleware/rbac');
-const { canAccess } = require('../services/permissions');
+const { can, requirePermission } = require('../middleware/rbac');
 const { toCsv } = require('../utils/csv');
 const { audit } = require('../services/auditService');
 const undoService = require('../services/undoService');
@@ -134,7 +133,7 @@ router.get('/entity/:type/:id', requirePermission('audit.readEntity'), async (re
     // audit.readEntity is granted to every role including documentation, and
     // this route otherwise returns raw summary/metadata text with no gate at
     // all.
-    res.json(redactFinancialAuditRows(data, canAccess(req.orgRole, 'financial.view')));
+    res.json(redactFinancialAuditRows(data, can(req, 'financial.view')));
   } catch (e) { next(e); }
 });
 

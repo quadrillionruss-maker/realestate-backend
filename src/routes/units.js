@@ -1,8 +1,7 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { requirePermission } = require('../middleware/rbac');
-const { canAccess } = require('../services/permissions');
+const { can, requirePermission } = require('../middleware/rbac');
 const { uploadMedia, MEDIA_TYPES, MAX_MEDIA_BYTES } = require('../services/documentStorage');
 const { audit } = require('../services/auditService');
 const simpleImport = require('../services/simpleImportService');
@@ -118,7 +117,7 @@ router.get('/', requirePermission('inventory.read'), async (req, res, next) => {
     // enforce on their own list views. Nulled rather than the field being
     // omitted, so the response shape stays identical for every role and the
     // frontend doesn't need to branch on who's asking.
-    if (!canAccess(req.orgRole, 'financial.view')) {
+    if (!can(req, 'financial.view')) {
       for (const unit of data || []) unit.list_price = null;
     }
 
