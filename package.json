@@ -15,6 +15,7 @@
     "test:e2e": "playwright test",
     "token": "node scripts/make-token.js",
     "backfill:credit-scores": "node scripts/backfill-credit-scores.js",
+    "regenerate:payment-stress": "node scripts/regenerate-payment-stress.js",
     "e2e": "node tests/e2e/payment-flow.js",
     "e2e:race": "node tests/e2e/payment-race.js"
   },

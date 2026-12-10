@@ -24,7 +24,32 @@ const { getInvestorReport } = require('../services/investorReportService');
 const commissionService = require('../services/commissionService');
 const satisfactionSurvey = require('../services/satisfactionSurveyService');
 const reconciliation = require('../services/reconciliationService');
+const paymentStress = require('../services/paymentStressService');
 const router = express.Router();
+
+// ── Payment Stress in exports ──────────────────────────────────────────────
+// The category the buyer screens show, from the latest fresh snapshot — never the
+// 0-100 credit score. Blank means "not assessed": no fresh snapshot (a settled
+// buyer, an erased one, or the job has not run). Insufficient Data never stands
+// alone, and neither does any other: every category carries the overdue fact, as
+// it does on screen ("Elevated — 117 days overdue", "Stable — not overdue").
+function stressCell(entry) {
+  if (!entry) return '';
+  const days = entry.days_overdue || 0;
+  return `${entry.label} — ${days > 0 ? `${days} day${days === 1 ? '' : 's'} overdue` : 'not overdue'}`;
+}
+
+// customerId → category entry, for the callers allowed to see one. A failure
+// leaves the column blank instead of failing the export (same rule as the list).
+async function stressByCustomer(req, customerIds) {
+  if (!can(req, 'paymentStress.read')) return new Map();
+  try {
+    return await paymentStress.getForCustomers(req.orgId, customerIds);
+  } catch (err) {
+    console.warn('[payment-stress] could not attach categories to an export:', err.message);
+    return new Map();
+  }
+}
 
 // A compromised low-privilege account (see CLAUDE.md's RBAC notes) could
 // otherwise use the generic global limiter's 600/15min budget for fast,
@@ -526,7 +551,10 @@ const CUSTOM_REPORT_FIELDS = {
   total_paid: ['Total paid', (r) => r.__figures.paid],
   balance: ['Balance', (r) => r.__figures.balance],
   overdue_amount: ['Overdue amount', (r) => r.__figures.overdue],
-  credit_score: ['Credit score', (r) => r.re_customers?.credit_score ?? ''],
+  // The Payment Stress category (attached to each row before the CSV is built:
+  // `r.__stress`), not the 0-100 credit score. Insufficient Data carries the overdue
+  // fact, as everywhere else it appears. Blank = not assessed (no fresh snapshot).
+  payment_stress: ['Payment stress', (r) => stressCell(r.__stress)],
   sales_rep_name: ['Sales rep name', (r) => r.re_sales_reps?.users?.full_name || ''],
   reservation_date: ['Reservation date', (r) => String(r.reserved_at || '').slice(0, 10)],
   last_payment_date: ['Last payment date', (r) => r.__figures.lastPaymentDate || ''],
@@ -540,8 +568,13 @@ const CUSTOM_REPORT_FIELDS = {
 // registry's own key order winning silently). Exported so the "at least one
 // valid field" rule is assertable offline.
 function buildCustomReportColumns(fieldsParam) {
-  const requested = String(fieldsParam || '').split(',').map((f) => f.trim()).filter(Boolean);
-  return requested.filter((f) => CUSTOM_REPORT_FIELDS[f]).map((f) => CUSTOM_REPORT_FIELDS[f]);
+  // 'credit_score' was this report's rating field until the Payment Stress category
+  // replaced it. A saved link or script that still asks for it gets the category
+  // column instead (never the credit score), so it does not start returning 400.
+  const requested = String(fieldsParam || '').split(',').map((f) => f.trim()).filter(Boolean)
+    .map((f) => (f === 'credit_score' ? 'payment_stress' : f));
+  const unique = requested.filter((f, i) => requested.indexOf(f) === i);
+  return unique.filter((f) => Object.prototype.hasOwnProperty.call(CUSTOM_REPORT_FIELDS, f)).map((f) => CUSTOM_REPORT_FIELDS[f]);
 }
 
 router.get('/custom-export', exportLimiter, requirePermission('reports.customExport'), async (req, res, next) => {
@@ -557,7 +590,8 @@ router.get('/custom-export', exportLimiter, requirePermission('reports.customExp
       .from('re_reservations')
       .select(`
         reserved_at, escalation_stage,
-        re_customers(full_name, email, phone, credit_score, referral_code),
+        customer_id,
+        re_customers(full_name, email, phone, referral_code),
         re_units(unit_number, list_price, re_projects(name)),
         re_sales_reps(users(full_name)),
         re_installment_plans(
@@ -569,7 +603,9 @@ router.get('/custom-export', exportLimiter, requirePermission('reports.customExp
       .order('reserved_at', { ascending: false });
     if (error) throw error;
 
-    const rows = (data || []).map((r) => ({ ...r, __figures: scheduleFigures(r) }));
+    const wantsStress = String(req.query.fields || '').split(',').some((f) => ['payment_stress', 'credit_score'].includes(f.trim()));
+    const stress = wantsStress ? await stressByCustomer(req, (data || []).map((r) => r.customer_id).filter(Boolean)) : new Map();
+    const rows = (data || []).map((r) => ({ ...r, __figures: scheduleFigures(r), __stress: stress.get(r.customer_id) || null }));
     const stamp = new Date().toISOString().slice(0, 10);
 
     audit(req, {
@@ -651,7 +687,7 @@ const EXPORTS = {
       let query = supabaseAdmin
         .from('re_customers')
         .select(`
-          full_name, phone, email, source, created_at, credit_score,
+          id, full_name, phone, email, source, created_at,
           re_reservations(
             status,
             re_units(unit_number, bedrooms, bathrooms, parking_spaces, floor_level, furnishing_status, re_projects(name))
@@ -672,9 +708,10 @@ const EXPORTS = {
       ['Email', 'email'],
       ['Source', 'source'],
       ['Added', (r) => String(r.created_at || '').slice(0, 10)],
-      // SECTION 3 — 0-100, built entirely from data this export's own
-      // sibling files (payments, promises) already contain.
-      ['Credit score', (r) => r.credit_score ?? ''],
+      // The Payment Stress category (attached by the route, `__stress`), the same
+      // one the Buyers screen shows. It replaced the 0-100 credit score here: a
+      // spreadsheet and the screen must not rate the same buyer two ways.
+      ['Payment stress', (r) => stressCell(r.__stress)],
       // SECTION 6 — the unit behind whichever of this buyer's reservations
       // is not cancelled, falling back to the first one at all so a buyer
       // whose only reservation was cancelled still shows what they once
@@ -1001,6 +1038,10 @@ router.get('/export/:kind', exportLimiter, requirePermission('reports.export'), 
     if (spec.permission && !assertPermission(req, res, spec.permission)) return;
 
     const rows = await spec.load(req.orgId, req.query);
+    if (req.params.kind === 'customers') {
+      const stress = await stressByCustomer(req, rows.map((r) => r.id));
+      for (const row of rows) row.__stress = stress.get(row.id) || null;
+    }
     const stamp = new Date().toISOString().slice(0, 10);
 
     audit(req, {

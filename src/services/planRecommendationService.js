@@ -8,12 +8,19 @@
 // — the rep can always ignore either.
 //
 // No customer_ref/PII-stripping dance like aiBrief/forecastService need:
-// nothing sent to OpenAI here is personal — a unit price, a project name, a
-// credit_score number and aggregate counts of other buyers' plan
+// nothing sent to OpenAI here is personal — a unit price, a project name, the
+// buyer's Payment Stress category and aggregate counts of other buyers' plan
 // structures, never a name, phone or email.
+//
+// The buyer is described by their PAYMENT STRESS category (paymentStressService),
+// the one rating every screen shows, not the 0-100 credit score: the rep reading
+// this recommendation must not meet a rating of the buyer that the buyer's own
+// screen disagrees with. A buyer with no open balance, or one the caller may not
+// see a category for, is 'not_assessed' — which is never read as a good rating.
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { tier: creditTier } = require('./creditScoreService');
+const paymentStress = require('./paymentStressService');
+const { can } = require('../middleware/rbac');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
@@ -39,13 +46,13 @@ const RECOMMENDATION_SCHEMA = {
 };
 
 // ── State gathering ─────────────────────────────────────────────────────────
-async function gatherPlanState(orgId, customerId, unitId) {
+async function gatherPlanState(orgId, customerId, unitId, { canSeeStress = true } = {}) {
   const [{ data: unit, error: unitErr }, { data: customer, error: custErr }] = await Promise.all([
     supabaseAdmin.from('re_units')
       .select('id, list_price, project_id, re_projects(name, location)')
       .eq('id', unitId).eq('organization_id', orgId).maybeSingle(),
     supabaseAdmin.from('re_customers')
-      .select('id, credit_score')
+      .select('id')
       .eq('id', customerId).eq('organization_id', orgId).maybeSingle(),
   ]);
   if (unitErr) throw unitErr;
@@ -57,6 +64,18 @@ async function gatherPlanState(orgId, customerId, unitId) {
   // "how has this specific development been financed so far" is a sharper
   // comparison than the whole org's book, which may span very different
   // price points.
+  // The category, only for a caller who may see one; otherwise (or on any failure)
+  // the plan is built as for an unrated buyer.
+  let stressCategory = 'not_assessed';
+  if (canSeeStress) {
+    try {
+      const found = await paymentStress.getForCustomers(orgId, [customer.id]);
+      if (found.get(customer.id)) stressCategory = found.get(customer.id).category;
+    } catch (err) {
+      console.warn('[plan-recommendation] could not read payment stress:', err.message);
+    }
+  }
+
   const { data: sameProjectReservations, error: projErr } = await supabaseAdmin
     .from('re_reservations')
     .select(`
@@ -112,8 +131,7 @@ async function gatherPlanState(orgId, customerId, unitId) {
     unit_price: Number(unit.list_price || 0),
     project_name: unit.re_projects?.name || null,
     project_location: unit.re_projects?.location || null,
-    buyer_credit_score: customer.credit_score,
-    buyer_credit_tier: creditTier(customer.credit_score).key,
+    buyer_payment_stress: stressCategory,
     comparable_plans_in_project: comparablePlans.slice(0, 20),
     project_default_rate_percent: projectPlansTotal ? round1((projectPlansEverOverdue / projectPlansTotal) * 100) : 0,
     default_rate_by_plan_length: defaultRateByPlanLength,
@@ -123,26 +141,36 @@ async function gatherPlanState(orgId, customerId, unitId) {
 }
 
 // ── Fallback (deterministic, no model) ──────────────────────────────────────
-// A credit-tier-driven heuristic real underwriting already uses informally:
-// a riskier buyer gets a shorter plan and a larger deposit, which shrinks
-// how much can ever be outstanding at once rather than betting on their
-// future payment behaviour improving.
-const TIER_HEURISTIC = {
-  excellent: { installments: 12, deposit: 10 },
-  good: { installments: 12, deposit: 15 },
-  fair: { installments: 9, deposit: 20 },
-  at_risk: { installments: 6, deposit: 30 },
+// A heuristic real underwriting already uses informally: a buyer whose payments are
+// slipping gets a shorter plan and a larger deposit, which shrinks how much can ever
+// be outstanding at once rather than betting on their behaviour improving. It reads
+// the Payment Stress category, which DESCRIBES the account; it predicts nothing.
+// Not assessed and Insufficient Data take the standard structure, as an unknown
+// buyer always has.
+const STRESS_HEURISTIC = {
+  stable: { installments: 12, deposit: 15 },
+  watch: { installments: 9, deposit: 20 },
+  elevated: { installments: 6, deposit: 30 },
+  critical: { installments: 6, deposit: 30 },
 };
+const STANDARD_HEURISTIC = { installments: 12, deposit: 15 };
+const STRESS_LABELS = { stable: 'Stable', watch: 'Watch', elevated: 'Elevated', critical: 'Critical' };
 
 function buildFallbackRecommendation(state) {
-  const h = TIER_HEURISTIC[state.buyer_credit_tier] || TIER_HEURISTIC.good;
+  const category = state.buyer_payment_stress;
+  const h = STRESS_HEURISTIC[category] || STANDARD_HEURISTIC;
+  const described = STRESS_LABELS[category]
+    ? `Buyer's payment stress is ${STRESS_LABELS[category]}`
+    : category === 'insufficient_data'
+      ? "Buyer's payment history is too short to rate"
+      : "Buyer's payment stress has not been assessed";
   return {
     recommended_installments: h.installments,
     recommended_deposit_percent: h.deposit,
     recommended_frequency: 'monthly',
-    reasoning: `Buyer credit score ${state.buyer_credit_score} (${state.buyer_credit_tier}) — `
+    reasoning: `${described} — `
       + `suggesting a ${h.installments}-installment monthly plan with a ${h.deposit}% deposit, `
-      + `the standard structure for this credit tier.`,
+      + `the standard structure for this situation.`,
   };
 }
 
@@ -161,10 +189,13 @@ async function requestRecommendationFromModel(state) {
           content:
             'You advise a Nigerian real estate sales rep on how to structure a payment plan for one buyer, ' +
             'about to reserve one unit. Currency is Naira (₦). Base your recommendation strictly on the data given.\n\n' +
-            'A lower buyer_credit_score, a higher project_default_rate_percent, or a higher default_rate_percent on ' +
+            'buyer_payment_stress describes how this buyer\'s payments have been going on their current account: ' +
+            'stable, watch, elevated or critical (insufficient_data and not_assessed mean there is nothing to go on — ' +
+            'treat the buyer as unrated, neither good nor bad). It describes the account; it is not a prediction. ' +
+            'Elevated or critical, a higher project_default_rate_percent, or a higher default_rate_percent on ' +
             'longer plans in default_rate_by_plan_length should each push you toward FEWER installments and a ' +
-            'HIGHER deposit percentage — this reduces how much can ever be outstanding from a riskier buyer at once. ' +
-            'A strong credit score and low default rates support a longer, easier plan with a smaller deposit. ' +
+            'HIGHER deposit percentage — this reduces how much can ever be outstanding at once. ' +
+            'A stable buyer and low default rates support a longer, easier plan with a smaller deposit. ' +
             'Use comparable_plans_in_project to match what has actually worked for this specific development, not ' +
             'just general assumptions. recommended_frequency is monthly unless the buyer\'s plan history in this ' +
             'project favors quarterly. Keep reasoning to 2-3 sentences a sales rep could read aloud to a buyer.',
@@ -195,7 +226,7 @@ async function recommendPlan(req) {
     throw Object.assign(new Error('customer_id and unit_id are required.'), { statusCode: 400 });
   }
 
-  const state = await gatherPlanState(req.orgId, customerId, unitId);
+  const state = await gatherPlanState(req.orgId, customerId, unitId, { canSeeStress: can(req, 'paymentStress.read') });
 
   let recommendation;
   let generatedBy = 'ai';

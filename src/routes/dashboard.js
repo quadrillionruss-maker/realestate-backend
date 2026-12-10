@@ -297,7 +297,7 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
         id, amount_due, due_date, status,
         re_installment_plans!inner(
           re_reservations!inner(
-            id, escalation_stage, property_type, default_risk_score,
+            id, escalation_stage, property_type,
             re_customers(id, full_name, phone, email),
             re_units(unit_number, project_id, re_projects(id, name))
           )
@@ -334,13 +334,8 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
         unit: reservation.re_units,
         reservation_id: reservation.id,
         escalation_stage: reservation.escalation_stage || 'none',
-        // FEATURE — buyer default prediction. Carried straight through from
-        // the stored value (defaultRiskService.recompute, run after every
-        // payment) rather than computed fresh here — this list can be dozens
-        // of rows and recomputing all five signals per row on every dashboard
-        // load is the kind of cost this product avoids elsewhere too (see
-        // projectHealthService's own daily-snapshot reasoning).
-        default_risk_score: reservation.default_risk_score,
+        // No default-risk score here any more: the category (Payment Stress) is attached
+        // further down, and the frontend never read this number.
         overdue_count: 0,
         overdue_amount: 0,
         oldest_due: row.due_date,

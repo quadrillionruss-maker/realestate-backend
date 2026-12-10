@@ -138,7 +138,20 @@ const corsOptions = {
   // It is not optional for anyone who belongs to more than one: the browser
   // sends it on every call, and a preflight that rejects it would leave a
   // multi-workspace user permanently in whichever one the server picked.
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Workspace-Id'],
+  //
+  // X-Idempotency-Key is sent on "Record payment" (screens.js) and on every
+  // write the offline queue replays (offline-queue.js). It was missing from this
+  // list for as long as the frontend has sent it, which fails ONLY cross-origin
+  // (the deployed frontend on Vercel, the API on Render) — same-origin dev and
+  // staging never send a preflight. A browser refuses the whole request, so the
+  // server never saw it. The list is derived from the frontend source in
+  // logic.test.js ("CORS ↔ frontend"): add a header there and this must follow.
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Workspace-Id', 'X-Idempotency-Key'],
+  // Response headers a cross-origin page may read. Only the safelisted ones are
+  // visible otherwise. The frontend reads none of these today (it takes the wait
+  // from the JSON body and names downloads itself); they are exposed so the first
+  // code that does read one does not get a silent null.
+  exposedHeaders: ['Retry-After', 'Content-Disposition'],
   credentials: true,
 };
 

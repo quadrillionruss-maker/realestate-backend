@@ -18,9 +18,19 @@ const notify = require('./notificationService');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const { escapeHtml } = require('../utils/escapeHtml');
 const outcomes = require('./outcomeService');
+const paymentStress = require('./paymentStressService');
+const stressCfg = require('../config/paymentStress');
 
 const TYPES = ['email', 'sms', 'whatsapp'];
-const AUDIENCES = ['all', 'overdue', 'project', 'credit_below'];
+// 'credit_below' (a threshold on the 0-100 credit score) is RETIRED: the staff-facing
+// rating is the Payment Stress category, and a campaign audience is a rating staff
+// see in the campaign's own label. A campaign saved with it keeps its record but
+// cannot be sent (see resolveAudience); nothing new can choose it.
+const AUDIENCES = ['all', 'overdue', 'project', 'payment_stress'];
+// "Watch or worse", "Elevated or worse", "Critical" — a floor on the scale, never an
+// exact match, so the audience reads the way the category does. Insufficient Data is
+// not on the scale and is never selected.
+const STRESS_FLOORS = ['watch', 'elevated', 'critical'];
 const SEND_CONCURRENCY = 8;
 
 const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
@@ -44,10 +54,13 @@ async function get(orgId, id) {
 
 function validateFilter(filter = {}) {
   const audience = filter.audience || 'all';
+  if (audience === 'credit_below') {
+    throw badRequest('The "credit score below" audience has been retired. Choose "Payment stress" instead.');
+  }
   if (!AUDIENCES.includes(audience)) throw badRequest(`target_filter.audience must be one of: ${AUDIENCES.join(', ')}`);
   if (audience === 'project' && !filter.project_id) throw badRequest('target_filter.project_id is required for the "project" audience');
-  if (audience === 'credit_below' && !Number.isFinite(Number(filter.credit_score_below))) {
-    throw badRequest('target_filter.credit_score_below must be a number for the "credit_below" audience');
+  if (audience === 'payment_stress' && !STRESS_FLOORS.includes(filter.payment_stress_min)) {
+    throw badRequest(`target_filter.payment_stress_min must be one of: ${STRESS_FLOORS.join(', ')} for the "payment_stress" audience`);
   }
 }
 
@@ -141,14 +154,15 @@ async function resolveAudience(orgId, filter = {}) {
     return fetchCustomersByIds(orgId, ids);
   }
 
-  if (audience === 'credit_below') {
-    const { data, error } = await supabaseAdmin
-      .from('re_customers')
-      .select('id, full_name, email, phone, whatsapp_opt_out, marketing_opt_out, credit_score')
-      .eq('organization_id', orgId)
-      .lt('credit_score', Number(filter.credit_score_below));
-    if (error) throw error;
-    return data || [];
+  if (audience === 'payment_stress') {
+    // Buyers with an open balance whose latest fresh category is at or above the
+    // floor. A buyer with no fresh snapshot (settled, not yet assessed, erased) is
+    // not in it — absence of a rating is never read as a rating.
+    const floor = stressCfg.CATEGORY_RANK[filter.payment_stress_min];
+    const ids = [...(await paymentStress.latestForOrg(orgId)).values()]
+      .filter((row) => row.category !== 'insufficient_data' && stressCfg.CATEGORY_RANK[row.category] >= floor)
+      .map((row) => row.customer_id);
+    return fetchCustomersByIds(orgId, ids);
   }
 
   const { data, error } = await supabaseAdmin
@@ -203,6 +217,10 @@ async function send(orgId, campaignId) {
   const campaign = await get(orgId, campaignId);
   if (!campaign) return { notFound: true };
   if (campaign.status === 'sent') throw badRequest('This campaign has already been sent.');
+  // Refused BEFORE the claim below: a campaign saved with a retired audience
+  // ('credit_below') must come back as an ordinary 400 it can be edited out of, not
+  // sit at status 'sending' forever with nobody having been messaged.
+  validateFilter(campaign.target_filter || {});
 
   // AUDIT FIX (F10) — an atomic claim, not just the read-then-check above:
   // two concurrent sends (a double-click, a client retry) could both pass
@@ -223,7 +241,16 @@ async function send(orgId, campaignId) {
   if (claimErr) throw claimErr;
   if (!claimed) throw badRequest('This campaign is already sending or has already been sent.');
 
-  const customers = await resolveAudience(orgId, campaign.target_filter || {});
+  let customers;
+  try {
+    customers = await resolveAudience(orgId, campaign.target_filter || {});
+  } catch (err) {
+    // The audience could not be read (a database error): nobody has been messaged,
+    // so give the claim back instead of leaving the campaign stuck at 'sending'.
+    await supabaseAdmin.from('re_campaigns').update({ status: campaign.status })
+      .eq('id', campaign.id).eq('organization_id', orgId).eq('status', 'sending');
+    throw err;
+  }
 
   let sent = 0;
   let failed = 0;

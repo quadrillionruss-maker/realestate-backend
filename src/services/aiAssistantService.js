@@ -26,7 +26,7 @@ const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosToday } = require('./overdueService');
 const { monthStartOfDate, lagosDayStartInstant, addDays } = require('../utils/lagosTime');
-const defaultRisk = require('./defaultRiskService');
+const paymentStress = require('./paymentStressService');
 const projectHealth = require('./projectHealthService');
 const commissions = require('./commissionService');
 const escrow = require('./escrowService');
@@ -45,9 +45,9 @@ const MAX_CONVERSATION_HISTORY = 10;
 const CATEGORIES = ['collections', 'buyers', 'projects', 'sales', 'documents', 'executive'];
 
 // AUDIT FIX (P10) — pages through a whole table rather than one unbounded
-// select() — gatherBaseContext's own credit-score distribution and
-// gatherCategoryContext's own document-status breakdown both used to fetch
-// every re_customers/re_documents row this org has EVER had just to bucket-
+// select() — gatherCategoryContext's document-status breakdown (and, before the
+// Payment Stress category replaced the credit-score distribution, the base
+// context's too) used to fetch every row this org has EVER had just to bucket-
 // count them, a read that grows forever as the org's buyer/document history
 // grows, for a workspace years into operation with this assistant open
 // routinely.
@@ -138,7 +138,7 @@ async function gatherBaseContext(orgId, tokenizer, now = new Date()) {
 
   const [
     { data: thisMonthPayments }, { data: lastMonthPayments },
-    { data: overdueRows }, topDefaulters, creditRows,
+    { data: overdueRows }, stressAttention, stressDistribution,
     { data: agentActions }, communicationEffectiveness, playbook,
   ] = await Promise.all([
     supabaseAdmin.from('re_payments').select('amount').eq('organization_id', orgId)
@@ -150,8 +150,12 @@ async function gatherBaseContext(orgId, tokenizer, now = new Date()) {
         id, re_customers(id, full_name)))`)
       .eq('organization_id', orgId)
       .eq('status', 'overdue'),
-    defaultRisk.topDefaultRisks(orgId, 5),
-    fetchAllForContext('re_customers', 'credit_score', orgId),
+    // The Payment Stress category (the one rating every screen shows), never the
+    // 0-100 credit score or the default-risk score: the assistant must not answer
+    // with a rating the user's own screen disagrees with. Each read is fenced — a
+    // failure leaves that part of the context empty, not the answer.
+    paymentStress.buyersNeedingAttention(orgId, { limit: 5 }).catch(() => []),
+    paymentStress.categoryDistribution(orgId).catch(() => null),
     supabaseAdmin.from('re_agent_actions').select('agent_name, outcome')
       .eq('organization_id', orgId).gte('created_at', new Date(Date.now() - 7 * 86_400_000).toISOString()),
     outcomes.getCommunicationEffectiveness(orgId).catch(() => null),
@@ -173,10 +177,6 @@ async function gatherBaseContext(orgId, tokenizer, now = new Date()) {
     .sort((a, b) => b.overdue_amount - a.overdue_amount)
     .slice(0, 10)
     .map((r) => ({ ...r, days_late: Math.max(0, Math.round((Date.parse(today) - Date.parse(r.oldest_due)) / 86_400_000)) }));
-
-  const creditBand = (score) => (score == null ? 'unknown' : score >= 80 ? 'excellent' : score >= 60 ? 'good' : score >= 40 ? 'fair' : 'at_risk');
-  const creditDistribution = { excellent: 0, good: 0, fair: 0, at_risk: 0, unknown: 0 };
-  for (const row of creditRows || []) creditDistribution[creditBand(row.credit_score)] += 1;
 
   const agentSummary = {};
   for (const row of agentActions || []) {
@@ -204,13 +204,18 @@ async function gatherBaseContext(orgId, tokenizer, now = new Date()) {
       buyer_count: overdueByCustomer.size,
     },
     at_risk_buyers: atRiskBuyers,
-    top_defaulting_buyers: topDefaulters.map((r) => ({
+    // Elevated and Critical buyers, worst first. A category and counts-only reasons;
+    // the name is tokenised here, after the category was decided.
+    buyers_needing_attention: stressAttention.map((r) => ({
       customer_ref: tokenizer.refFor(r.customer_id, r.customer_name),
-      default_risk_score: r.default_risk_score,
+      payment_stress: r.category_label,
+      reasons: r.reasons,
       unit: r.unit_number || null,
       project: r.project || null,
     })),
-    credit_score_distribution: creditDistribution,
+    // Buyers with an open balance, by category, among those assessed in the last
+    // few days. Describes payment behaviour on record; predicts nothing.
+    payment_stress_distribution: stressDistribution,
     agent_action_summary_last_7_days: agentSummary,
     // Already-derived, plain-English sentences (Section 3) — handed
     // straight through rather than the raw breakdown, since the assistant
@@ -240,15 +245,10 @@ async function gatherCategoryContext(orgId, category, tokenizer, now = new Date(
   }
 
   if (category === 'buyers') {
-    const { data } = await supabaseAdmin
-      .from('re_customers')
-      .select('id, full_name, credit_score')
-      .eq('organization_id', orgId)
-      .order('credit_score', { ascending: true })
-      .limit(15);
+    const worst = await paymentStress.buyersNeedingAttention(orgId, { limit: 15 }).catch(() => []);
     return {
-      lowest_credit_score_buyers: (data || []).map((c) => ({
-        customer_ref: tokenizer.refFor(c.id, c.full_name), credit_score: c.credit_score,
+      highest_payment_stress_buyers: worst.map((r) => ({
+        customer_ref: tokenizer.refFor(r.customer_id, r.customer_name), payment_stress: r.category_label, reasons: r.reasons,
       })),
     };
   }
@@ -417,8 +417,8 @@ function buildFallbackAnswer(context) {
         ? ` Of this month's collections, ${naira(context.collections.this_month_of_which_in_escrow)} is still held in escrow.` : ''),
     `Overdue: ${naira(context.overdue.total_amount)} across ${context.overdue.buyer_count} buyer(s).`,
   ];
-  if (context.top_defaulting_buyers?.length) {
-    lines.push(`Highest default risk: ${context.top_defaulting_buyers[0].customer_ref} (score ${context.top_defaulting_buyers[0].default_risk_score}).`);
+  if (context.buyers_needing_attention?.length) {
+    lines.push(`Highest payment stress: ${context.buyers_needing_attention[0].customer_ref} (${context.buyers_needing_attention[0].payment_stress}).`);
   }
   lines.push('The AI model was unavailable, so this is a direct read of the current numbers rather than a written answer — try asking again shortly for a fuller response.');
   return lines.join(' ');
@@ -626,17 +626,15 @@ async function getFeedbackSummary(orgId) {
 // new_overdue count (passed in) rather than re-querying "who became
 // overdue today" a second time in the same morning pass.
 //
-// "A previously high credit score buyer just missed their first payment":
-// credit_score's own default_history dimension (creditScoreService.js)
-// already penalizes any PRIOR late/overdue event, so a buyer who is still
-// scored HIGH_CREDIT_THRESHOLD+ despite an installment overdue as of today
-// has, by construction, no material default history yet — this reads as
-// "their first real miss" without a second query re-deriving what
-// credit_score already encodes.
+// "A buyer with a Stable payment record just missed a payment": the Payment
+// Stress category (paymentStressService) is Stable only when none of its six
+// signals has fired, so a Stable buyer with an installment overdue as of
+// yesterday is, by construction, someone whose first miss this is. Read from the
+// category — the one rating every screen shows — not the credit score. The job
+// assesses each workspace just before this runs, so the category is today's.
 const COLLECTIONS_DROP_THRESHOLD = 0.15;
 const PROJECT_HEALTH_THRESHOLD = 60; // matches projectHealthService.CRITICAL_THRESHOLD
 const NEW_OVERDUE_SURGE_THRESHOLD = 5;
-const HIGH_CREDIT_THRESHOLD = 80; // matches creditScoreService's "excellent" tier floor
 
 async function sameDayMonthOverMonthCollections(orgId, now = new Date()) {
   const today = lagosToday(now);
@@ -667,24 +665,26 @@ async function sameDayMonthOverMonthCollections(orgId, now = new Date()) {
   };
 }
 
-async function findNewHighScoreDefaulters(orgId, now = new Date()) {
+async function findNewlyMissedStableBuyers(orgId, now = new Date()) {
   // Yesterday on the Lagos calendar. `Date.now() - 24h` read as a UTC date is
   // the wrong day for the hour between 00:00 and 01:00 Lagos.
   const yesterday = addDays(lagosToday(now), -1);
   const { data } = await supabaseAdmin
     .from('re_installment_schedule')
     .select(`due_date, re_installment_plans!inner(re_reservations!inner(
-      re_customers!inner(id, full_name, credit_score)))`)
+      re_customers!inner(id, full_name)))`)
     .eq('organization_id', orgId)
     .eq('status', 'overdue')
     .eq('due_date', yesterday);
 
-  const seen = new Map();
+  const missed = new Map();
   for (const row of data || []) {
     const customer = row.re_installment_plans?.re_reservations?.re_customers;
-    if (customer && (customer.credit_score || 0) >= HIGH_CREDIT_THRESHOLD) seen.set(customer.id, customer.full_name);
+    if (customer) missed.set(customer.id, customer.full_name);
   }
-  return [...seen.values()];
+  if (!missed.size) return [];
+  const categories = await paymentStress.getForCustomers(orgId, [...missed.keys()], { now }).catch(() => new Map());
+  return [...missed.entries()].filter(([id]) => (categories.get(id) || {}).category === 'stable').map(([, name]) => name);
 }
 
 // Returns the insight filed, or null if nothing crossed a threshold today
@@ -692,10 +692,10 @@ async function findNewHighScoreDefaulters(orgId, now = new Date()) {
 // alreadyFiledToday guards against calling this twice for the same org on
 // the same date (jobs/daily.js's own per-run dedup, checked by the caller).
 async function checkProactiveInsights(orgId, { newOverdueCount = 0, now = new Date() } = {}) {
-  const [collectionsComparison, criticalProjects, newHighScoreDefaulters] = await Promise.all([
+  const [collectionsComparison, criticalProjects, newlyMissedStable] = await Promise.all([
     sameDayMonthOverMonthCollections(orgId, now),
     projectHealth.criticalProjects(orgId),
-    findNewHighScoreDefaulters(orgId, now),
+    findNewlyMissedStableBuyers(orgId, now),
   ]);
 
   let trigger = null;
@@ -717,10 +717,10 @@ async function checkProactiveInsights(orgId, { newOverdueCount = 0, now = new Da
     trigger = 'new_overdue_surge';
     message = `${newOverdueCount} buyers became overdue today. Tap for a breakdown.`;
     question = 'Which buyers just became overdue today?';
-  } else if (newHighScoreDefaulters.length) {
-    trigger = 'high_score_buyer_missed_payment';
-    message = `${newHighScoreDefaulters[0]} has an excellent credit history but just missed a payment. Tap for details.`;
-    question = `Which buyers are most likely to default?`;
+  } else if (newlyMissedStable.length) {
+    trigger = 'high_score_buyer_missed_payment'; // the stored trigger name is kept: it is a column value, not a label
+    message = `${newlyMissedStable[0]} had a Stable payment record but just missed a payment. Tap for details.`;
+    question = 'Which buyers need attention on payments right now?';
   }
 
   if (!trigger) return null;
@@ -751,7 +751,6 @@ module.exports = {
   COLLECTIONS_DROP_THRESHOLD,
   PROJECT_HEALTH_THRESHOLD,
   NEW_OVERDUE_SURGE_THRESHOLD,
-  HIGH_CREDIT_THRESHOLD,
   submitFeedback,
   getFeedbackSummary,
   summarizeFeedback,
@@ -759,5 +758,5 @@ module.exports = {
   extractConfidenceBlock,
   // Exported for logic.test.js — the two Lagos-boundary reads behind the proactive insight.
   sameDayMonthOverMonthCollections,
-  findNewHighScoreDefaulters,
+  findNewlyMissedStableBuyers,
 };

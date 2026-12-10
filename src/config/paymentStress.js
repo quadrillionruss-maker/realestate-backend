@@ -12,7 +12,7 @@
 // prediction of default. The category DESCRIBES payment behaviour that is on
 // record; it does not say what a buyer will do.
 //
-// Each of the six signals reads one of four ways:
+// Each of the seven signals reads one of four ways:
 //   clear    the data is there and shows no problem
 //   present  worth a look              (1 point)
 //   strong   a clear pattern           (2 points)
@@ -69,6 +69,30 @@ const COMMUNICATION = {
   present_window_days: 30, present_no_answers: 2,
   strong_window_days: 60, strong_no_answers: 4,
 };
+// The one signal that is a FACT, not a trend: installments that are past due and
+// still owe money, by overdueService's own definition (summarizeOverdue — the same
+// count and age the dashboard's Overdue figures use; this file has no cutoff of
+// its own). A buyer with any of these can never read Stable, and never reads
+// Insufficient Data: whether there is "enough history" to see a pattern is
+// irrelevant to a payment that was due and has not arrived.
+//   present   at least present_count installments missed                     (1 point)
+//   strong    strong_count or more missed, OR the oldest more than strong_days
+//             past due                                                       (2 points)
+// On top of the points, a FLOOR on the category, because the points alone cannot
+// carry a buyer who has simply stopped paying — a single signal is worth at most 2
+// points, which reads Watch:
+//   elevated_floor   elevated_floor_count or more missed, OR the oldest at least
+//                    elevated_floor_days past due, reads at least Elevated
+// There is deliberately no Critical floor: Critical stays a judgement across
+// several signals. (A buyer far past due on many installments reads Elevated
+// unless something else also fires — see "Parked" in the hand-over notes.)
+const MISSED = {
+  present_count: 1,
+  strong_count: 2,
+  strong_days: 30,
+  elevated_floor_count: 3,
+  elevated_floor_days: 60,
+};
 const RESTRUCTURING = {
   window_days: 365,            // a restructure or a hardship request in this many days
   present_count: 1,
@@ -91,6 +115,23 @@ const MAX_TASKS_PER_RUN = 25;
 const ASSESS_NOW_MIN_INTERVAL_MINUTES = 10;
 const PREVIOUS_LOOKBACK_DAYS = 10;
 const TREND_LOOKBACK_DAYS = 45;
+// Developer DNA's "share Elevated or higher" (developerDnaService): fewer rated
+// buyers than this and no percentage is shown. The same floor as the revenue
+// forecast's predictive mode (10 buyers).
+const DNA_MIN_RATED_BUYERS = 10;
+// Pruning (migrations/108) — written here for the tests and the docs; the SQL
+// function carries its own copy, and logic.test.js asserts the two agree.
+const PRUNE_DAILY_DAYS = 90;
+const PRUNE_EXPIRE_MONTHS = 24;
+
+// Which rule-set wrote a snapshot (evidence.v). A snapshot is a record of what the
+// model said THAT DAY and is never edited; when the rules change, the new ratings
+// are written beside the old ones (migrations/110 makes the unique index per
+// version) and every reader prefers the newest, ignores older-version rows as a
+// baseline for a trend, a "moved up" task or a hardship recommendation, because a
+// change of rules is not a change in the buyer.
+//   1  the six trend signals            2  adds missed_installments
+const MODEL_VERSION = 2;
 
 const CATEGORIES = ['stable', 'watch', 'elevated', 'critical', 'insufficient_data'];
 const CATEGORY_LABELS = {
@@ -104,7 +145,8 @@ module.exports = {
   UNTUNED,
   MIN_TIMED_INSTALLMENTS, MIN_KNOWN_SIGNALS, MAX_RECORDING_LAG_HOURS,
   CATEGORY_MIN_POINTS, POINTS,
-  DELAYS, PARTIAL, CONSISTENCY, PROMISES, COMMUNICATION, RESTRUCTURING,
+  DELAYS, PARTIAL, CONSISTENCY, PROMISES, COMMUNICATION, MISSED, RESTRUCTURING, MODEL_VERSION,
   FRESH_DAYS, TREND_MIN_DAYS_APART, MAX_TASKS_PER_RUN, PREVIOUS_LOOKBACK_DAYS, TREND_LOOKBACK_DAYS, ASSESS_NOW_MIN_INTERVAL_MINUTES,
+  DNA_MIN_RATED_BUYERS, PRUNE_DAILY_DAYS, PRUNE_EXPIRE_MONTHS,
   CATEGORIES, CATEGORY_LABELS, CATEGORY_RANK,
 };

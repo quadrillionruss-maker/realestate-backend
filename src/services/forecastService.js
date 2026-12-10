@@ -25,10 +25,9 @@ const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosToday, overdueThroughDate, isOpenPastDue: rowIsOpenPastDue, isLiveReceivable, overdueKobo } = require('./overdueService');
 const {
-  tier: creditTier, assessDefaultRisk, computeFromHistory: computeCreditHistory,
+  tier: creditTier, computeFromHistory: computeCreditHistory,
 } = require('./creditScoreService');
 const { HIGH_RISK_THRESHOLD } = require('./defaultRiskService');
-const { STAGES } = require('./escalationService');
 const { toKobo, toNaira } = require('../utils/money');
 const { fetchAllPages } = require('./simpleImportService');
 const escrow = require('./escrowService');
@@ -39,11 +38,6 @@ const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
 const REQUEST_TIMEOUT_MS = 45_000;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-// A candidate list, not the whole buyer book — token budget, and a buyer
-// with a perfect record and nothing overdue is not a "risk" worth asking a
-// model to rank.
-const MAX_RISK_CANDIDATES = 25;
-const RISK_RANK = { high: 0, medium: 1, low: 2 };
 
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
 const asArray = (value) => (Array.isArray(value) ? value : value ? [value] : []);
@@ -97,7 +91,7 @@ async function gatherForecastState(orgId, now = new Date()) {
   const sixMonthsAgo = new Date(Date.parse(today) - 182 * 86_400_000).toISOString().slice(0, 10);
   const sixtyDaysAgo = new Date(Date.parse(today) - 60 * 86_400_000).toISOString().slice(0, 10);
 
-  const [projectsRes, reservationsRes, paymentsRes, customersRes] = await Promise.all([
+  const [projectsRes, reservationsRes, paymentsRes] = await Promise.all([
     supabaseAdmin.from('re_projects')
       .select('id, name, status, total_units')
       .eq('organization_id', orgId)
@@ -118,11 +112,8 @@ async function gatherForecastState(orgId, now = new Date()) {
       // midnight UTC (01:00 Lagos).
       .gte('paid_at', lagosDayStartInstant(twelveMonthsAgo))
       .is('voided_at', null),
-    supabaseAdmin.from('re_customers')
-      .select('id, full_name, credit_score, escalation_stage:re_reservations(escalation_stage)')
-      .eq('organization_id', orgId),
   ]);
-  for (const r of [projectsRes, reservationsRes, paymentsRes, customersRes]) {
+  for (const r of [projectsRes, reservationsRes, paymentsRes]) {
     if (r.error) throw r.error;
   }
 
@@ -212,86 +203,6 @@ async function gatherForecastState(orgId, now = new Date()) {
     };
   });
 
-  // ── Default-risk candidates ────────────────────────────────────────────────
-  // A candidate is anyone with EITHER a below-Excellent credit score OR a
-  // currently overdue installment — "most likely to default in the next 60
-  // days" is a judgment about people already showing a signal, not a guess
-  // about buyers with a clean record and nothing due.
-  const overdueByCustomer = new Map(); // customer_id -> { count, amount }
-  for (const reservation of reservationsRes.data || []) {
-    const plan = firstPlan(reservation);
-    for (const row of plan?.re_installment_schedule || []) {
-      if (row.status !== 'overdue') continue;
-      const entry = overdueByCustomer.get(reservation.customer_id) || { count: 0, amount: 0 };
-      entry.count += 1;
-      entry.amount = round2(entry.amount + Number(row.amount_due || 0));
-      overdueByCustomer.set(reservation.customer_id, entry);
-    }
-  }
-
-  const customerRef = new Map();
-  const nameByCustomerRef = new Map();
-  function refForCustomer(id, name) {
-    if (!id) return null;
-    let ref = customerRef.get(id);
-    if (!ref) {
-      ref = `BUYER_${customerRef.size + 1}`;
-      customerRef.set(id, ref);
-      nameByCustomerRef.set(ref, name || 'Unknown buyer');
-    }
-    return ref;
-  }
-
-  const candidates = (customersRes.data || [])
-    .map((c) => {
-      const overdue = overdueByCustomer.get(c.id) || { count: 0, amount: 0 };
-      // STAGES is ordered none→reminder→formal_notice→final_notice→legal —
-      // the "worst" stage across a buyer's reservations is the one with the
-      // highest INDEX in that sequence, not the alphabetically-last string
-      // ("reminder" sorts after "legal" and "none" but is the mildest stage
-      // there is).
-      let worstStageIndex = 0;
-      for (const r of asArray(c.escalation_stage)) {
-        const idx = STAGES.findIndex((s) => s.key === (r.escalation_stage || 'none'));
-        if (idx > worstStageIndex) worstStageIndex = idx;
-      }
-      const worstStage = STAGES[worstStageIndex]?.key || 'none';
-      const tierKey = creditTier(c.credit_score).key;
-      return {
-        id: c.id,
-        full_name: c.full_name,
-        credit_score: c.credit_score,
-        tier: tierKey,
-        // OVERRIDE — a stored credit_score can lag a buyer's most recent
-        // overdue installments (see creditScoreService.assessDefaultRisk's
-        // own comment for why). Computed here, not left to whichever
-        // consumer reads risk_candidates next, so the model prompt and the
-        // deterministic fallback both see the same signal.
-        risk_level: assessDefaultRisk(overdue.count, tierKey),
-        overdue_count: overdue.count,
-        overdue_amount: overdue.amount,
-        escalation_stage: worstStage,
-      };
-    })
-    .filter((c) => c.credit_score < 80 || c.overdue_count > 0)
-    // Worst first: high-risk-override candidates before anyone else, then
-    // lowest score, then most overdue amount — so truncating to
-    // MAX_RISK_CANDIDATES never drops someone more at-risk than someone
-    // kept, even when their stored score hasn't caught up to their overdue
-    // installments yet.
-    .sort((a, b) => RISK_RANK[a.risk_level] - RISK_RANK[b.risk_level]
-      || a.credit_score - b.credit_score || b.overdue_amount - a.overdue_amount)
-    .slice(0, MAX_RISK_CANDIDATES)
-    .map((c) => ({
-      customer_ref: refForCustomer(c.id, c.full_name),
-      credit_score: c.credit_score,
-      tier: c.tier,
-      risk_level: c.risk_level,
-      overdue_installments: c.overdue_count,
-      overdue_amount: c.overdue_amount,
-      escalation_stage: c.escalation_stage,
-    }));
-
   const monthlyCollectionsLast12 = [...monthlyOrgCollections.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([month, amount]) => ({ month, amount }));
@@ -307,9 +218,7 @@ async function gatherForecastState(orgId, now = new Date()) {
       default_rate_percent: dueEvents ? Math.round((overdueEvents / dueEvents) * 1000) / 10 : 0,
       monthly_collections_last_12: monthlyCollectionsLast12,
     },
-    risk_candidates: candidates,
     nameByProjectRef,
-    nameByCustomerRef,
   };
 }
 
@@ -364,7 +273,7 @@ function sanitizeStateForModel(state) {
   };
 }
 
-function resolveRefs(forecast, nameByProjectRef, nameByCustomerRef) {
+function resolveRefs(forecast, nameByProjectRef) {
   return {
     ...forecast,
     project_completions: (forecast.project_completions || []).map(({ project_ref, ...rest }) => ({
@@ -430,7 +339,7 @@ async function requestForecastFromModel(state) {
     throw Object.assign(new Error('OpenAI returned JSON that was not a forecast object'), { malformedResponse: true });
   }
 
-  return resolveRefs(parsed, state.nameByProjectRef, state.nameByCustomerRef);
+  return resolveRefs(parsed, state.nameByProjectRef);
 }
 
 // ── Orchestration ──────────────────────────────────────────────────────────
@@ -441,14 +350,14 @@ async function generateForecast(orgId) {
   let generatedBy = 'ai';
 
   if (!env.openai.apiKey) {
-    forecast = resolveRefs(buildFallbackForecast(state), state.nameByProjectRef, state.nameByCustomerRef);
+    forecast = resolveRefs(buildFallbackForecast(state), state.nameByProjectRef);
     generatedBy = 'fallback';
   } else {
     try {
       forecast = await requestForecastFromModel(state);
     } catch (err) {
       console.error('[forecast] model call failed, falling back:', err.message);
-      forecast = resolveRefs(buildFallbackForecast(state), state.nameByProjectRef, state.nameByCustomerRef);
+      forecast = resolveRefs(buildFallbackForecast(state), state.nameByProjectRef);
       forecast.model_error = String(err.message).slice(0, 300);
       generatedBy = 'fallback';
     }

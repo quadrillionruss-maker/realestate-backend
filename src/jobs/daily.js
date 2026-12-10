@@ -41,7 +41,7 @@ const financeAgent = require('../services/financeAgent');
 const marketIntelAgent = require('../services/marketIntelAgent');
 const { takeSnapshotsForOrg: takeForecastSnapshots } = require('../services/forecastService');
 const { runScheduledForOrg: reconcileOrg } = require('../services/reconciliationService');
-const { computeAndStoreForOrg: assessPaymentStress } = require('../services/paymentStressService');
+const { computeAndStoreForOrg: assessPaymentStress, pruneSnapshots: pruneStressSnapshots } = require('../services/paymentStressService');
 const { anonymiseDue } = require('../services/erasureService');
 
 const SCHEDULE = env.cron.schedule;
@@ -387,6 +387,14 @@ async function runDailyJob() {
     console.log(`[re-daily] flagged ${expiry.filed} expired unsigned document(s)`);
   }
 
+  // Payment Stress history: daily rows for 90 days, weekly to 24 months, then
+  // gone (migrations/108). Platform-wide and after every workspace's own
+  // snapshot, so today's rows are never in play. pruneSnapshots never throws.
+  const pruned = await pruneStressSnapshots();
+  if (pruned.expired || pruned.thinned) {
+    console.log(`[re-daily] payment-stress history: thinned ${pruned.thinned} daily row(s) to weekly, expired ${pruned.expired}`);
+  }
+
   // NDPR — a buyer who was partially erased because they have financial
   // records is anonymised here once their retention period has ended
   // (ERASURE_RETENTION_YEARS, a placeholder pending legal advice). Platform-
@@ -402,7 +410,7 @@ async function runDailyJob() {
 
   return {
     flipped, promises, escalations, renewals, expiry, orgs: orgIds.length, succeeded, alerted, reminded,
-    healthComputed, warningTasksFiled, reconciliationTasksFiled, stressAssessed, stressTasksFiled, anonymised,
+    healthComputed, warningTasksFiled, reconciliationTasksFiled, stressAssessed, stressTasksFiled, pruned, anonymised,
   };
 }
 

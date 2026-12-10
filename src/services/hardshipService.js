@@ -21,6 +21,8 @@ const portalNotifications = require('./portalNotificationService');
 const featureUsage = require('./featureUsageService');
 const decisionLedger = require('./decisionLedgerService');
 const approvals = require('./approvalService');
+const paymentStress = require('./paymentStressService');
+const { lagosDateOf } = require('../utils/lagosTime');
 
 const MIN_REASON_LENGTH = 20;
 const PAUSE_MONTHS_MAX = 3;
@@ -30,18 +32,39 @@ const PAUSE_MONTHS_MAX = 3;
 // top comment). This is a small, deterministic, explainable rule — same
 // "rules, not a model call" style aiBrief.js's own fallback brief uses — so
 // was_override carries real meaning instead of always reading false.
-// Reuses creditScoreService.tier()'s existing bands (80/60/40) rather than
-// inventing a second scale. Param named `score`, not `creditScore` — that
-// name is already this file's own import of the creditScoreService module.
-function computeHardshipRecommendation({ score, pauseMonths }) {
-  const band = creditScore.tier(score ?? 0).key;
-  if (band === 'excellent' || band === 'good') {
-    return { action: 'approve', reason: `Buyer credit tier is ${band}.` };
+//
+// It reads the buyer's PAYMENT STRESS category — the same one every screen shows —
+// not the 0-100 credit score, so the recommendation a director reads in the ledger
+// can never name a rating the buyer's own screen disagrees with.
+//   Stable                            → approve
+//   Watch, a pause of one month       → approve
+//   Watch, longer                     → review
+//   Elevated, Critical                → review
+//   Insufficient data / not assessed  → review (no rating is not a good rating)
+// The category is the one the buyer had BEFORE they asked (paymentStress.
+// categoryBefore): the restructuring signal counts a hardship request, so today's
+// snapshot is partly made of the request being recommended on.
+// The text describes; it never predicts.
+function computeHardshipRecommendation({ category, pauseMonths }) {
+  const label = paymentStress.CATEGORY_LABELS[category];
+  if (category === 'stable') {
+    return { action: 'approve', basis: 'payment_stress', reason: 'Payment stress was Stable before the request.' };
   }
-  if (band === 'fair' && pauseMonths <= 1) {
-    return { action: 'approve', reason: 'Fair credit tier, short pause requested.' };
+  if (category === 'watch' && pauseMonths <= 1) {
+    return { action: 'approve', basis: 'payment_stress', reason: 'Payment stress was Watch before the request, and a short pause was asked for.' };
   }
-  return { action: 'review', reason: `Buyer credit tier is ${band}; a ${pauseMonths}-month pause carries more risk.` };
+  if (!label || category === 'insufficient_data') {
+    return {
+      action: 'review', basis: 'payment_stress',
+      reason: category === 'insufficient_data'
+        ? 'Payment stress had too little history to rate before the request, so a person should decide.'
+        : 'Payment stress had not been assessed before the request, so a person should decide.',
+    };
+  }
+  return {
+    action: 'review', basis: 'payment_stress',
+    reason: `Payment stress was ${label} before the request, with a ${pauseMonths}-month pause asked for.`,
+  };
 }
 
 // ── Portal: submit a request ────────────────────────────────────────────
@@ -153,7 +176,7 @@ async function reviewRequest(req, hardshipId, decision) {
 
   const { data: request } = await supabaseAdmin
     .from('re_hardship_requests')
-    .select('*, re_customers(id, full_name, phone, email, credit_score)')
+    .select('*, re_customers(id, full_name, phone, email)')
     .eq('id', hardshipId)
     .eq('organization_id', req.orgId)
     .maybeSingle();
@@ -169,12 +192,20 @@ async function reviewRequest(req, hardshipId, decision) {
   // wasOverride is a pure comparison between the computed recommendation and
   // `decision` (already known — it's this function's own parameter), not
   // something that depends on which branch's side effects run below.
-  const recommendation = computeHardshipRecommendation({ score: customer?.credit_score, pauseMonths: request.pause_months });
+  let before = null;
+  try {
+    before = await paymentStress.categoryBefore(req.orgId, request.customer_id, lagosDateOf(request.created_at));
+  } catch (err) {
+    console.warn('[hardship] could not read the buyer\'s payment stress for the recommendation:', err.message);
+  }
+  const recommendation = computeHardshipRecommendation({ category: before && before.category, pauseMonths: request.pause_months });
   await decisionLedger.recordDecision(req.orgId, {
     customerId: request.customer_id,
     reservationId: request.reservation_id,
     recommendationType: 'hardship',
-    archtaRecommendation: { action: recommendation.action, reason: recommendation.reason },
+    // `basis` marks where the rule changed: ledger rows before it were decided on a
+    // credit tier, rows with it on the Payment Stress category.
+    archtaRecommendation: { action: recommendation.action, reason: recommendation.reason, basis: recommendation.basis },
     humanDecision: { action: decision, user_id: req.userId },
     wasOverride: (recommendation.action === 'approve') !== (decision === 'approved'),
   });

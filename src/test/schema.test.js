@@ -47,7 +47,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -95,7 +95,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -2837,7 +2837,7 @@ function check(name, cond, detail) {
     ['organization_id', 'avg_buyer_default_rate', 'avg_days_reservation_to_allocation_letter',
       'milestone_completion_rate', 'restructuring_rate', 'avg_restructuring_month',
       'promise_kept_rate', 'avg_credit_score', 'collections_consistency_score',
-      'rep_gini_coefficient', 'computed_at']
+      'rep_gini_coefficient', 'stress_elevated_share', 'computed_at']
       .every((c) => dnaCols.includes(c)), dnaCols.join(', '));
 
   const [{ id: dnaRowId }] = await q(
@@ -4519,6 +4519,234 @@ function check(name, cond, detail) {
     }
     const ledger107 = (await q(`select count(*)::int as n from schema_migrations where filename = '107_append_only_privileges.sql'`))[0].n;
     check('107: applied repeatedly, it is registered in the migrations ledger exactly once', ledger107 === 1, String(ledger107));
+  }
+
+  // ── 108: pruning the payment-stress snapshot history ─────────────────────────
+  {
+    const sql108 = fs.readFileSync(`${M}/108_payment_stress_pruning.sql`, 'utf8');
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const FN = 'public.re_prune_payment_stress_snapshots(date)';
+    const canExec = async (role) => (await q(`select has_function_privilege($1, $2, 'EXECUTE') as ok`, [role, FN]))[0].ok;
+
+    // Who may call it: service_role only. Verified against the database, as the migration itself does.
+    check('108: service_role can execute the pruning function', (await canExec('service_role')) === true);
+    for (const role of ['anon', 'authenticated']) {
+      check(`108: ${role} cannot execute it`, (await canExec(role)) === false);
+    }
+    const publicCan = await errorOf(async () => { if ((await canExec('public')) !== false) throw new Error('public can execute'); });
+    check('108: the PUBLIC pseudo-role cannot execute it (Postgres grants it by default)', !publicCan, publicCan && publicCan.message);
+    const [{ secdef, cfg }] = await q(`select prosecdef as secdef, proconfig::text as cfg from pg_proc where proname = 're_prune_payment_stress_snapshots'`);
+    check('108: it is SECURITY DEFINER with a pinned search_path', secdef === true && /search_path=public, pg_temp/.test(cfg), cfg);
+
+    // 106/107's promise is intact: the table itself is exactly as closed as before.
+    const tp = (await q(`select has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'update') as u,
+                                has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'delete') as d,
+                                has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'truncate') as t,
+                                has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'select') as s,
+                                has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'insert') as i`))[0];
+    check('108: service_role still has select and insert on the snapshots and still no update, delete or truncate', tp.s && tp.i && !tp.u && !tp.d && !tp.t, JSON.stringify(tp));
+
+    // ── The policy, on real rows ──
+    const org = '99999999-9999-4999-8999-999999999108';
+    const otherOrg = '99999999-9999-4999-8999-999999999208';
+    const mkBuyer = async (o, n) => (await q(`insert into re_customers (organization_id, full_name, email, phone) values ($1,$2,$3,'0803000108') returning id`, [o, `Prune ${n}`, `p108-${n}@example.com`]))[0].id;
+    const A = await mkBuyer(org, 'a');
+    const B = await mkBuyer(org, 'b');
+    const Z = await mkBuyer(otherOrg, 'z');
+    const [{ t: T }] = await q(`select to_char((now() at time zone 'Africa/Lagos')::date, 'YYYY-MM-DD') as t`);
+    const day = async (expr) => (await q(`select to_char((${expr})::date, 'YYYY-MM-DD') as d`))[0].d;
+    const oldMonday = await day(`date_trunc('week', date '${T}' - 120)`);          // a week that ended well before the daily window
+    const edgeMonday = await day(`date_trunc('week', date '${T}' - 90)`);          // the week that CONTAINS the window's first day
+    const floor24 = await day(`date '${T}' - interval '24 months'`);
+    const add = (d, n) => day(`date '${d}' + ${n}`);
+    const put = (o, c, d) => q(`insert into re_payment_stress_snapshots (organization_id, customer_id, generated_on, category, points) values ($1,$2,$3,'watch',1)`, [o, c, d]);
+    const rowsOf = async (c) => (await q(`select to_char(generated_on, 'YYYY-MM-DD') as d from re_payment_stress_snapshots where customer_id = $1 order by 1`, [c])).map((r) => r.d);
+
+    const keepTop = await add(oldMonday, 4);
+    const seedA = [T, await day(`date '${T}' - 30`), await day(`date '${T}' - 90`),   // the daily window, ends included
+      oldMonday, await add(oldMonday, 2), keepTop,                                       // an entirely old week: keep Friday
+      edgeMonday, await add(edgeMonday, 1),                                              // a straddling week: keep both
+      floor24,                                                                           // exactly 24 months: kept
+      await add(floor24, -1), await day(`date '${T}' - interval '25 months'`)];          // older: deleted
+    for (const d of seedA) await put(org, A, d);
+    for (const d of [await add(oldMonday, 1), await add(oldMonday, 3)]) await put(org, B, d);   // same week, another buyer
+    for (const d of [oldMonday, await add(oldMonday, 5)]) await put(otherOrg, Z, d);            // same week, another workspace
+
+    // Refusals first (nothing may change).
+    const before = (await q(`select count(*)::int as n from re_payment_stress_snapshots`))[0].n;
+    const far = await errorOf(() => asService(() => q(`select re_prune_payment_stress_snapshots(($1::date + 2)) as r`, [T])));
+    const farBack = await errorOf(() => asService(() => q(`select re_prune_payment_stress_snapshots(($1::date - 2)) as r`, [T])));
+    const nul = await errorOf(() => asService(() => q(`select re_prune_payment_stress_snapshots(null) as r`)));
+    const year2040 = await errorOf(() => asService(() => q(`select re_prune_payment_stress_snapshots('2040-01-01') as r`)));
+    check('108: a date two days from the database\'s own Lagos date is refused (22023), forwards and back',
+      far && far.code === '22023' && farBack && farBack.code === '22023', `${far && far.code} ${farBack && farBack.code}`);
+    check('108: null and a date in 2040 are refused (22023) — a leaked key cannot expire history by lying about the date',
+      nul && nul.code === '22023' && year2040 && year2040.code === '22023', `${nul && nul.code} ${year2040 && year2040.code}`);
+    check('108: …and a refused call deleted nothing', (await q(`select count(*)::int as n from re_payment_stress_snapshots`))[0].n === before);
+
+    // The real run, as service_role (which has no delete of its own).
+    const [{ r: first }] = await asService(() => q(`select re_prune_payment_stress_snapshots($1::date) as r`, [T]));
+    check('108: it reports 2 expired (25 months, and the day before the 24-month line) and 4 thinned (A 2, B 1, Z 1)',
+      first.expired === 2 && first.thinned === 4, JSON.stringify(first));
+    check('108: …and reports the two boundaries it used', first.daily_from === (await day(`date '${T}' - 90`)) && first.expiry_before === floor24, JSON.stringify(first));
+    const aLeft = await rowsOf(A);
+    const aWant = [T, await day(`date '${T}' - 30`), await day(`date '${T}' - 90`), keepTop, edgeMonday, await add(edgeMonday, 1), floor24].sort();
+    check('108: buyer A keeps every daily row in the last 90 days (both ends), the last row of the fully-old week, both rows of the straddling week and the row exactly 24 months old',
+      JSON.stringify(aLeft) === JSON.stringify(aWant), `${aLeft.join(',')} vs ${aWant.join(',')}`);
+    check('108: …the older rows are gone: the fully-old week\'s other two, the day before the line, and 25 months',
+      !aLeft.includes(oldMonday) && !aLeft.includes(await add(oldMonday, 2)) && !aLeft.includes(await add(floor24, -1)));
+    check('108: weeks are thinned per buyer: B keeps its own last row of the week, whatever A had',
+      JSON.stringify(await rowsOf(B)) === JSON.stringify([await add(oldMonday, 3)]), (await rowsOf(B)).join(','));
+    check('108: …and per workspace: Z (another organisation, the same week) keeps its own last row',
+      JSON.stringify(await rowsOf(Z)) === JSON.stringify([await add(oldMonday, 5)]), (await rowsOf(Z)).join(','));
+    const [{ r: second }] = await asService(() => q(`select re_prune_payment_stress_snapshots($1::date) as r`, [T]));
+    check('108: a second run deletes nothing — it converges', second.expired === 0 && second.thinned === 0, JSON.stringify(second));
+    const [{ r: tomorrow }] = await asService(() => q(`select re_prune_payment_stress_snapshots(($1::date + 1)) as r`, [T]));
+    check('108: a caller one day ahead (clock skew near midnight) is accepted', tomorrow && typeof tomorrow.expired === 'number', JSON.stringify(tomorrow));
+
+    // The function is a hole in "no delete" only as wide as its body: service_role still cannot delete directly.
+    const direct = await errorOf(() => asService(() => q(`delete from re_payment_stress_snapshots where organization_id = $1`, [org])));
+    check('108: a direct DELETE as service_role is still refused (42501) — pruning did not loosen the table', direct && direct.code === '42501', direct && direct.message);
+    const anonCall = await errorOf(async () => { await db.exec('set role anon'); try { await q(`select re_prune_payment_stress_snapshots($1::date)`, [T]); } finally { await db.exec('reset role'); } });
+    check('108: anon calling it is refused (42501)', anonCall && anonCall.code === '42501', anonCall && anonCall.message);
+
+    // ── The migration's own self-check ──
+    const reapply = await errorOf(() => db.exec(sql108));
+    check('108: re-applying succeeds, and leaves the privileges as they were', !reapply && (await canExec('service_role')) && !(await canExec('anon')), reapply && reapply.message);
+    await db.exec(`grant execute on function ${FN} to public, anon, authenticated`);   // what Supabase's defaults do to a new function
+    check('108: (simulating the defaults) a new function really is executable by anon', (await canExec('anon')) === true);
+    const afterDefaults = await errorOf(() => db.exec(sql108));
+    check('108: re-applying with those defaults in place revokes them', !afterDefaults && !(await canExec('anon')) && !(await canExec('authenticated')) && (await canExec('service_role')), afterDefaults && afterDefaults.message);
+    await db.exec(`create role prune_inherits nologin; grant execute on function ${FN} to prune_inherits; grant prune_inherits to anon;`);
+    const inherited = await errorOf(() => db.exec(sql108));
+    check('108: an EXECUTE inherited through a role membership is not silently ignored — the migration raises and names the role',
+      inherited && /anon can still execute re_prune_payment_stress_snapshots/.test(inherited.message), inherited && inherited.message);
+    await db.exec(`revoke prune_inherits from anon; revoke execute on function ${FN} from prune_inherits; drop role prune_inherits;`);
+    check('108: with the membership gone it applies again', !(await errorOf(() => db.exec(sql108))));
+    await db.exec('grant delete on public.re_payment_stress_snapshots to service_role');
+    const loosened = await errorOf(() => db.exec(sql108));
+    check('108: if service_role had regained DELETE on the snapshots, the migration refuses and says 106/107 promised otherwise',
+      loosened && /service_role holds DELETE on public\.re_payment_stress_snapshots/.test(loosened.message), loosened && loosened.message);
+    await db.exec('revoke delete, update, truncate on public.re_payment_stress_snapshots from service_role');
+    check('108: …and applies again once it is revoked', !(await errorOf(() => db.exec(sql108))));
+    check('108: the table is still closed to anon and authenticated',
+      (await q(`select has_table_privilege('anon','public.re_payment_stress_snapshots','select') or has_table_privilege('authenticated','public.re_payment_stress_snapshots','select') as any`))[0].any === false);
+    const ledger108 = (await q(`select count(*)::int as n from schema_migrations where filename = '108_payment_stress_pruning.sql'`))[0].n;
+    check('108: applied repeatedly, it is registered in the migrations ledger exactly once', ledger108 === 1, String(ledger108));
+    await q(`select admin_wipe_organization($1)`, [org]);
+    await q(`select admin_wipe_organization($1)`, [otherOrg]);
+  }
+
+  // ── 109: the developer DNA stress share ──────────────────────────────────────
+  {
+    const sql109 = fs.readFileSync(`${M}/109_dna_stress_share.sql`, 'utf8');
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const dna = await colsOf('re_developer_dna');
+    check('109: re_developer_dna has stress_elevated_share, and avg_credit_score is untouched beside it', dna.includes('stress_elevated_share') && dna.includes('avg_credit_score'));
+    const org = '99999999-9999-4999-8999-999999999109';
+    const bad = await errorOf(() => q(`insert into re_developer_dna (organization_id, stress_elevated_share) values ($1, 1.5)`, [org]));
+    check('109: a share above 1 is refused (23514)', bad && bad.code === '23514', bad && bad.message);
+    const neg = await errorOf(() => q(`insert into re_developer_dna (organization_id, stress_elevated_share) values ($1, -0.1)`, [org]));
+    check('109: a negative share is refused (23514)', neg && neg.code === '23514', neg && neg.message);
+    const ok = await errorOf(() => q(`insert into re_developer_dna (organization_id, stress_elevated_share, avg_credit_score) values ($1, 0.3333, 61)`, [org]));
+    check('109: a share in range is accepted, with avg_credit_score alongside', !ok, ok && ok.message);
+    const nul = await errorOf(() => q(`update re_developer_dna set stress_elevated_share = null where organization_id = $1`, [org]));
+    check('109: null is accepted (fewer than ten rated buyers)', !nul, nul && nul.message);
+    const again = await errorOf(() => db.exec(sql109));
+    check('109: re-applying is harmless', !again, again && again.message);
+    const cons = (await q(`select count(*)::int as n from pg_constraint where conname = 're_developer_dna_stress_elevated_share_check'`))[0].n;
+    check('109: the constraint exists once, not once per application', cons === 1, String(cons));
+    const ledger109 = (await q(`select count(*)::int as n from schema_migrations where filename = '109_dna_stress_share.sql'`))[0].n;
+    check('109: registered in the migrations ledger exactly once', ledger109 === 1, String(ledger109));
+    await q(`delete from re_developer_dna where organization_id = $1`, [org]);
+  }
+
+  // ── 110: a snapshot per day PER RULE-SET ─────────────────────────────────────
+  {
+    const sql110 = fs.readFileSync(`${M}/110_payment_stress_model_version.sql`, 'utf8');
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const idx = (await q(`select indexname from pg_indexes where tablename = 're_payment_stress_snapshots'`)).map((r) => r.indexname);
+    check('110: the per-version unique index exists and the one-per-day index it replaces is gone',
+      idx.includes('uniq_re_payment_stress_per_day_version') && !idx.includes('uniq_re_payment_stress_per_day'), idx.join(', '));
+
+    const org = '99999999-9999-4999-8999-999999999110';
+    const mk = async (n) => (await q(`insert into re_customers (organization_id, full_name, email, phone) values ($1,$2,$3,'0803000110') returning id`, [org, `Version ${n}`, `v110-${n}@example.com`]))[0].id;
+    const A = await mk('a'); const B = await mk('b');
+    const put = (c, day, cat, pts, v) => q(`insert into re_payment_stress_snapshots (organization_id, customer_id, generated_on, category, points, evidence) values ($1,$2,$3,$4,$5,$6::jsonb)`,
+      [org, c, day, cat, pts, v === undefined ? '{}' : JSON.stringify({ v })]);
+    await put(A, '2026-12-10', 'stable', 0, 1);
+    const beside = await errorOf(() => put(A, '2026-12-10', 'elevated', 3, 2));
+    check('110: the corrected (version 2) rating is written BESIDE today\'s version-1 one, which is untouched', !beside, beside && beside.message);
+    check('110: …both are there, the old one exactly as it was',
+      (await q(`select category, evidence ->> 'v' as v from re_payment_stress_snapshots where customer_id = $1 order by 2`, [A])).map((r) => `${r.category}/${r.v}`).join() === 'stable/1,elevated/2');
+    const dupV2 = await errorOf(() => put(A, '2026-12-10', 'critical', 6, 2));
+    check('110: a second version-2 row for the same buyer and day is still refused (23505) — the daily job stays idempotent', dupV2 && dupV2.code === '23505', dupV2 && dupV2.message);
+    const dupV1 = await errorOf(() => put(A, '2026-12-10', 'watch', 1, 1));
+    check('110: …and so is a second version-1 row', dupV1 && dupV1.code === '23505', dupV1 && dupV1.message);
+    const noV = await errorOf(() => put(A, '2026-12-10', 'watch', 1, undefined));
+    check('110: a row with no version in its evidence is version 1 — it collides with the version-1 row, as the old index would have', noV && noV.code === '23505', noV && noV.message);
+    const otherDay = await errorOf(() => put(A, '2026-12-11', 'stable', 0, 1));
+    const otherBuyer = await errorOf(() => put(B, '2026-12-10', 'stable', 0, 1));
+    check('110: another day and another buyer are unaffected', !otherDay && !otherBuyer, (otherDay || otherBuyer || {}).message);
+
+    // The table is exactly as closed as 106/107 left it.
+    const tp110 = (await q(`select has_table_privilege('service_role','public.re_payment_stress_snapshots','update') as u,
+      has_table_privilege('service_role','public.re_payment_stress_snapshots','delete') as d,
+      has_table_privilege('service_role','public.re_payment_stress_snapshots','truncate') as t,
+      has_table_privilege('service_role','public.re_payment_stress_snapshots','select') as s,
+      has_table_privilege('service_role','public.re_payment_stress_snapshots','insert') as i`))[0];
+    check('110: service_role still has select and insert and no update, delete or truncate', tp110.s && tp110.i && !tp110.u && !tp110.d && !tp110.t, JSON.stringify(tp110));
+    const upd = await errorOf(() => asService(() => q(`update re_payment_stress_snapshots set category = 'stable' where customer_id = $1`, [A])));
+    const del = await errorOf(() => asService(() => q(`delete from re_payment_stress_snapshots where customer_id = $1`, [A])));
+    check('110: …an UPDATE and a DELETE as service_role are refused (42501) — a rating is regenerated beside the old one, never edited',
+      upd && upd.code === '42501' && del && del.code === '42501', `${upd && upd.code} ${del && del.code}`);
+    const ins = await errorOf(() => asService(() => q(`insert into re_payment_stress_snapshots (organization_id, customer_id, generated_on, category, points, evidence) values ($1,$2,'2026-12-12','watch',1,'{"v":2}'::jsonb)`, [org, B])));
+    check('110: …and service_role can insert, which is all regeneration needs', !ins, ins && ins.message);
+
+    // Re-applying.
+    check('110: re-applying is harmless', !(await errorOf(() => db.exec(sql110))));
+    const idx2 = (await q(`select count(*)::int as n from pg_indexes where tablename = 're_payment_stress_snapshots' and indexname like 'uniq_re_payment_stress_per_day%'`))[0].n;
+    check('110: …and there is exactly one such unique index, not one per application', idx2 === 1, String(idx2));
+    await db.exec('grant delete on public.re_payment_stress_snapshots to service_role');
+    const loosened = await errorOf(() => db.exec(sql110));
+    check('110: if service_role had regained DELETE the migration refuses and says 106/107 promised otherwise',
+      loosened && /service_role holds DELETE on public\.re_payment_stress_snapshots/.test(loosened.message), loosened && loosened.message);
+    await db.exec('revoke delete, update, truncate on public.re_payment_stress_snapshots from service_role');
+    check('110: …and applies again once it is revoked', !(await errorOf(() => db.exec(sql110))));
+
+    // 108 and 110 together: thinning a week keeps the NEWER rule-set's row, whatever the random ids say.
+    const C = await mk('c');
+    for (let i = 0; i < 6; i++) {
+      const orgRows = await q(`select 1`);   // (keeps the loop body non-empty for readers)
+      void orgRows;
+    }
+    const [{ t: T }] = await q(`select to_char((now() at time zone 'Africa/Lagos')::date, 'YYYY-MM-DD') as t`);
+    const [{ d: oldDay }] = await q(`select to_char(date_trunc('week', date '${T}' - 120)::date + 2, 'YYYY-MM-DD') as d`);
+    const [{ d: earlier }] = await q(`select to_char(date_trunc('week', date '${T}' - 120)::date + 1, 'YYYY-MM-DD') as d`);
+    await put(C, earlier, 'watch', 1, 1);
+    for (let i = 0; i < 8; i++) {   // many pairs: the stale row must never win by luck of its uuid
+      const buyer = await mk(`pair${i}`);
+      await put(buyer, oldDay, 'stable', 0, 1);
+      await put(buyer, oldDay, 'elevated', 3, 2);
+      await put(buyer, earlier, 'stable', 0, 1);
+    }
+    await put(C, oldDay, 'stable', 0, 1); await put(C, oldDay, 'critical', 5, 2);
+    await asService(() => q(`select re_prune_payment_stress_snapshots($1::date)`, [T]));
+    const kept = await q(`select s.category, s.evidence ->> 'v' as v from re_payment_stress_snapshots s join re_customers c on c.id = s.customer_id where c.full_name like 'Version pair%' or c.id = $1`, [C]);
+    check('110 + 108: when a week is thinned, the row kept is the newer rule-set\'s — for every buyer, not by the luck of a random id',
+      kept.length === 9 && kept.every((r) => r.v === '2'), JSON.stringify(kept));
+
+    const ledger110 = (await q(`select count(*)::int as n from schema_migrations where filename = '110_payment_stress_model_version.sql'`))[0].n;
+    check('110: applied repeatedly, it is registered in the migrations ledger exactly once', ledger110 === 1, String(ledger110));
+    await q(`select admin_wipe_organization($1)`, [org]);
   }
 
   // ── The guard: every table in public is chosen, not inherited ───────────────

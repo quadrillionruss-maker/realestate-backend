@@ -3515,10 +3515,6 @@ test('buildFallbackForecast no longer ranks buyers by default risk — the card 
     today: '2026-01-01',
     overall: { total_overdue_amount: 500_000, default_rate_percent: 12, monthly_collections_last_12: [] },
     projects: [],
-    // Still gathered (assessDefaultRisk and the credit tier remain for other consumers) — but never shown.
-    risk_candidates: [
-      { customer_ref: 'BUYER_1', credit_score: 100, tier: 'excellent', risk_level: 'high', overdue_installments: 16, overdue_amount: 500_000, escalation_stage: 'legal' },
-    ],
   };
   const forecast = buildFallbackForecast(state);
   assert.strictEqual(forecast.default_risks, undefined, 'no default_risks list is produced');
@@ -3623,7 +3619,6 @@ test('buildFallbackForecast projects flat from the average of the last 3 months 
       ],
     },
     projects: [],
-    risk_candidates: [],
   };
   const forecast = buildFallbackForecast(state);
   // average of 1m, 2m, 3m = 2m
@@ -3639,7 +3634,6 @@ test('buildFallbackForecast projects a completion date from remaining balance ÷
     projects: [{
       project_ref: 'PROJECT_1', remaining_balance: 3_000_000, avg_monthly_collection_last_6mo: 1_000_000,
     }],
-    risk_candidates: [],
   };
   const forecast = buildFallbackForecast(state);
   // 3,000,000 / 1,000,000 = 3 months from 2026-01-01
@@ -3651,7 +3645,6 @@ test('buildFallbackForecast leaves the completion date null when the project has
     today: '2026-01-01',
     overall: { total_overdue_amount: 0, default_rate_percent: 0, monthly_collections_last_12: [] },
     projects: [{ project_ref: 'PROJECT_1', remaining_balance: 3_000_000, avg_monthly_collection_last_6mo: 0 }],
-    risk_candidates: [],
   };
   const forecast = buildFallbackForecast(state);
   assert.strictEqual(forecast.project_completions[0].projected_completion_date, null);
@@ -3982,22 +3975,35 @@ test('no channel/action_type clears its own minimum sample — no recommendation
 // from this small, deterministic rule instead of a real prior recommendation.
 section('Decision Ledger — computeHardshipRecommendation');
 
-test('excellent/good credit tier recommends approval regardless of pause length', () => {
-  assert.strictEqual(computeHardshipRecommendation({ score: 85, pauseMonths: 3 }).action, 'approve');
-  assert.strictEqual(computeHardshipRecommendation({ score: 65, pauseMonths: 3 }).action, 'approve');
+test('a Stable buyer: approve, whatever the length of the pause', () => {
+  assert.strictEqual(computeHardshipRecommendation({ category: 'stable', pauseMonths: 1 }).action, 'approve');
+  assert.strictEqual(computeHardshipRecommendation({ category: 'stable', pauseMonths: 3 }).action, 'approve');
 });
 
-test('fair credit tier recommends approval only for a short pause', () => {
-  assert.strictEqual(computeHardshipRecommendation({ score: 45, pauseMonths: 1 }).action, 'approve');
-  assert.strictEqual(computeHardshipRecommendation({ score: 45, pauseMonths: 2 }).action, 'review');
+test('a Watch buyer: approve only for a short pause', () => {
+  assert.strictEqual(computeHardshipRecommendation({ category: 'watch', pauseMonths: 1 }).action, 'approve');
+  assert.strictEqual(computeHardshipRecommendation({ category: 'watch', pauseMonths: 2 }).action, 'review');
 });
 
-test('at-risk credit tier recommends review even for a one-month pause', () => {
-  assert.strictEqual(computeHardshipRecommendation({ score: 20, pauseMonths: 1 }).action, 'review');
+test('Elevated and Critical: review, even for a one-month pause', () => {
+  assert.strictEqual(computeHardshipRecommendation({ category: 'elevated', pauseMonths: 1 }).action, 'review');
+  assert.strictEqual(computeHardshipRecommendation({ category: 'critical', pauseMonths: 1 }).action, 'review');
 });
 
-test('a missing credit score reads as the bottom tier, not a crash', () => {
-  assert.strictEqual(computeHardshipRecommendation({ score: null, pauseMonths: 1 }).action, 'review');
+test('Insufficient data and "not assessed" are review — no rating is never read as a good one — and say so', () => {
+  const none = computeHardshipRecommendation({ category: null, pauseMonths: 1 });
+  const thin = computeHardshipRecommendation({ category: 'insufficient_data', pauseMonths: 1 });
+  assert.strictEqual(none.action, 'review');
+  assert.strictEqual(thin.action, 'review');
+  assert.ok(/not been assessed/.test(none.reason) && /too little history/.test(thin.reason));
+});
+
+test('the recommendation names its basis and never predicts: no credit tier, no "risk", no "likely"', () => {
+  for (const category of ['stable', 'watch', 'elevated', 'critical', 'insufficient_data', null]) {
+    const r = computeHardshipRecommendation({ category, pauseMonths: 2 });
+    assert.strictEqual(r.basis, 'payment_stress');
+    assert.ok(!/credit|tier|risk|likely|probab/i.test(r.reason), r.reason);
+  }
 });
 
 // Decision Ledger — restructure is atomic in this product (offer and
@@ -4114,14 +4120,15 @@ test('the fallback answer is built entirely from the context object, with real f
   const answer = buildFallbackAnswer({
     collections: { this_month: 5_000_000, last_month: 6_200_000 },
     overdue: { total_amount: 1_250_000, buyer_count: 4 },
-    top_defaulting_buyers: [{ customer_ref: 'BUYER_1', default_risk_score: 88 }],
+    buyers_needing_attention: [{ customer_ref: 'BUYER_1', payment_stress: 'Critical' }],
   });
   assert.ok(answer.includes('5,000,000'));
   assert.ok(answer.includes('6,200,000'));
   assert.ok(answer.includes('1,250,000'));
   assert.ok(answer.includes('4'));
   assert.ok(answer.includes('BUYER_1'));
-  assert.ok(answer.includes('88'));
+  assert.ok(answer.includes('Critical'));
+  assert.ok(!/default risk|score/i.test(answer), 'the answer names a category, not a score');
 });
 
 // CONFIDENCE AND EVIDENCE DISPLAY — extractConfidenceBlock.
@@ -4256,30 +4263,34 @@ test('the fallback summary is built entirely from key_metrics, with real figures
 // tier-based heuristic used with no OPENAI_API_KEY or on a failed model call
 // (planRecommendationService.gatherPlanState/recommendPlan touch the
 // database and, for the model path, OpenAI — not exercised here).
-test('buildFallbackRecommendation shortens the plan and raises the deposit as credit tier worsens', () => {
-  const excellent = buildFallbackRecommendation({ buyer_credit_score: 90, buyer_credit_tier: 'excellent' });
-  const atRisk = buildFallbackRecommendation({ buyer_credit_score: 20, buyer_credit_tier: 'at_risk' });
-  assert.ok(atRisk.recommended_installments < excellent.recommended_installments);
-  assert.ok(atRisk.recommended_deposit_percent > excellent.recommended_deposit_percent);
-  assert.strictEqual(excellent.recommended_frequency, 'monthly');
-  assert.strictEqual(atRisk.recommended_frequency, 'monthly');
+test('buildFallbackRecommendation shortens the plan and raises the deposit as payment stress worsens', () => {
+  const stable = buildFallbackRecommendation({ buyer_payment_stress: 'stable' });
+  const watch = buildFallbackRecommendation({ buyer_payment_stress: 'watch' });
+  const critical = buildFallbackRecommendation({ buyer_payment_stress: 'critical' });
+  assert.ok(critical.recommended_installments < stable.recommended_installments);
+  assert.ok(critical.recommended_deposit_percent > stable.recommended_deposit_percent);
+  assert.ok(watch.recommended_deposit_percent > stable.recommended_deposit_percent && watch.recommended_deposit_percent < critical.recommended_deposit_percent);
+  assert.strictEqual(stable.recommended_frequency, 'monthly');
+  assert.strictEqual(critical.recommended_frequency, 'monthly');
 });
 
-test('buildFallbackRecommendation stays within the schema\'s bounds for every tier', () => {
-  for (const tier of ['excellent', 'good', 'fair', 'at_risk']) {
-    const rec = buildFallbackRecommendation({ buyer_credit_score: 50, buyer_credit_tier: tier });
+test('buildFallbackRecommendation stays within the schema\'s bounds for every category, and says it in category words, never a score', () => {
+  for (const category of ['stable', 'watch', 'elevated', 'critical', 'insufficient_data', 'not_assessed']) {
+    const rec = buildFallbackRecommendation({ buyer_payment_stress: category });
     assert.ok(rec.recommended_installments >= 1 && rec.recommended_installments <= 120);
     assert.ok(rec.recommended_deposit_percent >= 0 && rec.recommended_deposit_percent <= 100);
     assert.ok(['monthly', 'quarterly'].includes(rec.recommended_frequency));
-    assert.ok(rec.reasoning.length > 0);
+    assert.ok(rec.reasoning.length > 0 && !/credit|score|tier|likely|probab/i.test(rec.reasoning), rec.reasoning);
   }
 });
 
-test('buildFallbackRecommendation defaults to the "good" heuristic for an unrecognised tier', () => {
-  const rec = buildFallbackRecommendation({ buyer_credit_score: 65, buyer_credit_tier: 'unknown' });
-  const good = buildFallbackRecommendation({ buyer_credit_score: 65, buyer_credit_tier: 'good' });
-  assert.strictEqual(rec.recommended_installments, good.recommended_installments);
-  assert.strictEqual(rec.recommended_deposit_percent, good.recommended_deposit_percent);
+test('buildFallbackRecommendation gives an unrated buyer the standard structure — Insufficient data and not assessed are neither good nor bad', () => {
+  const standard = buildFallbackRecommendation({ buyer_payment_stress: 'stable' });
+  for (const category of ['insufficient_data', 'not_assessed', 'something_unrecognised', undefined]) {
+    const rec = buildFallbackRecommendation({ buyer_payment_stress: category });
+    assert.strictEqual(rec.recommended_installments, standard.recommended_installments, String(category));
+    assert.strictEqual(rec.recommended_deposit_percent, standard.recommended_deposit_percent, String(category));
+  }
 });
 
 // SECTION 8 — legal document automation + e-signature.
@@ -5124,10 +5135,10 @@ test('buildCustomReportColumns: an empty or all-invalid fields param yields zero
   assert.strictEqual(reportsRouter.buildCustomReportColumns('made_up,also_fake').length, 0);
 });
 
-test('CUSTOM_REPORT_FIELDS names exactly the sixteen fields the spec lists, no more, no fewer', () => {
+test('CUSTOM_REPORT_FIELDS names exactly the sixteen fields the spec lists, no more, no fewer (Payment stress replaced Credit score)', () => {
   const expected = [
     'buyer_name', 'email', 'phone', 'unit_number', 'project_name', 'total_contracted',
-    'total_paid', 'balance', 'overdue_amount', 'credit_score', 'sales_rep_name',
+    'total_paid', 'balance', 'overdue_amount', 'payment_stress', 'sales_rep_name',
     'reservation_date', 'last_payment_date', 'next_due_date', 'escalation_stage', 'referral_code',
   ];
   assert.deepStrictEqual(Object.keys(reportsRouter.CUSTOM_REPORT_FIELDS).sort(), expected.sort());
@@ -6699,7 +6710,7 @@ async function runNdprTests() {
   test('campaigns skip a buyer who has opted out of marketing, on every channel', () => {
     const src = read('services/campaignService.js');
     assert.ok(/customer\.marketing_opt_out/.test(src));
-    assert.strictEqual((src.match(/marketing_opt_out/g) || []).length >= 4, true);
+    assert.strictEqual((src.match(/marketing_opt_out/g) || []).length >= 3, true);
   });
 }
 
@@ -7421,7 +7432,7 @@ async function runPortalGapsTests() {
   test('the service worker was bumped for this frontend change', () => {
     // v12 was the statement-of-account batch; v13 is the payment-review badge
     // and the localhost-API change (config.js, realestate.js, screens.js, css).
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v16';/);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v18';/);
   });
 }
 
@@ -9716,13 +9727,22 @@ async function runLagosMoneyFollowUpTests() {
     assert.strictEqual((await sameDay(unclamped, payments, '2026-12-31T10:00:00Z')).last_month_same_point, 3, 'the unclamped day reaches into this month — the real answer is 1');
   });
 
-  const highScoreDb = () => ({
+  // "A Stable buyer just missed a payment": installments overdue as of yesterday (Lagos), for
+  // a buyer whose latest fresh Payment Stress category is Stable. The category is read from the
+  // snapshot (written today by the 07:00 job, before this runs), not the credit score.
+  const missedStableDb = (extra = {}) => ({
     re_installment_schedule: [
-      { id: 's14', organization_id: 'org-a', status: 'overdue', due_date: '2026-12-14', re_installment_plans: { re_reservations: { re_customers: { id: 'cA', full_name: 'Ada', credit_score: 90 } } } },
-      { id: 's13', organization_id: 'org-a', status: 'overdue', due_date: '2026-12-13', re_installment_plans: { re_reservations: { re_customers: { id: 'cB', full_name: 'Bayo', credit_score: 90 } } } },
+      { id: 's14', organization_id: 'org-a', status: 'overdue', due_date: '2026-12-14', re_installment_plans: { re_reservations: { re_customers: { id: 'cA', full_name: 'Ada' } } } },
+      { id: 's13', organization_id: 'org-a', status: 'overdue', due_date: '2026-12-13', re_installment_plans: { re_reservations: { re_customers: { id: 'cB', full_name: 'Bayo' } } } },
     ],
+    re_payment_stress_snapshots: [
+      { id: 'n1', organization_id: 'org-a', customer_id: 'cA', generated_on: '2026-12-15', category: 'stable', points: 0, evidence: {} },
+      { id: 'n2', organization_id: 'org-a', customer_id: 'cB', generated_on: '2026-12-15', category: 'stable', points: 0, evidence: {} },
+    ],
+    re_customers: [], re_reservations: [],
+    ...extra,
   });
-  const newDefaulters = (service, now) => withFakeStore(highScoreDb(), () => service.findNewHighScoreDefaulters('org-a', new Date(now)));
+  const newDefaulters = (service, now, db = missedStableDb()) => withFakeStore(db, () => service.findNewlyMissedStableBuyers('org-a', new Date(now)));
 
   await testAsync('AI assistant, "yesterday": at 00:30 Lagos on 15 Dec (23:30 UTC on the 14th) yesterday is the 14th, not the 13th', async () => {
     assert.deepStrictEqual(await newDefaulters(assistant, '2026-12-14T23:30:00Z'), ['Ada']);
@@ -9732,6 +9752,25 @@ async function runLagosMoneyFollowUpTests() {
   await testAsync('MUTATION (AI assistant "yesterday"): the UTC date a day ago names the 13th in that hour — caught', async () => {
     const mutant = loadMutant('services/aiAssistantService.js', [['const yesterday = addDays(lagosToday(now), -1);', 'const yesterday = new Date(now.getTime() - 86_400_000).toISOString().slice(0, 10);']]);
     assert.deepStrictEqual(await newDefaulters(mutant, '2026-12-14T23:30:00Z'), ['Bayo'], 'the real answer is Ada');
+  });
+
+  await testAsync('AI assistant, first miss: only a buyer whose category is Stable counts — Watch or worse, Insufficient data and not-yet-assessed do not', async () => {
+    const db = missedStableDb();
+    db.re_installment_schedule.push({ id: 's14c', organization_id: 'org-a', status: 'overdue', due_date: '2026-12-14', re_installment_plans: { re_reservations: { re_customers: { id: 'cC', full_name: 'Chidi' } } } });
+    db.re_installment_schedule.push({ id: 's14d', organization_id: 'org-a', status: 'overdue', due_date: '2026-12-14', re_installment_plans: { re_reservations: { re_customers: { id: 'cD', full_name: 'Dayo' } } } });
+    db.re_installment_schedule.push({ id: 's14e', organization_id: 'org-a', status: 'overdue', due_date: '2026-12-14', re_installment_plans: { re_reservations: { re_customers: { id: 'cE', full_name: 'Efe' } } } });
+    db.re_payment_stress_snapshots.push(
+      { id: 'n3', organization_id: 'org-a', customer_id: 'cC', generated_on: '2026-12-15', category: 'watch', points: 1, evidence: {} },
+      { id: 'n4', organization_id: 'org-a', customer_id: 'cD', generated_on: '2026-12-15', category: 'insufficient_data', points: null, evidence: {} },
+      { id: 'n5', organization_id: 'org-a', customer_id: 'cA', generated_on: '2026-12-01', category: 'stable', points: 0, evidence: {} },
+    );
+    assert.deepStrictEqual(await newDefaulters(assistant, '2026-12-15T10:00:00Z', db), ['Ada']);
+  });
+
+  test('the insight no longer reads the credit score, and its question no longer asks who is "likely to default"', () => {
+    const ai = codeOnly(readSrc('services/aiAssistantService.js'));
+    assert.ok(!/credit_score|HIGH_CREDIT_THRESHOLD|likely to default|most likely/i.test(ai), 'nothing in the assistant names a credit score or predicts default');
+    assert.ok(!/default_risk/.test(ai));
   });
 
   await testAsync('AI assistant, the month\'s collections by project filter on the Lagos month\'s first instant, not the bare date', async () => {
@@ -9793,13 +9832,198 @@ async function runLagosMoneyFollowUpTests() {
   });
 
   test('SHELL_CACHE moved with the CSS and JS change', () => {
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v16';/);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v18';/);
   });
 }
 
 // ─────────────────────────────────────────────────────────────────────────
 // Payment Stress Intelligence — batch 1 (migrations/106). One category per buyer.
 // ─────────────────────────────────────────────────────────────────────────
+const nodeFsSync = require('fs');
+// ── CORS ↔ frontend ────────────────────────────────────────────────────────
+// The deployed frontend (Vercel) and API (Render) are different origins, so a
+// browser sends a preflight before any request carrying a header outside the
+// CORS-safelist, and refuses the call when the server's Allow-Headers omits one.
+// Same-origin dev and staging never preflight, so this class of bug passes every
+// local test and breaks only in production (x-idempotency-key, found live).
+//
+// Nothing here is a hand-written copy: the headers, methods and response reads
+// are scanned out of frontend/*.js, and the allowed list is whatever the real
+// server.js answers to a real OPTIONS request.
+const FRONTEND_DIR = path.join(__dirname, '..', '..', 'frontend');
+const CORS_SAFELISTED_REQUEST = new Set(['accept', 'accept-language', 'content-language']); // Content-Type is only safe for form types; JSON is not
+const CORS_SAFELISTED_RESPONSE = new Set(['cache-control', 'content-language', 'content-length', 'content-type', 'expires', 'last-modified', 'pragma']);
+
+function stripJsComments(src) {
+  // Good enough to keep prose in comments from being read as code.
+  return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"\\])\/\/[^\n]*/g, '$1');
+}
+
+// Balanced-brace body starting at the `{` at index `open`.
+function braceBody(src, open) {
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') { depth--; if (depth === 0) return src.slice(open + 1, i); }
+  }
+  return '';
+}
+
+// Every request header name the frontend's own scripts can put on a fetch.
+// service-worker.js is excluded: its Headers object is a stamp on a synthetic
+// cached Response, never sent anywhere.
+function scanFrontendRequestSurface(dir = FRONTEND_DIR) {
+  const headers = new Map();   // lower-case name -> Set of files
+  const methods = new Set(['GET', 'OPTIONS']);
+  const responseReads = new Map();
+  const add = (map, name, file) => {
+    const k = String(name).toLowerCase();
+    if (!map.has(k)) map.set(k, new Set());
+    map.get(k).add(file);
+  };
+  for (const file of nodeFsSync.readdirSync(dir).filter((f) => f.endsWith('.js') && f !== 'service-worker.js')) {
+    const src = stripJsComments(nodeFsSync.readFileSync(path.join(dir, file), 'utf8'));
+    // headers: { ... } literals (fetch options and R.api options)
+    for (const m of src.matchAll(/\bheaders\s*:\s*\{/g)) {
+      const body = braceBody(src, m.index + m[0].length - 1);
+      for (const k of body.matchAll(/(?:^|[,{\s])['"]?([A-Za-z][A-Za-z0-9-]*)['"]?\s*:/g)) add(headers, k[1], file);
+    }
+    // headers['X-Foo'] = … / headers.Authorization = …
+    for (const m of src.matchAll(/\bheaders\s*\[\s*['"]([^'"]+)['"]\s*\]\s*=/g)) add(headers, m[1], file);
+    for (const m of src.matchAll(/\bheaders\.([A-Za-z]+)\s*=(?!=)/g)) add(headers, m[1], file);
+    // any quoted X-… literal (covers a third argument to api.post(path, body, { 'X-…': v }))
+    for (const m of src.matchAll(/['"](X-[A-Za-z0-9-]+)['"]/g)) add(headers, m[1], file);
+    // methods
+    for (const m of src.matchAll(/\bmethod\s*:\s*['"]([A-Z]+)['"]/g)) methods.add(m[1]);
+    for (const m of src.matchAll(/\b(?:api|authApi)\.(post|patch|put)\b/g)) methods.add(m[1].toUpperCase());
+    if (/\bapi\.(get|del)\b/.test(src)) methods.add('GET');
+    // response headers read by script
+    for (const m of src.matchAll(/\.headers\.get\(\s*['"]([^'"]+)['"]/g)) add(responseReads, m[1], file);
+    for (const m of src.matchAll(/getResponseHeader\(\s*['"]([^'"]+)['"]/g)) add(responseReads, m[1], file);
+  }
+  return { headers, methods, responseReads };
+}
+
+function missingFromAllowList(requested, allowHeaderValue) {
+  const allowed = new Set(String(allowHeaderValue || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+  return requested.filter((h) => !allowed.has(h));
+}
+
+async function runCorsFrontendTests() {
+  section('CORS ↔ frontend (a real preflight against a real server.js)');
+  const http = require('http');
+  const { spawn } = require('child_process');
+  const serverSource = nodeFsSync.readFileSync(path.join(__dirname, '..', '..', 'server.js'), 'utf8');
+  const prodOrigin = (serverSource.match(/PRODUCTION_ORIGINS\s*=\s*\[\s*['"]([^'"]+)['"]/) || [])[1];
+
+  const surface = scanFrontendRequestSurface();
+  const needed = [...surface.headers.keys()].filter((h) => !CORS_SAFELISTED_REQUEST.has(h)).sort();
+
+  test('the scanner sees the headers the frontend is known to send (so a silent scanner cannot pass the test)', () => {
+    for (const h of ['authorization', 'content-type', 'x-workspace-id', 'x-idempotency-key']) {
+      assert.ok(needed.includes(h), `scanner did not find ${h}; found ${needed.join(', ')}`);
+    }
+    for (const m of ['GET', 'POST', 'PATCH', 'PUT', 'DELETE']) assert.ok(surface.methods.has(m), `scanner did not find method ${m}`);
+  });
+
+  test('the scanner picks the idempotency header up from where it really is set', () => {
+    const files = [...surface.headers.get('x-idempotency-key')];
+    assert.ok(files.includes('offline-queue.js') && files.includes('screens.js'), files.join(','));
+  });
+
+  test('the comparison catches the original bug: the pre-fix allow list misses x-idempotency-key', () => {
+    assert.deepStrictEqual(missingFromAllowList(needed, 'Content-Type,Authorization,X-Workspace-Id'), ['x-idempotency-key']);
+    assert.deepStrictEqual(missingFromAllowList(needed, 'Content-Type,Authorization,X-Workspace-Id,X-Idempotency-Key'), []);
+  });
+
+  test('the production frontend origin was found in server.js', () => {
+    assert.strictEqual(prodOrigin, 'https://realestate-frontend-pi.vercel.app');
+  });
+
+  // Boot the real server.js: no database is contacted, no cron is scheduled.
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', '..', 'server.js')], {
+    env: {
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+      NODE_ENV: 'production', PORT: String(port), RE_DISABLE_CRON: 'true',
+      SUPABASE_URL: 'http://127.0.0.1:9', SUPABASE_SERVICE_ROLE_KEY: 'x'.repeat(40),
+      JWT_SECRET: 'test-secret-at-least-thirty-two-characters-long',
+      CREDENTIALS_ENCRYPTION_KEY: process.env.CREDENTIALS_ENCRYPTION_KEY,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let log = '';
+  child.stdout.on('data', (d) => { log += d; });
+  child.stderr.on('data', (d) => { log += d; });
+  const up = await new Promise((resolve) => {
+    const t = setTimeout(() => resolve(false), 20000);
+    const poll = setInterval(() => { if (/Health:/.test(log)) { clearTimeout(t); clearInterval(poll); resolve(true); } }, 50);
+    child.on('exit', () => { clearTimeout(t); clearInterval(poll); resolve(false); });
+  });
+
+  const preflight = (origin, reqMethod, reqHeaders) => new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port, path: '/api/re/payments/00000000-0000-4000-8000-000000000000/record', method: 'OPTIONS',
+      headers: { Origin: origin, 'Access-Control-Request-Method': reqMethod, 'Access-Control-Request-Headers': reqHeaders },
+    }, (res) => { res.resume(); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers })); });
+    req.on('error', reject);
+    req.end();
+  });
+
+  try {
+    test('server.js booted for the preflight test', () => assert.ok(up, 'server.js did not boot:\n' + log.slice(-600)));
+    if (up) {
+      await testAsync('a preflight from the production frontend asking for every header the frontend sends is allowed', async () => {
+        const r = await preflight(prodOrigin, 'POST', needed.join(','));
+        assert.strictEqual(r.status, 204, JSON.stringify(r));
+        assert.strictEqual(r.headers['access-control-allow-origin'], prodOrigin);
+        assert.strictEqual(r.headers['access-control-allow-credentials'], 'true');
+        const missing = missingFromAllowList(needed, r.headers['access-control-allow-headers']);
+        assert.deepStrictEqual(missing, [], `the frontend sends ${missing.join(', ')} but Access-Control-Allow-Headers is "${r.headers['access-control-allow-headers']}"`);
+      });
+      await testAsync('every method the frontend uses is allowed, each as its own preflight', async () => {
+        for (const method of [...surface.methods].filter((m) => m !== 'OPTIONS')) {
+          const r = await preflight(prodOrigin, method, 'authorization,content-type');
+          assert.strictEqual(r.status, 204, `${method}: ${r.status}`);
+          const allowed = String(r.headers['access-control-allow-methods']).split(',').map((s) => s.trim());
+          assert.ok(allowed.includes(method), `${method} is not in Access-Control-Allow-Methods "${r.headers['access-control-allow-methods']}"`);
+        }
+      });
+      await testAsync('a header the frontend does not send is still refused (the list is not a wildcard)', async () => {
+        const r = await preflight(prodOrigin, 'POST', 'x-not-a-real-header');
+        const missing = missingFromAllowList(['x-not-a-real-header'], r.headers['access-control-allow-headers']);
+        assert.deepStrictEqual(missing, ['x-not-a-real-header']);
+      });
+      await testAsync('an origin that is not the frontend gets no CORS grant', async () => {
+        const r = await preflight('https://evil.example', 'POST', 'authorization,x-idempotency-key');
+        assert.ok(!r.headers['access-control-allow-origin'], JSON.stringify(r.headers));
+        assert.notStrictEqual(r.status, 204);
+      });
+      await testAsync('every response header the frontend reads is exposed (or CORS-safelisted)', async () => {
+        const r = await preflight(prodOrigin, 'GET', 'authorization');
+        // exposed headers ride on actual responses, not the preflight: ask a real one
+        const actual = await new Promise((resolve, reject) => {
+          http.get({ host: '127.0.0.1', port, path: '/health', headers: { Origin: prodOrigin } }, (res) => { res.resume(); res.on('end', () => resolve(res.headers)); }).on('error', reject);
+        });
+        const exposed = String(actual['access-control-expose-headers'] || '').split(',').map((s) => s.trim().toLowerCase());
+        for (const h of surface.responseReads.keys()) {
+          assert.ok(CORS_SAFELISTED_RESPONSE.has(h) || exposed.includes(h), `the frontend reads response header ${h} but it is not in Access-Control-Expose-Headers ("${actual['access-control-expose-headers']}")`);
+        }
+        assert.ok(r.status === 204);
+      });
+      await testAsync('Retry-After and Content-Disposition are exposed, for the first code that reads them', async () => {
+        const actual = await new Promise((resolve, reject) => {
+          http.get({ host: '127.0.0.1', port, path: '/health', headers: { Origin: prodOrigin } }, (res) => { res.resume(); res.on('end', () => resolve(res.headers)); }).on('error', reject);
+        });
+        const exposed = String(actual['access-control-expose-headers'] || '').toLowerCase();
+        assert.ok(exposed.includes('retry-after') && exposed.includes('content-disposition'), exposed);
+      });
+    }
+  } finally {
+    child.kill();
+  }
+}
+
 async function runPaymentStressTests() {
   const express = require('express');
   const nodeFs = require('fs');
@@ -10250,7 +10474,7 @@ async function runPaymentStressTests() {
   });
 
   // ── trend, freshness, the overdue fact ────────────────────────────────
-  const snapRow = (customer, day, category, points, org = ORG) => ({ id: `${customer}-${day}`, organization_id: org, customer_id: customer, generated_on: day, category, points, evidence: { signals: {}, v: 1 } });
+  const snapRow = (customer, day, category, points, org = ORG) => ({ id: `${customer}-${day}`, organization_id: org, customer_id: customer, generated_on: day, category, points, evidence: { signals: {}, v: 2 } });
 
   await testAsync('trend: none until a snapshot at least 7 days older exists; then worse, better or same; the first snapshot shows the current value with no trend', async () => {
     const db = emptyDb();
@@ -10298,7 +10522,8 @@ async function runPaymentStressTests() {
     const got = await run(db, () => stress.getForCustomers(ORG, ['late', 'clean', 'rated'], { now: NOW }));
     assert.strictEqual(got.get('late').days_overdue, 20, 'the oldest, as At Risk counts it');
     assert.strictEqual(got.get('clean').days_overdue, 0, 'a superseded plan\'s old row is not overdue');
-    assert.strictEqual(got.get('rated').days_overdue, undefined, 'only Insufficient Data carries it');
+    assert.strictEqual(got.get('rated').days_overdue, 40, 'EVERY category carries it, not only Insufficient Data');
+    assert.strictEqual(got.get('late').missed_installments, 2);
   });
 
   await testAsync('buyersNeedingAttention: Elevated and Critical only, worst first, fresh only, names resolved afterwards', async () => {
@@ -10491,14 +10716,29 @@ async function runPaymentStressTests() {
       const byId = Object.fromEntries(res.body.map((r) => [r.id, r.payment_stress]));
       assert.strictEqual(byId['aaaa'+'aaaa-0000-4000-8000-000000000001'].category, 'elevated', role);
       assert.strictEqual(byId['aaaa'+'aaaa-0000-4000-8000-000000000002'].category, 'critical', role);
-      assert.deepStrictEqual(Object.keys(byId['aaaa'+'aaaa-0000-4000-8000-000000000001']).sort(), ['as_of', 'category', 'label'], 'no evidence, no inputs, no points on a list row');
+      assert.deepStrictEqual(Object.keys(byId['aaaa'+'aaaa-0000-4000-8000-000000000001']).sort(), ['as_of', 'category', 'days_overdue', 'label', 'missed_installments'], 'no evidence, no inputs, no points on a list row — counts and days only, never an amount');
     }
+  });
+
+  await testAsync('GET /customers: no role is sent the 0-100 credit score — the category is the only rating on a buyer row', async () => {
+    for (const role of ['owner', 'sales_director', 'collections', 'branch_manager', 'documentation']) {
+      const res = await http(customersRouter, '/', listDb(), { role });
+      assert.strictEqual(res.status, 200, role);
+      assert.ok(res.body.every((row) => !('credit_score' in row) && !('default_risk_score' in row)), `${role}: ${JSON.stringify(res.body[0])}`);
+      assert.ok(!/credit/i.test(JSON.stringify(res.body)), role);
+    }
+  });
+
+  await testAsync('MUTATION: a list that goes back to sending the stored score is caught', async () => {
+    const mutant = loadMutant('routes/customers.js', [['const rows = (data || []).map(({ credit_score: _score, ...rest }) => rest);', 'const rows = data;']]);
+    const res = await http(mutant, '/', listDb(), { role: 'owner' });
+    assert.ok(res.body.some((row) => 'credit_score' in row), 'the mutant sends the score beside the category — the real list does not (the assertion above fails on it)');
   });
 
   await testAsync('GET /customers: Insufficient Data always carries the days-overdue fact', async () => {
     const res = await http(customersRouter, '/', listDb(), { role: 'owner' });
     const thin = res.body.find((r) => r.id === 'aaaaaaaa-0000-4000-8000-000000000003').payment_stress;
-    assert.deepStrictEqual(thin, { category: 'insufficient_data', label: 'Insufficient data', as_of: TODAY, days_overdue: 12 });
+    assert.deepStrictEqual(thin, { category: 'insufficient_data', label: 'Insufficient data', as_of: TODAY, days_overdue: 12, missed_installments: 1 });
   });
 
   await testAsync('GET /customers: a sales executive sees only the buyers they added, and the categories of only those', async () => {
@@ -10516,7 +10756,7 @@ async function runPaymentStressTests() {
     assert.ok(res.body.length === 3);
     for (const row of res.body) {
       assert.ok(!('payment_stress' in row), 'the key is absent, not null');
-      assert.strictEqual(row.credit_score, null);
+      assert.ok(!('credit_score' in row), 'and so is the credit score');
     }
     assert.ok(!/elevated|critical|insufficient/i.test(JSON.stringify(res.body)));
   });
@@ -10537,7 +10777,7 @@ async function runPaymentStressTests() {
     db.re_payment_stress_snapshots.length = 0;
     db.re_payment_stress_snapshots.push(
       { ...snapRow('aaaaaaaa-0000-4000-8000-000000000001', TODAY, 'elevated', 3), evidence: {
-        v: 1, timed_installments: 6, untimed_installments: 2, restructured_on: dayAgo(40),
+        v: 2, timed_installments: 6, untimed_installments: 2, restructured_on: dayAgo(40),
         signals: { delays: { state: 'present', rising_run: 4, latest_days_late: 10 }, consistency: { state: 'strong', on_time_last: 0, on_time_before: 3, group: 3 },
           broken_promises: { state: 'clear' }, partial_payments: { state: 'clear' }, communication_gaps: { state: 'unknown' }, restructuring: { state: 'present', events: 1, window_days: 365 } } } },
       snapRow('aaaaaaaa-0000-4000-8000-000000000001', dayAgo(9), 'watch', 1),
@@ -10546,7 +10786,7 @@ async function runPaymentStressTests() {
     return db;
   };
 
-  await testAsync('GET /customers/:id: the drawer gets the category, its trend, the reasons in words, the restructure note, and the older scores as inputs under it', async () => {
+  await testAsync('GET /customers/:id: the drawer gets the category, its trend, the reasons in words and the restructure note — and no other rating beside it', async () => {
     const res = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', drawerDb(), { role: 'owner' });
     assert.strictEqual(res.status, 200, JSON.stringify(res.body));
     const s = res.body.payment_stress;
@@ -10556,8 +10796,9 @@ async function runPaymentStressTests() {
     assert.strictEqual(s.restructured_on, dayAgo(40));
     assert.strictEqual(s.untimed_installments, 2);
     assert.ok(s.reasons.some((r) => /paid later each time/.test(r)) && s.reasons.some((r) => /on time 0 of the last 3/.test(r)), JSON.stringify(s.reasons));
-    assert.strictEqual(s.inputs.credit_score, 62);
-    assert.strictEqual(s.inputs.default_risk_score, 74, 'the highest across the buyer\'s live reservations');
+    assert.strictEqual(s.inputs, undefined, 'the credit score and default-risk score are not inputs and are no longer sent');
+    assert.ok(!('credit_score' in res.body), 'nor is the score on the buyer itself');
+    assert.ok(!/credit_score|default_risk/.test(JSON.stringify(res.body)), 'a second rating is nowhere in the response');
     assert.ok(!/₦|naira/i.test(JSON.stringify(s)), 'no naira figure anywhere in the stress block');
   });
 
@@ -10565,7 +10806,7 @@ async function runPaymentStressTests() {
     const doc = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', drawerDb(), { role: 'documentation' });
     assert.strictEqual(doc.status, 200);
     assert.ok(!('payment_stress' in doc.body));
-    assert.strictEqual(doc.body.credit_score, null);
+    assert.ok(!('credit_score' in doc.body));
     const stranger = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', drawerDb(), { role: 'sales_rep', userId: 'u-other' });
     assert.strictEqual(stranger.status, 404);
     const own = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', drawerDb(), { role: 'sales_rep', userId: 'u-rep' });
@@ -10632,11 +10873,14 @@ async function runPaymentStressTests() {
     assert.ok(!/creditBadge/.test(screens), 'the old badge is gone everywhere');
   });
 
-  test('the buyer drawer has one stress block with the older scores inside it as inputs, and no rating of its own beside it', () => {
+  test('the buyer drawer has one stress block, and no other rating of the buyer anywhere on a staff screen', () => {
     const screens = readFrontend('screens.js');
     assert.ok(/R\.can\('paymentStress\.read'\) \? stressPanel\(c\)/.test(screens));
     assert.ok(!/notice info mb-2">' \+ esc\(c\.behavioral_fingerprint_summary\)/.test(screens), 'the fingerprint is no longer a notice beside the category');
-    assert.ok(/Inputs and evidence/.test(screens) && /inputs\.pattern/.test(screens) && /inputs\.default_risk_score/.test(screens) && /inputs\.credit_score/.test(screens));
+    assert.ok(/summary class="page-sub">Evidence</.test(screens) && /s\.pattern/.test(screens));
+    const code = codeOnly(screens);
+    assert.ok(!/inputs\.credit_score|inputs\.default_risk_score|Default-risk score|creditTier|\.credit_score\b|default_risk_score/.test(code), 'no staff screen reads or shows the credit score or the default-risk score');
+    assert.ok(!/Credit score|credit score/.test(code.replace(/avg_credit_score[^\n]*/g, '').replace(/Retired audience \(credit score\)[^\n]*/g, '')), 'the only credit-score wording left is the Developer DNA average (a workspace aggregate with its peer history) and the label on a retired campaign audience');
     assert.ok(/Restructured on /.test(screens) && /limited history/.test(screens));
   });
 
@@ -10652,9 +10896,9 @@ async function runPaymentStressTests() {
     assert.ok(!/likely to default|default within|default probab|probability of default/i.test(screens));
   });
 
-  test('Insufficient Data always carries the overdue fact in the UI: "N days overdue" or "Not overdue"', () => {
+  test('EVERY category carries the overdue fact in the UI: "N days overdue" or "Not overdue"', () => {
     const screens = readFrontend('screens.js');
-    assert.ok(/s\.category === 'insufficient_data' && !\(options && options\.noFact\)/.test(screens));
+    assert.ok(/if \(!\(options && options\.noFact\)\) \{/.test(screens) && !/s\.category === 'insufficient_data' && !\(options && options\.noFact\)/.test(screens), 'the fact is not gated on the category');
     assert.ok(/days > 0 \? R\.plural\(days, 'day'\) \+ ' overdue' : 'Not overdue'/.test(screens));
   });
 
@@ -10668,7 +10912,7 @@ async function runPaymentStressTests() {
   test('the five category badges are styled, Insufficient Data neutral, and the cache version moved with the change', () => {
     const css = readFrontend('realestate.css');
     for (const k of ['stress-stable', 'stress-watch', 'stress-critical', 'stress-elevated', 'stress-insufficient_data']) assert.ok(css.includes(k), k);
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v16';/);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v18';/);
   });
 
   test('the brief and the daily job: the brief reads the category, and the job assesses before it, fenced', () => {
@@ -10681,12 +10925,14 @@ async function runPaymentStressTests() {
     assert.ok(/try \{\s*const stress = await assessPaymentStress/.test(job) && /payment stress assessment failed for org/.test(job), 'fenced per workspace');
   });
 
-  test('the old scores still exist for everything else: financing, hardship, plans, campaigns and the AI assistant keep working', () => {
-    assert.ok(/credit_score/.test(readSrc('services/financingService.js')) || /credit_score/.test(readSrc('services/portalService.js')));
-    assert.ok(/credit_score/.test(readSrc('services/campaignService.js')), 'the campaign audience still reads the credit score (Campaigns and Reports stay on it for now)');
-    assert.ok(/credit_score/.test(readSrc('services/hardshipService.js')));
-    assert.ok(/credit_score/.test(readSrc('services/aiAssistantService.js')));
-    assert.ok(/credit_score|CUSTOM_REPORT_FIELDS/.test(readSrc('routes/reports.js')));
+  test('the credit score is still computed, and still decides financing eligibility — and nothing else a person reads', () => {
+    assert.ok(/creditScoreValue: customer\.credit_score/.test(readSrc('services/portalService.js')), 'financing eligibility is a different question and stays on the score');
+    assert.ok(/MIN_CREDIT_SCORE = 40/.test(readSrc('services/financingService.js')));
+    assert.ok(/credit_score: score/.test(readSrc('services/creditScoreService.js')), 'it is still stored (the forecast, financing and outcome tracking read it)');
+    for (const file of ['services/campaignService.js', 'services/hardshipService.js', 'services/planRecommendationService.js', 'services/aiAssistantService.js']) {
+      assert.ok(!/credit_score|creditTier|credit_tier/.test(codeOnly(readSrc(file))), `${file} no longer reads the credit score`);
+    }
+    assert.ok(!/credit_score/.test(codeOnly(readSrc('routes/reports.js')).replace(/'credit_score'/g, '')), 'reports select and show no credit score (the old field id is only an alias)');
   });
 
   // ═══ NDPR ═══════════════════════════════════════════════════════════════
@@ -10744,7 +10990,7 @@ async function runPaymentStressTests() {
   await testAsync('it is the job\'s own path: same snapshots, and a buyer\'s FIRST snapshot is a baseline that files no task', async () => {
     const db = freshDb();
     const res = await assessCall(db);
-    assert.deepStrictEqual(res.body, { assessed: 2, inserted: 2, tasks_filed: 0, by_category: { elevated: 1, stable: 1 } });
+    assert.deepStrictEqual(res.body, { assessed: 2, inserted: 2, tasks_filed: 0, blocked_by_older_snapshot: 0, by_category: { elevated: 1, stable: 1 } });
     assert.strictEqual(db.re_tasks.length, 0, 'switching this on files nothing about buyers who were already that way');
     assert.ok(db.re_payment_stress_snapshots.every((r) => r.organization_id === ORG && r.generated_on));
     // …and with an earlier snapshot to compare against, a move UP files its task exactly as the job does.
@@ -10847,7 +11093,7 @@ async function runPaymentStressTests() {
     assert.ok(/R\.can\('paymentStress\.assess'\)\s*\? ' <button class="btn" id="btn-assess-now"/.test(screens), 'the button needs paymentStress.assess; others just read the sentence');
     assert.ok(/R\.onClick\(view, '#btn-assess-now'/.test(screens) && /api\.post\('\/payment-stress\/assess'\)/.test(screens));
     assert.ok(/It is assessed every morning for buyers with an open balance/.test(screens));
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v16';/);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v18';/);
   });
 
   section('Append-only tables — the application never deletes from them (migrations/107)');
@@ -10882,6 +11128,703 @@ async function runPaymentStressTests() {
     const sql = nodeFs.readFileSync(path.join(__dirname, '..', '..', 'migrations', '107_append_only_privileges.sql'), 'utf8');
     assert.ok(/revoke delete, truncate on public\.%I from service_role, anon, authenticated, PUBLIC/.test(sql));
     assert.ok(!/revoke[^;]*\bupdate\b[^;]*from service_role/i.test(sql.replace(/--[^\n]*/g, '').replace(/'UPDATE'/g, '')), 'UPDATE is never revoked on the five');
+  });
+
+  // ═══ the remaining surfaces: one rating, everywhere ═════════════════════
+  section('Payment Stress — the surfaces that used the credit score or the default-risk score');
+
+  const stressRow = (customer, category, day = TODAY, org = ORG) => snapRow(customer, day, category, category === 'insufficient_data' ? null : ({ stable: 0, watch: 1, elevated: 3, critical: 5 })[category], org);
+  const WRITERS = ['sales_rep', 'collections', 'documentation'];
+
+  // ── Campaigns ──────────────────────────────────────────────────────────
+  const campaigns = require('../services/campaignService');
+  const audienceDb = () => {
+    const db = emptyDb();
+    db.re_campaigns = [];
+    db.re_campaign_deliveries = [];
+    const names = { a: 'Ada', b: 'Bayo', c: 'Chidi', d: 'Dayo', e: 'Efe', f: 'Femi', g: 'Gina', h: 'Hauwa' };
+    for (const [id, full_name] of Object.entries(names)) {
+      db.re_customers.push({ id, organization_id: id === 'h' ? 'org-other' : ORG, full_name, email: `${id}@example.test`, phone: '08030000000', whatsapp_opt_out: false, marketing_opt_out: false, credit_score: 20 });
+    }
+    db.re_payment_stress_snapshots.push(
+      stressRow('a', 'stable'), stressRow('b', 'watch'), stressRow('c', 'elevated'), stressRow('d', 'critical'),
+      stressRow('e', 'insufficient_data'),
+      // f: no snapshot at all. g: Elevated, but the last one is five days old (stale). h: another workspace.
+      stressRow('g', 'elevated', dayAgo(5)), stressRow('h', 'critical', TODAY, 'org-other'),
+    );
+    return db;
+  };
+  const audience = (db, filter) => run(db, async () => (await campaigns.resolveAudience(ORG, filter)).map((c) => c.id).sort());
+
+  await testAsync('campaign audience "payment_stress": buyers at or above the floor, by the category the screens show — never Insufficient data, never an unassessed, stale or other-workspace buyer', async () => {
+    assert.deepStrictEqual(await audience(audienceDb(), { audience: 'payment_stress', payment_stress_min: 'watch' }), ['b', 'c', 'd']);
+    assert.deepStrictEqual(await audience(audienceDb(), { audience: 'payment_stress', payment_stress_min: 'elevated' }), ['c', 'd']);
+    assert.deepStrictEqual(await audience(audienceDb(), { audience: 'payment_stress', payment_stress_min: 'critical' }), ['d']);
+    const preview = await run(audienceDb(), () => campaigns.previewAudience(ORG, { audience: 'payment_stress', payment_stress_min: 'elevated' }));
+    assert.strictEqual(preview.count, 2, 'a preview can never disagree with a send: the same function');
+  });
+
+  await testAsync('campaign audience: "credit_below" is retired — nothing can create, preview or send it; an unknown floor, "stable" and "insufficient_data" are refused too', async () => {
+    for (const bad of [{ audience: 'credit_below', credit_score_below: 50 }, { audience: 'payment_stress' }, { audience: 'payment_stress', payment_stress_min: 'stable' },
+      { audience: 'payment_stress', payment_stress_min: 'insufficient_data' }, { audience: 'payment_stress', payment_stress_min: 'high' }]) {
+      await assert.rejects(run(audienceDb(), () => campaigns.previewAudience(ORG, bad)), (e) => e.statusCode === 400, JSON.stringify(bad));
+    }
+    await assert.rejects(run(audienceDb(), () => campaigns.create({ orgId: ORG, userId: 'u' }, { name: 'n', type: 'sms', message_body: 'm', target_filter: { audience: 'credit_below', credit_score_below: 50 } })), /retired/);
+    assert.ok(!campaigns.AUDIENCES.includes('credit_below') && campaigns.AUDIENCES.includes('payment_stress'));
+  });
+
+  await testAsync('a campaign saved with the retired audience cannot be sent: a plain 400, nobody messaged, and it is NOT left stuck at "sending"', async () => {
+    const db = audienceDb();
+    db.re_campaigns.push({ id: 'c1', organization_id: ORG, name: 'Old', type: 'sms', message_body: 'hi', status: 'scheduled', deleted_at: null, target_filter: { audience: 'credit_below', credit_score_below: 50 } });
+    await assert.rejects(run(db, () => campaigns.send(ORG, 'c1')), (e) => e.statusCode === 400 && /retired/.test(e.message));
+    assert.strictEqual(db.re_campaigns[0].status, 'scheduled', 'the claim was never taken');
+    assert.strictEqual(db.re_campaign_deliveries.length, 0);
+  });
+
+  await testAsync('a campaign whose audience cannot be READ gives its claim back instead of sticking at "sending"', async () => {
+    const db = audienceDb();
+    db.re_campaigns.push({ id: 'c2', organization_id: ORG, name: 'New', type: 'sms', message_body: 'hi', status: 'draft', deleted_at: null, target_filter: { audience: 'payment_stress', payment_stress_min: 'elevated' } });
+    Object.defineProperty(db, 're_payment_stress_snapshots', { get() { throw new Error('relation does not exist'); } });
+    await assert.rejects(run(db, () => campaigns.send(ORG, 'c2')), /does not exist/);
+    assert.strictEqual(db.re_campaigns[0].status, 'draft');
+  });
+
+  test('campaign audience: the screen offers "Payment stress", labels a retired one as retired, and sends the floor the server expects', () => {
+    const screens = readFrontend('screens.js');
+    assert.ok(/\['payment_stress', 'Buyers by payment stress…'\]/.test(screens) && !/\['credit_below'/.test(screens));
+    assert.ok(/name="payment_stress_min"/.test(screens) && /audience: 'payment_stress', payment_stress_min: v\.payment_stress_min/.test(screens));
+    assert.ok(/Retired audience \(credit score\) — cannot be sent/.test(screens), 'an old campaign keeps its record, labelled');
+  });
+
+  // ── Reports and exports ────────────────────────────────────────────────
+  const reportsRouter2 = require('../routes/reports');
+  async function httpText(router, route, db, { role = 'owner', userId = 'u-owner' } = {}) {
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.orgId = ORG; req.userId = userId; req.orgRole = role; req.orgBranchPermissions = null; req.user = { id: userId, email: 'x@example.test' }; next(); });
+    app.use('/', router);
+    app.use((err, _req, res, _next) => res.status(err.statusCode || 500).json({ error: err.message }));
+    const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    try {
+      return await run(db, async () => {
+        const res = await fetch(`http://127.0.0.1:${server.address().port}${route}`);
+        return { status: res.status, text: await res.text() };
+      });
+    } finally { server.close(); }
+  }
+  const [B1, B2, B3] = ['aaaaaaaa-0000-4000-8000-000000000001', 'aaaaaaaa-0000-4000-8000-000000000002', 'aaaaaaaa-0000-4000-8000-000000000003'];
+  const exportDb = () => {
+    const db = listDb();
+    db.re_reservations = [B1, B2, B3].map((id, i) => ({
+      id: `rx${i}`, organization_id: ORG, customer_id: id, status: 'confirmed', reserved_at: '2026-06-01T00:00:00Z', escalation_stage: 'none',
+      re_customers: { full_name: ['My Buyer', 'Their Buyer', 'Thin Buyer'][i], email: null, phone: null, referral_code: null, credit_score: 62 },
+      re_units: { unit_number: `U${i}`, list_price: 1_000_000, re_projects: { name: 'P' } }, re_sales_reps: null, re_installment_plans: [],
+    }));
+    return db;
+  };
+
+  await testAsync('custom report: the "Payment stress" column carries the category (Insufficient data with its overdue fact; blank when not assessed) — never the credit score', async () => {
+    const res = await httpText(reportsRouter2, '/custom-export?fields=buyer_name,payment_stress', exportDb());
+    assert.strictEqual(res.status, 200);
+    const lines = res.text.replace(/^﻿/, '').trim().split(/\r?\n/);
+    assert.strictEqual(lines[0], 'Buyer name,Payment stress');
+    assert.deepStrictEqual(lines.slice(1), ['My Buyer,Elevated — not overdue', 'Their Buyer,Critical — not overdue', 'Thin Buyer,Insufficient data — 12 days overdue']);
+    assert.ok(!/62|credit/i.test(res.text));
+  });
+
+  await testAsync('custom report: an old link asking for "credit_score" gets the Payment stress column, once, and never the score', async () => {
+    const res = await httpText(reportsRouter2, '/custom-export?fields=credit_score,buyer_name,payment_stress', exportDb());
+    assert.strictEqual(res.status, 200);
+    const header = res.text.replace(/^﻿/, '').split(/\r?\n/)[0];
+    assert.strictEqual(header, 'Payment stress,Buyer name', 'one column, in the position first asked for');
+    assert.ok(!/62|credit/i.test(res.text));
+    const cols = reportsRouter2.buildCustomReportColumns('credit_score,constructor,__proto__,toString');
+    assert.strictEqual(cols.length, 1, 'inherited object keys are not fields');
+  });
+
+  await testAsync('Buyers CSV: "Payment stress" replaced "Credit score" — the same category as the screen — and the score is not in the file', async () => {
+    const res = await httpText(reportsRouter2, '/export/customers', exportDb());
+    assert.strictEqual(res.status, 200);
+    const lines = res.text.replace(/^﻿/, '').trim().split(/\r?\n/);
+    assert.ok(lines[0].includes('Payment stress') && !/Credit score/.test(lines[0]), lines[0]);
+    const col = lines[0].split(',').indexOf('Payment stress');
+    const byName = Object.fromEntries(lines.slice(1).map((l) => { const c = l.split(','); return [c[0], c[col]]; }));
+    assert.strictEqual(byName['My Buyer'], 'Elevated — not overdue');
+    assert.strictEqual(byName['Their Buyer'], 'Critical — not overdue');
+    assert.ok(/Insufficient data/.test(lines.find((l) => l.startsWith('Thin Buyer'))));
+    assert.ok(!/credit|\b62\b|\b41\b/i.test(res.text));
+  });
+
+  await testAsync('exports: Documentation, a Sales Executive and Collections are refused both files (403) — only an owner or director reaches a rating in a spreadsheet', async () => {
+    for (const role of ['documentation', 'sales_rep', 'collections']) {
+      assert.strictEqual((await httpText(reportsRouter2, '/custom-export?fields=payment_stress', exportDb(), { role })).status, 403, `${role} custom`);
+      assert.strictEqual((await httpText(reportsRouter2, '/export/customers', exportDb(), { role })).status, 403, `${role} buyers`);
+    }
+    assert.ok(perms.canAccess('branch_manager', 'reports.export', { reporting: true }) && !perms.canAccess('branch_manager', 'reports.export', { reporting: false }), 'a branch manager only with the reporting toggle');
+  });
+
+  await testAsync('MUTATION: a report column that goes back to the credit score is caught', async () => {
+    const mutant = loadMutant('routes/reports.js', [["payment_stress: ['Payment stress', (r) => stressCell(r.__stress)],", "payment_stress: ['Payment stress', (r) => r.re_customers?.credit_score ?? ''],"]]);
+    const res = await httpText(mutant, '/custom-export?fields=payment_stress', exportDb());
+    assert.ok(/62/.test(res.text), 'the mutant puts the score in the Payment stress column — the real file never contains it (asserted above)');
+  });
+
+  // ── Hardship: the category the buyer had BEFORE they asked ──────────────
+  await testAsync('categoryBefore: the latest snapshot earlier than the request day — never one taken on or after it (a hardship request is itself a signal)', async () => {
+    const db = emptyDb();
+    db.re_payment_stress_snapshots.push(stressRow('w', 'watch', dayAgo(3)), stressRow('w', 'elevated', TODAY), stressRow('w', 'critical', dayAgo(1)));
+    const before = await run(db, () => stress.categoryBefore(ORG, 'w', TODAY));
+    assert.deepStrictEqual(before, { category: 'critical', label: 'Critical', as_of: dayAgo(1) });
+    const onlyToday = emptyDb(); onlyToday.re_payment_stress_snapshots.push(stressRow('w', 'elevated', TODAY));
+    assert.strictEqual(await run(onlyToday, () => stress.categoryBefore(ORG, 'w', TODAY)), null, 'a snapshot from the request day itself is excluded');
+    const old = emptyDb(); old.re_payment_stress_snapshots.push(stressRow('w', 'stable', dayAgo(20)));
+    assert.strictEqual(await run(old, () => stress.categoryBefore(ORG, 'w', TODAY)), null, 'older than the look-back reads as not assessed');
+    const foreign = emptyDb(); foreign.re_payment_stress_snapshots.push(stressRow('w', 'stable', dayAgo(2), 'org-other'));
+    assert.strictEqual(await run(foreign, () => stress.categoryBefore(ORG, 'w', TODAY)), null, 'another workspace\'s snapshot of this id is never read');
+  });
+
+  await testAsync('MUTATION: reading the snapshot on the request day (the request counted as its own evidence) is caught', async () => {
+    const mutant = loadMutant('services/paymentStressService.js', [[".lt('generated_on', beforeDay)", ".lte('generated_on', beforeDay)"]]);
+    const db = emptyDb(); db.re_payment_stress_snapshots.push(stressRow('w', 'watch', dayAgo(3)), stressRow('w', 'elevated', TODAY));
+    const got = await run(db, () => mutant.categoryBefore(ORG, 'w', TODAY));
+    assert.strictEqual(got.category, 'elevated', 'the mutant reads today\'s — the real answer is Watch');
+  });
+
+  await testAsync('a review writes the recommendation to the ledger on the Payment Stress basis, from the category before the request, and sends no credit score', async () => {
+    const hardship = require('../services/hardshipService');
+    const db = emptyDb();
+    db.re_payment_stress_snapshots.push(stressRow('w', 'stable', dayAgo(2)), stressRow('w', 'critical', TODAY));
+    db.re_hardship_requests = [{ id: 'h1', organization_id: ORG, customer_id: 'w', reservation_id: 'r1', status: 'pending', pause_months: 2, reason: 'a long enough reason to ask', created_at: `${TODAY}T08:00:00Z`, re_customers: { id: 'w', full_name: 'Wale', phone: null, email: null } }];
+    for (const t of ['re_approval_requests', 're_portal_notifications', 're_notifications', 're_push_notifications']) db[t] = db[t] || [];
+    const req = { orgId: ORG, userId: 'u-owner', orgRole: 'owner', user: { id: 'u-owner', email: 'o@example.test' }, ip: '127.0.0.1', headers: {}, get: () => null };
+    await run(db, () => hardship.reviewRequest(req, 'h1', 'denied'));
+    const row = db.re_decision_ledger.find((r) => r.recommendation_type === 'hardship');
+    assert.ok(row, 'a ledger row was written');
+    assert.strictEqual(row.archta_recommendation.basis, 'payment_stress');
+    assert.strictEqual(row.archta_recommendation.action, 'approve', 'Stable before the request: approve (the Critical snapshot taken on the request day is not read)');
+    assert.strictEqual(row.was_override, true, 'the human denied what the rule would have approved');
+    assert.ok(!/credit|tier/i.test(JSON.stringify(row.archta_recommendation)));
+    assert.ok(!/credit_score/.test(codeOnly(readSrc('services/hardshipService.js')).replace(/creditScore\.recompute/g, '')), 'the request is read without the credit score');
+  });
+
+  // ── Plan recommendations ────────────────────────────────────────────────
+  await testAsync('plan recommendation state: the buyer is described by the category (or "not_assessed"), and no credit score reaches the model or the rep', async () => {
+    const plans = require('../services/planRecommendationService');
+    const db = emptyDb();
+    db.re_units = [{ id: 'u1', organization_id: ORG, list_price: 10_000_000, project_id: 'p1', re_projects: { name: 'Eval Estate', location: 'Lagos' } }];
+    db.re_customers.push({ id: 'w', organization_id: ORG, credit_score: 15 }, { id: 'n', organization_id: ORG, credit_score: 15 });
+    db.re_installment_plans = [];
+    db.re_payment_stress_snapshots.push(stressRow('w', 'elevated'));
+    const seen = await run(db, () => plans.gatherPlanState(ORG, 'w', 'u1'));
+    assert.strictEqual(seen.buyer_payment_stress, 'elevated');
+    assert.ok(!/credit|"buyer_credit/i.test(JSON.stringify(seen)), JSON.stringify(seen));
+    assert.strictEqual((await run(db, () => plans.gatherPlanState(ORG, 'w', 'u1', { canSeeStress: false }))).buyer_payment_stress, 'not_assessed', 'a caller who may not see a category gets an unrated buyer\'s plan');
+    assert.strictEqual((await run(db, () => plans.gatherPlanState(ORG, 'n', 'u1'))).buyer_payment_stress, 'not_assessed', 'no snapshot is "not assessed", not "fine"');
+    const rec = plans.buildFallbackRecommendation(seen);
+    assert.ok(/Elevated/.test(rec.reasoning) && rec.recommended_installments === 6);
+    assert.ok(/can\(req, 'paymentStress\.read'\)/.test(readSrc('services/planRecommendationService.js')), 'the caller\'s permission decides whether the category is used');
+    assert.ok(!perms.canAccess('documentation', 'reservations.create') && !perms.canAccess('collections', 'reservations.create'), 'only sellers reach the recommendation');
+  });
+
+  // ── The AI assistant ────────────────────────────────────────────────────
+  await testAsync('assistant context: buyers needing attention and the category distribution — tokenised, with no credit score, default-risk score or real name anywhere', async () => {
+    const assistant2 = require('../services/aiAssistantService');
+    const db = emptyDb();
+    db.re_customers.push({ id: 'w', organization_id: ORG, full_name: 'Chinedu Okafor', credit_score: 12 }, { id: 'x', organization_id: ORG, full_name: 'Amaka Eze', credit_score: 95 });
+    db.re_reservations = [{ id: 'r1', organization_id: ORG, customer_id: 'w', status: 'confirmed', default_risk_score: 91, re_units: { unit_number: 'B4', re_projects: { name: 'Eval Estate' } } }];
+    db.re_payment_stress_snapshots.push(stressRow('w', 'critical'), stressRow('x', 'stable'), stressRow('y', 'insufficient_data'));
+    for (const t of ['re_agent_actions']) db[t] = [];
+    const tokenizer = assistant2.createRefTokenizer();
+    const ctx = await run(db, () => assistant2.gatherBaseContext(ORG, tokenizer, NOW));
+    assert.strictEqual(ctx.buyers_needing_attention.length, 1);
+    assert.strictEqual(ctx.buyers_needing_attention[0].payment_stress, 'Critical');
+    assert.match(ctx.buyers_needing_attention[0].customer_ref, /^BUYER_\d+$/);
+    assert.deepStrictEqual(ctx.payment_stress_distribution, { stable: 1, watch: 0, elevated: 0, critical: 1, insufficient_data: 1 });
+    const text = JSON.stringify(ctx);
+    assert.ok(!/credit|default_risk|top_defaulting|Chinedu|Okafor|Amaka/i.test(text), text.slice(0, 300));
+    const buyers = await run(db, () => assistant2.gatherCategoryContext(ORG, 'buyers', assistant2.createRefTokenizer(), NOW));
+    assert.deepStrictEqual(Object.keys(buyers), ['highest_payment_stress_buyers']);
+    assert.ok(!/credit|Chinedu/i.test(JSON.stringify(buyers)));
+  });
+
+  await testAsync('MUTATION: an assistant context that goes back to a credit-score distribution is caught', async () => {
+    const mutant = loadMutant('services/aiAssistantService.js', [['payment_stress_distribution: stressDistribution,', 'credit_score_distribution: stressDistribution,']]);
+    const db = emptyDb(); db.re_agent_actions = [];
+    const ctx = await run(db, () => mutant.gatherBaseContext(ORG, mutant.createRefTokenizer(), NOW));
+    assert.ok(/credit/i.test(JSON.stringify(ctx)), 'the mutant puts a credit key in the context — the real context never has one (asserted above)');
+  });
+
+  // ── Developer DNA ───────────────────────────────────────────────────────
+  await testAsync('Developer DNA "Elevated or Critical" share: of RATED buyers only, null below ten, fresh snapshots only, this workspace only', async () => {
+    const dna = require('../services/developerDnaService');
+    const mk = (n, category, day = TODAY, org = ORG) => Array.from({ length: n }, (_, i) => stressRow(`${category}-${day}-${org}-${i}`, category, day, org));
+    const db = emptyDb();
+    db.re_payment_stress_snapshots.push(...mk(7, 'stable'), ...mk(2, 'watch'), ...mk(2, 'elevated'), ...mk(1, 'critical'), ...mk(3, 'insufficient_data'),
+      ...mk(5, 'critical', dayAgo(9)), ...mk(9, 'critical', TODAY, 'org-other'));
+    const share = await run(db, () => stress.elevatedShare(ORG, { now: NOW }));
+    assert.deepStrictEqual(share, { rated: 12, share: 0.25 }, 'Insufficient data, stale snapshots and another workspace are all outside it');
+    const thin = emptyDb(); thin.re_payment_stress_snapshots.push(...mk(9, 'critical'));
+    assert.deepStrictEqual(await run(thin, () => stress.elevatedShare(ORG, { now: NOW })), { rated: 9, share: null }, 'nine rated buyers: no percentage');
+    assert.strictEqual(await run(thin, () => dna.computeStressShare(ORG)), null);
+    assert.ok(/stress_elevated_share/.test(readSrc('services/developerDnaService.js')) && /avg_credit_score/.test(readSrc('services/developerDnaService.js')), 'beside the credit-score average, not instead of it');
+  });
+
+  await testAsync('Developer DNA peer benchmark: the new metric averages only the peers that have one; the credit-score average is untouched', async () => {
+    const dna = require('../services/developerDnaService');
+    const db = emptyDb();
+    db.re_developer_dna = [0.2, 0.4, null, null, 0.3].map((v, i) => ({ id: `d${i}`, organization_id: `peer-${i}`, avg_credit_score: 60 + i, stress_elevated_share: v }));
+    db.re_developer_dna.push({ id: 'me', organization_id: ORG, avg_credit_score: 99, stress_elevated_share: 0.9 });
+    const bench = await run(db, () => dna.getPeerBenchmark(ORG));
+    assert.strictEqual(bench.eligible, true);
+    assert.strictEqual(bench.averages.stress_elevated_share, 0.3, 'null peers are left out, not read as 0, and this workspace is excluded');
+    assert.strictEqual(bench.averages.avg_credit_score, 62, 'unchanged');
+    const src = codeOnly(readSrc('services/developerDnaService.js'));
+    assert.ok(/isMissingColumn/.test(src) && /apply migrations\/109/.test(src), 'a database that has not run 109 keeps computing every other metric');
+    assert.ok(/'stress_elevated_share', 'Rated buyers at Elevated or Critical payment stress'/.test(readFrontend('screens.js')) && /\['avg_credit_score'/.test(readFrontend('screens.js')));
+    assert.ok(!perms.canAccess('sales_director', 'analytics.developerDna') && perms.canAccess('owner', 'analytics.developerDna'), 'owner only, as ever');
+  });
+
+  // ── The forecast's dead weight, and the default-risk list ───────────────
+  await testAsync('the forecast gather no longer reads the whole buyer table for a candidate list nobody read', async () => {
+    const fc2 = require('../services/forecastService');
+    const tables = [];
+    const db = emptyDb(); db.re_projects = [];
+    await withFakeStore(db, async () => {
+      const { supabaseRaw: raw } = require('../middleware/orgContext');
+      const real = raw.from;
+      raw.from = (t) => { tables.push(t); return real(t); };
+      try { const state = await quiet(() => fc2.gatherForecastState(ORG, NOW)); assert.ok(!('risk_candidates' in state) && !('nameByCustomerRef' in state)); } finally { raw.from = real; }
+    }, UNIQUES);
+    assert.ok(!tables.includes('re_customers'), tables.join(','));
+    const src = codeOnly(readSrc('services/forecastService.js'));
+    assert.ok(!/risk_candidates|MAX_RISK_CANDIDATES|RISK_RANK|assessDefaultRisk/.test(src));
+  });
+
+  test('topDefaultRisks is gone: nothing reads a list of buyers ranked by default-risk score, in code or on a screen', () => {
+    const walk = (dir, out = []) => {
+      for (const e of nodeFs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) { if (e.name !== 'test') walk(full, out); } else if (e.name.endsWith('.js')) out.push(full);
+      }
+      return out;
+    };
+    const offenders = walk(srcPath('.')).filter((f) => /topDefaultRisks/.test(codeOnly(nodeFs.readFileSync(f, 'utf8'))));
+    assert.deepStrictEqual(offenders, []);
+    assert.ok(!('topDefaultRisks' in require('../services/defaultRiskService')));
+    assert.ok(!/default_risk_score/.test(codeOnly(readSrc('routes/dashboard.js'))), 'the At Risk response no longer carries it');
+  });
+
+  // ── Pruning ─────────────────────────────────────────────────────────────
+  await testAsync('pruneSnapshots asks the database with TODAY IN LAGOS (not the UTC date), returns its counts, and never throws', async () => {
+    const { supabaseRaw: raw } = require('../middleware/orgContext');
+    const real = raw.rpc;
+    const calls = [];
+    try {
+      raw.rpc = async (name, args) => { calls.push([name, args]); return { data: { expired: 4, thinned: 11 }, error: null }; };
+      const ok = await quiet(() => stress.pruneSnapshots({ now: new Date('2026-12-09T23:30:00Z') }));
+      assert.deepStrictEqual(calls, [['re_prune_payment_stress_snapshots', { p_today: '2026-12-10' }]], '23:30 UTC on the 9th is 00:30 Lagos on the 10th');
+      assert.deepStrictEqual(ok, { skipped: false, expired: 4, thinned: 11 });
+      raw.rpc = async () => ({ data: null, error: { code: 'PGRST202', message: 'function not found' } });
+      const missing = await quiet(() => stress.pruneSnapshots({ now: NOW }));
+      assert.strictEqual(missing.skipped, true);
+      assert.ok(/108/.test(missing.reason), 'a deploy ahead of the migration is skipped, not an error');
+      raw.rpc = async () => ({ data: null, error: { code: '22023', message: 'p_today is not today' } });
+      const refused = await quiet(() => stress.pruneSnapshots({ now: NOW }));
+      assert.deepStrictEqual([refused.skipped, refused.expired, refused.thinned], [true, 0, 0]);
+      raw.rpc = async () => { throw new Error('network down'); };
+      assert.strictEqual((await quiet(() => stress.pruneSnapshots({ now: NOW }))).skipped, true, 'a thrown error is swallowed too');
+    } finally { raw.rpc = real; }
+  });
+
+  test('the daily job prunes once per run, platform-wide, after every workspace has its own snapshot — and the policy in SQL is the policy in the config', () => {
+    const job = readSrc('jobs/daily.js');
+    assert.strictEqual((job.match(/await pruneStressSnapshots\(\)/g) || []).length, 1);
+    assert.ok(job.indexOf('await pruneStressSnapshots()') > job.indexOf('await assessPaymentStress(orgId)'));
+    const sql = nodeFs.readFileSync(path.join(__dirname, '..', '..', 'migrations', '108_payment_stress_pruning.sql'), 'utf8');
+    const cfg = require('../config/paymentStress');
+    assert.ok(new RegExp(`p_today - ${cfg.PRUNE_DAILY_DAYS};`).test(sql) && new RegExp(`interval '${cfg.PRUNE_EXPIRE_MONTHS} months'`).test(sql));
+    assert.ok(/security definer/i.test(sql) && /set search_path = public, pg_temp/.test(sql));
+    assert.ok(/revoke all on function re_prune_payment_stress_snapshots\(date\) from public, anon, authenticated/.test(sql) && /grant execute on function re_prune_payment_stress_snapshots\(date\) to service_role/.test(sql));
+    assert.ok(/has_function_privilege/.test(sql) && /has_table_privilege\('service_role', 'public\.re_payment_stress_snapshots', p\)/.test(sql), 'it verifies its own grants, and that 106/107 still hold');
+  });
+
+  // ── Roles: Documentation never reaches a figure that carries naira ──────
+  test('Documentation reaches none of the changed surfaces; nor do the roles that were never meant to', () => {
+    const surfaces = ['paymentStress.read', 'campaigns.read', 'campaigns.write', 'campaigns.send', 'reports.export', 'reports.customExport', 'ai.ask', 'analytics.developerDna', 'hardship.review', 'reservations.create', 'financial.view'];
+    for (const action of surfaces) assert.ok(!perms.canAccess('documentation', action), `documentation: ${action}`);
+    for (const role of ['sales_director', 'sales_rep', 'collections']) {
+      for (const action of ['campaigns.write', 'campaigns.send', 'analytics.developerDna']) assert.ok(!perms.canAccess(role, action), `${role}: ${action}`);
+    }
+    const everyToggle = { sales: true, collections: true, inventory: true, documents: true, reporting: true, commissions: true, corrections: true, escrow: true };
+    for (const action of ['campaigns.read', 'campaigns.write', 'campaigns.send', 'ai.ask', 'analytics.developerDna']) {
+      assert.ok(!perms.canAccess('branch_manager', action, everyToggle), `a branch manager never holds ${action}, whatever the toggles`);
+    }
+    assert.ok(perms.canAccess('branch_manager', 'hardship.review', { corrections: true }) && !perms.canAccess('branch_manager', 'hardship.review', { corrections: false }));
+  });
+
+  // ── The mutation check: a second rating cannot appear beside the category ─
+  test('MUTATION: putting the credit score or default-risk score back on a buyer screen is caught by the guard that real code passes', () => {
+    const guard = (text) => !/inputs\.credit_score|inputs\.default_risk_score|Default-risk score|creditTier|\.credit_score\b|default_risk_score/.test(codeOnly(text));
+    const screens = readFrontend('screens.js');
+    assert.ok(guard(screens), 'the real screens pass');
+    for (const reintroduced of [
+      "\n  if (inputs.credit_score != null) { inputLines.push('Credit score ' + esc(inputs.credit_score)); }\n",
+      "\n  var risk = 'Default-risk score ' + esc(c.default_risk_score);\n",
+      "\n  function creditTier(score) { return score; }\n",
+    ]) assert.ok(!guard(screens + reintroduced), reintroduced.trim());
+  });
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // MISSED INSTALLMENTS — a fact, not a trend (model version 2)
+  // ═══════════════════════════════════════════════════════════════════════════
+  section('Payment Stress — missed installments are facts: never Stable, never Insufficient Data');
+
+  const AFTER_CUTOFF = new Date('2026-12-10T17:05:00Z'); // 18:05 Lagos on 10 Dec
+  // A buyer with one active plan. dues: due dates; amounts default to ₦100,000. `paid[i]` is a list of
+  // payments on installment i: { amount, realloc }. One open installment far in the future is added so the
+  // buyer has an open balance. `status` is what the sweep has marked a past-due row ('pending' = it has not run).
+  function customBuyer(id, dues, { amounts = [], paid = {}, status = 'pending', reservationStatus = 'confirmed', planStatus = 'active' } = {}) {
+    const schedule = dues.map((due, i) => ({ id: `${id}-s${i}`, due_date: due, amount_due: amounts[i] ?? 100000, status: paid[i] && paid[i].full ? 'paid' : status }));
+    schedule.push({ id: `${id}-open`, due_date: '2027-06-15', amount_due: 100000, status: 'pending' });
+    const timing = new Map(); const live = new Map();
+    dues.forEach((due, i) => {
+      for (const [k, p] of (paid[i] ? paid[i].payments || [] : []).entries()) {
+        const row = { id: `${id}-p${i}-${k}`, schedule_id: `${id}-s${i}`, amount: p.amount, paid_at: at(due), created_at: at(due), reallocated_from_payment_id: p.realloc ? 'orig' : null };
+        live.set(row.schedule_id, [...(live.get(row.schedule_id) || []), row]);
+        if (!p.realloc) timing.set(row.schedule_id, [...(timing.get(row.schedule_id) || []), row]);
+      }
+    });
+    return {
+      buyer: { id, name: id, reservations: [{ id: `${id}-res`, status: reservationStatus, plans: [{ id: `${id}-plan`, status: planStatus, schedule }] }] },
+      timing, live,
+    };
+  }
+  const assessCustom = (item, now = NOW) => {
+    const state = {
+      today: overdueSvc.lagosToday(now), buyers: [item.buyer], paymentsBySchedule: item.timing, livePaymentsBySchedule: item.live,
+      promisesByCustomer: new Map(), activitiesByCustomer: new Map(), messagesByCustomer: new Map(), hardshipByCustomer: new Map(),
+    };
+    return stress.buildStressModel(state, { now }).get(item.buyer.id);
+  };
+
+  test('the thresholds are in the constants file: one missed is present, two or more or the oldest past 30 days is strong, three or the oldest at 60 days floors Elevated', () => {
+    assert.deepStrictEqual(cfg.MISSED, { present_count: 1, strong_count: 2, strong_days: 30, elevated_floor_count: 3, elevated_floor_days: 60 });
+    assert.strictEqual(cfg.MODEL_VERSION, 2);
+  });
+
+  test('missed installments by count and age: present, strong, the Elevated floor — and the category the points and the floor give', () => {
+    const cases = [
+      // [label, dues, state, category, floor]
+      ['one, 5 days',                [dayAgo(5)],                          'present', 'watch',    null],
+      ['one, 30 days (not past 30)', [dayAgo(30)],                         'present', 'watch',    null],
+      ['one, 31 days',               [dayAgo(31)],                         'strong',  'watch',    null],
+      ['one, 59 days',               [dayAgo(59)],                         'strong',  'watch',    null],
+      ['one, 60 days',               [dayAgo(60)],                         'strong',  'elevated', 'elevated'],
+      ['two, both recent',           [dayAgo(5), dayAgo(6)],               'strong',  'watch',    null],
+      ['three, all recent',          [dayAgo(1), dayAgo(2), dayAgo(3)],    'strong',  'elevated', 'elevated'],
+    ];
+    for (const [label, dues, state, category, floor] of cases) {
+      const a = assessCustom(customBuyer('t', dues));
+      assert.strictEqual(a.evidence.signals.missed_installments.state, state, label);
+      assert.strictEqual(a.category, category, label);
+      assert.strictEqual(a.evidence.floor, floor, label);
+      assert.strictEqual(a.evidence.signals.missed_installments.missed_count, dues.length, label);
+      assert.ok(a.points >= 1, `${label}: a rated buyer carries points`);
+      assert.strictEqual(stress.categoryFor(a.points), a.category, `${label}: points and category never disagree`);
+    }
+  });
+
+  test('"due today" follows overdueService: not missed before 18:00 Lagos, missed (one day) from 18:00', () => {
+    const before = assessCustom(customBuyer('c', [TODAY]), NOW);
+    assert.strictEqual(before.evidence.signals.missed_installments.missed_count, 0, '11:00 Lagos — still inside the day');
+    const after = assessCustom(customBuyer('c', [TODAY]), AFTER_CUTOFF);
+    assert.strictEqual(after.evidence.signals.missed_installments.missed_count, 1);
+    assert.strictEqual(after.evidence.signals.missed_installments.oldest_days_overdue, 1);
+    assert.strictEqual(overdueSvc.isPastDue(TODAY, AFTER_CUTOFF), true, 'the same definition, not a second one');
+  });
+
+  test('THE STAGING CASE: a six-installment plan, four past due, no payments, is at least Elevated — never Stable, never Insufficient Data', () => {
+    const dues = ['2026-08-15', '2026-09-15', '2026-10-15', '2026-11-15', '2026-12-15', '2027-01-15'];
+    const buyer = customBuyer('alpha', dues, { status: 'pending' });
+    // the schedule has 6 rows + the helper's open one; only the first four are past due on 10 Dec
+    const a = assessCustom(buyer);
+    assert.ok(['elevated', 'critical'].includes(a.category), a.category);
+    assert.notStrictEqual(a.category, 'stable');
+    assert.notStrictEqual(a.category, 'insufficient_data');
+    assert.strictEqual(a.evidence.signals.missed_installments.missed_count, 4);
+    assert.strictEqual(a.evidence.signals.missed_installments.oldest_days_overdue, 117, '15 Aug → 10 Dec');
+    assert.strictEqual(a.evidence.floor, 'elevated');
+    assert.strictEqual(a.evidence.v, 2);
+    assert.strictEqual(stress.describeEvidence(a.evidence)[0], '4 installments unpaid past due, the oldest 117 days overdue', 'the strongest reason, first, in counts and days');
+    // the same buyer where the sweep HAS marked them overdue reads the same — the signal does not wait for the sweep
+    assert.strictEqual(assessCustom(customBuyer('alpha', dues, { status: 'overdue' })).category, a.category);
+  });
+
+  test('a ₦47.7m plan (7 installments, three past due): kobo-exact — one kobo short is still missed, an exact payment is not, reallocated credit covers, amounts never reach the evidence', () => {
+    // ₦47,700,000.00 = 6 × ₦6,814,285.71 + ₦6,814,285.74
+    const amounts = [6814285.71, 6814285.71, 6814285.71, 6814285.71, 6814285.71, 6814285.71, 6814285.74];
+    const dues = ['2026-09-15', '2026-10-15', '2026-11-15', '2026-12-15', '2027-01-15', '2027-02-15', '2027-03-15'];
+    const total = amounts.reduce((s, a) => s + Math.round(a * 100), 0);
+    assert.strictEqual(total, 4770000000, 'the plan really is ₦47.7m to the kobo');
+    const shape = (paid) => assessCustom(customBuyer('big', dues, { amounts, paid }));
+    // installment 1 paid exactly (status flipped by the app), 2 one kobo short, 3 untouched
+    const a = shape({ 0: { full: true, payments: [{ amount: 6814285.71 }] }, 1: { payments: [{ amount: 6814285.70 }] } });
+    assert.strictEqual(a.evidence.signals.missed_installments.missed_count, 2, 'the one-kobo-short installment is still owed; the exact one is not');
+    assert.strictEqual(a.evidence.signals.missed_installments.oldest_days_overdue, 56, '15 Oct → 10 Dec');
+    assert.strictEqual(a.evidence.signals.missed_installments.state, 'strong');
+    assert.strictEqual(a.evidence.signals.partial_payments.state, 'present', 'the one-kobo-short installment is also a part-payment, and says so');
+    assert.strictEqual(a.category, 'elevated', 'two missed (2 points, no floor at 56 days) + one part-paid (1) = 3');
+    // pays the missing kobo → one missed (the third)
+    const b = shape({ 1: { payments: [{ amount: 6814285.70 }, { amount: 0.01 }] } });
+    assert.strictEqual(b.evidence.signals.missed_installments.missed_count, 2, 'installment 1 (untouched) and 3 (untouched) are missed; 2 is covered to the kobo by two payments');
+    const c = shape({ 0: { full: true, payments: [{ amount: 6814285.71 }] }, 1: { payments: [{ amount: 6814285.70 }, { amount: 0.01 }] } });
+    assert.strictEqual(c.evidence.signals.missed_installments.missed_count, 1, 'part-payments add up in kobo: 6,814,285.70 + 0.01 covers the instalment, whatever the sweep has marked');
+    // credit moved onto installment 3 by a reallocation covers it (the timing signals never see that row)
+    const d = shape({ 0: { full: true, payments: [{ amount: 6814285.71 }] }, 1: { full: true, payments: [{ amount: 6814285.71 }] }, 2: { payments: [{ amount: 6814285.71, realloc: true }] } });
+    assert.strictEqual(d.evidence.signals.missed_installments.missed_count, 0, 'reallocated credit is money applied');
+    assert.strictEqual(d.evidence.signals.missed_installments.state, 'clear');
+    const text = JSON.stringify([a, b, c, d]);
+    assert.ok(!/6814285|47700000|4770000000/.test(text), 'counts and days only — no naira in a snapshot');
+  });
+
+  test('a waived installment, a superseded plan and a cancelled reservation are not missed', () => {
+    const waived = customBuyer('w', [dayAgo(40)]); waived.buyer.reservations[0].plans[0].schedule[0].status = 'waived';
+    assert.strictEqual(assessCustom(waived).evidence.signals.missed_installments.missed_count, 0);
+    const superseded = customBuyer('s', [dayAgo(40)], { planStatus: 'superseded' });
+    // a superseded plan gives no open balance at all: nothing to assess
+    assert.strictEqual(assessCustom(superseded), undefined);
+    const cancelled = customBuyer('k', [dayAgo(40)], { reservationStatus: 'cancelled' });
+    assert.strictEqual(assessCustom(cancelled), undefined);
+  });
+
+  test('missed installments and Insufficient Data: a buyer with something unpaid is rated whatever the history; with nothing unpaid the old floor applies unchanged', () => {
+    // one past-due installment, no history at all: the six trend signals would say "not enough data"
+    const thin = assessCustom(customBuyer('thin', [dayAgo(10)]));
+    assert.strictEqual(thin.category, 'watch');
+    assert.notStrictEqual(thin.category, 'insufficient_data');
+    assert.strictEqual(thin.evidence.known_signals, 1, 'the missed signal does not count toward the history floor — only restructuring is known here');
+    // nothing past due and no history: Insufficient Data, as before
+    const none = assessCustom(customBuyer('none', [dayAgo(-5)]));
+    assert.strictEqual(none.category, 'insufficient_data');
+    assert.strictEqual(none.points, null);
+    assert.strictEqual(none.evidence.signals.missed_installments.state, 'clear');
+    // a buyer who WAS Insufficient Data and then misses an installment becomes rated the day it is missed
+    const was = assess('hist', [0, 4]);
+    assert.strictEqual(was.category, 'insufficient_data');
+    const nowMissing = assess('hist', [0, 4, 'unpaid']);
+    assert.notStrictEqual(nowMissing.category, 'insufficient_data');
+    assert.ok(nowMissing.evidence.signals.missed_installments.missed_count >= 1);
+  });
+
+  test('a clean history with nothing owed is still Stable — the signal adds nothing to a buyer who is not behind', () => {
+    const a = assess('clean', [0, 0, 0, 0, 0, 0]);
+    assert.strictEqual(a.category, 'stable');
+    assert.strictEqual(a.evidence.signals.missed_installments.state, 'clear');
+    assert.strictEqual(a.evidence.floor, null);
+  });
+
+  test('the older six-signal buyers still read as they did where nothing is missed: ELEVATED history, no unpaid row', () => {
+    assert.strictEqual(assess('e', ELEVATED).category, 'elevated');
+    assert.strictEqual(assess('e', ELEVATED).points, 3);
+  });
+
+  // ── The mutation checks: each fails if the rule stops being applied ───────
+  test('MUTATION: unpaid past-due installments that stop counting, a floor that is dropped, or an Insufficient Data override that is removed are all caught', () => {
+    const dues = ['2026-08-15', '2026-09-15', '2026-10-15', '2026-11-15', '2026-12-15'];
+    const staging = customBuyer('alpha', dues);
+    const thin = customBuyer('thin', [dayAgo(10)]);
+    const old = customBuyer('old', [dayAgo(45)]);
+    const verdict = (mod) => {
+      const run1 = (item) => {
+        const state = { today: TODAY, buyers: [item.buyer], paymentsBySchedule: item.timing, livePaymentsBySchedule: item.live, promisesByCustomer: new Map(), activitiesByCustomer: new Map(), messagesByCustomer: new Map(), hardshipByCustomer: new Map() };
+        return mod.buildStressModel(state, { now: NOW }).get(item.buyer.id);
+      };
+      assert.ok(['elevated', 'critical'].includes(run1(staging).category), 'four unpaid installments read at least Elevated');
+      assert.notStrictEqual(run1(thin).category, 'insufficient_data', 'one unpaid installment is never Insufficient Data');
+      assert.strictEqual(run1(thin).category, 'watch');
+      assert.strictEqual(run1(old).points, 2, 'one installment 45 days overdue is strong (2 points), not present (1)');
+    };
+    verdict(stress); // the real module passes
+    const mutants = [
+      ['unpaid installments stop counting', [['return summarizeOverdue(rows, payments, { now });', 'return summarizeOverdue([], [], { now });']]],
+      ['the Elevated floor is dropped', [['const points = missed.floor ? Math.max(raw, cfg.CATEGORY_MIN_POINTS[missed.floor]) : raw;', 'const points = raw;']]],
+      ['the Insufficient Data override is removed', [["const sufficient = missed.state !== 'clear' || (timed.length >= cfg.MIN_TIMED_INSTALLMENTS && known >= cfg.MIN_KNOWN_SIGNALS);", 'const sufficient = (timed.length >= cfg.MIN_TIMED_INSTALLMENTS && known >= cfg.MIN_KNOWN_SIGNALS);']]],
+      ['the strong rule on age is dropped', [['if (count >= m.strong_count || oldest > m.strong_days) state = \'strong\';', 'if (count >= m.strong_count) state = \'strong\';']]],
+      ['reallocated credit stops counting as paid', [["for (const p of asArray(livePaymentsBySchedule.get(row.id))) payments.push({ schedule_id: row.id, amount: p.amount });", "for (const p of asArray(livePaymentsBySchedule.get(row.id)).filter((x) => !x.reallocated_from_payment_id)) payments.push({ schedule_id: row.id, amount: p.amount });"]]],
+    ];
+    for (const [name, edits] of mutants) {
+      let mutant;
+      // the reallocation mutant edits a line written with a different shape; fall back to a loose match for it
+      try { mutant = loadMutant('services/paymentStressService.js', edits); } catch (err) { assert.fail(`${name}: the mutation target moved — ${err.message}`); }
+      if (name === 'reallocated credit stops counting as paid') {
+        const realloc = customBuyer('r', ['2026-11-01'], { paid: { 0: { payments: [{ amount: 100000, realloc: true }] } } });
+        const state = { today: TODAY, buyers: [realloc.buyer], paymentsBySchedule: realloc.timing, livePaymentsBySchedule: realloc.live, promisesByCustomer: new Map(), activitiesByCustomer: new Map(), messagesByCustomer: new Map(), hardshipByCustomer: new Map() };
+        assert.strictEqual(stress.buildStressModel(state, { now: NOW }).get('r').evidence.signals.missed_installments.missed_count, 0, 'real module: credit moved onto it covers it');
+        assert.strictEqual(mutant.buildStressModel(state, { now: NOW }).get('r').evidence.signals.missed_installments.missed_count, 1, `${name}: the mutant counts it as missed`);
+        continue;
+      }
+      assert.throws(() => verdict(mutant), `${name}: the checks above must fail for this mutant`);
+    }
+  });
+
+  // ── Gathering: the money it reads ─────────────────────────────────────────
+  await testAsync('gather: a voided payment covers nothing; a reallocation row covers the installment it was applied to but is left out of the TIMING signals', async () => {
+    const db = dbWith([{ id: 'x', spec: ['unpaid'] }]);
+    const payment = (extra) => ({ id: `p-${db.re_payments.length}`, organization_id: ORG, schedule_id: 'x-r0', amount: 100000, paid_at: at(dayAgo(2)), created_at: at(dayAgo(2)), voided_at: null, reallocated_from_payment_id: null, ...extra });
+    db.re_payments.push(payment({ voided_at: at(dayAgo(1)) }));
+    let state = await run(db, () => stress.gatherStressState(ORG, NOW));
+    assert.strictEqual(stress.buildStressModel(state, { now: NOW }).get('x').evidence.signals.missed_installments.missed_count, 1, 'the voided payment covers nothing');
+    db.re_payments.push(payment({ reallocated_from_payment_id: 'orig' }));
+    state = await run(db, () => stress.gatherStressState(ORG, NOW));
+    assert.strictEqual(stress.buildStressModel(state, { now: NOW }).get('x').evidence.signals.missed_installments.missed_count, 0, 'moved credit covers it');
+    assert.strictEqual(state.paymentsBySchedule.get('x-r0'), undefined, 'and is not timing evidence');
+    assert.strictEqual(state.livePaymentsBySchedule.get('x-r0').length, 1);
+  });
+
+  // ── The fact beside every category ───────────────────────────────────────
+  await testAsync('getForCustomers: EVERY category carries days overdue and the number of unpaid installments, live — from the same definition as the dashboard', async () => {
+    const db = emptyDb();
+    db.re_payment_stress_snapshots.push(
+      snapRow('stab', TODAY, 'stable', 0), snapRow('watch', TODAY, 'watch', 1), snapRow('crit', TODAY, 'critical', 6), snapRow('thin', TODAY, 'insufficient_data', null), snapRow('clean', TODAY, 'stable', 0));
+    const plan = (cust, status = 'active', res = 'confirmed') => ({ status, re_reservations: { customer_id: cust, status: res } });
+    db.re_installment_schedule.push(
+      { id: 'a1', organization_id: ORG, due_date: dayAgo(50), amount_due: 100000, status: 'overdue', re_installment_plans: plan('stab') },
+      { id: 'a2', organization_id: ORG, due_date: dayAgo(20), amount_due: 100000, status: 'pending', re_installment_plans: plan('stab') },   // past due, the sweep has not run
+      { id: 'b1', organization_id: ORG, due_date: dayAgo(9), amount_due: 100000, status: 'overdue', re_installment_plans: plan('watch') },
+      { id: 'c1', organization_id: ORG, due_date: dayAgo(117), amount_due: 100000, status: 'overdue', re_installment_plans: plan('crit') },
+      { id: 'd1', organization_id: ORG, due_date: dayAgo(12), amount_due: 100000, status: 'overdue', re_installment_plans: plan('thin') },
+      { id: 'e1', organization_id: ORG, due_date: dayAgo(30), amount_due: 100000, status: 'pending', re_installment_plans: plan('clean') },    // covered by a part-payment total
+      { id: 'e2', organization_id: ORG, due_date: TODAY, amount_due: 100000, status: 'pending', re_installment_plans: plan('clean') },        // due today, before 18:00
+      { id: 'e3', organization_id: ORG, due_date: dayAgo(80), amount_due: 100000, status: 'overdue', re_installment_plans: plan('clean', 'superseded') },
+      { id: 'e4', organization_id: ORG, due_date: dayAgo(80), amount_due: 100000, status: 'overdue', re_installment_plans: plan('clean', 'active', 'cancelled') },
+    );
+    db.re_payments.push(
+      { id: 'q1', organization_id: ORG, schedule_id: 'e1', amount: 60000, voided_at: null }, { id: 'q2', organization_id: ORG, schedule_id: 'e1', amount: 40000, voided_at: null },
+      { id: 'q3', organization_id: ORG, schedule_id: 'a1', amount: 100000, voided_at: '2026-12-01T00:00:00Z' },   // voided: covers nothing
+    );
+    const got = await run(db, () => stress.getForCustomers(ORG, ['stab', 'watch', 'crit', 'thin', 'clean'], { now: NOW }));
+    const fact = (id) => [got.get(id).category, got.get(id).days_overdue, got.get(id).missed_installments];
+    assert.deepStrictEqual(fact('stab'), ['stable', 50, 2], 'Stable never reads as "nothing is late": the oldest, and how many');
+    assert.deepStrictEqual(fact('watch'), ['watch', 9, 1]);
+    assert.deepStrictEqual(fact('crit'), ['critical', 117, 1]);
+    assert.deepStrictEqual(fact('thin'), ['insufficient_data', 12, 1]);
+    assert.deepStrictEqual(fact('clean'), ['stable', 0, 0], 'covered in kobo, due today before 18:00, a superseded plan and a cancelled reservation are not overdue');
+  });
+
+  // ── Rule-set versions: ratings from older rules are history, not a baseline ──
+  const withVersion = (row, v) => ({ ...row, id: `${row.id}-v${v}`, evidence: { ...row.evidence, v } });
+  await testAsync('versions: on the same day the newest rule-set is shown; an older-rules row is never the baseline for a trend', async () => {
+    const db = emptyDb();
+    db.re_payment_stress_snapshots.push(
+      withVersion(snapRow('m', TODAY, 'stable', 0), 1), withVersion(snapRow('m', TODAY, 'elevated', 3), 2),      // regenerated beside the old one
+      withVersion(snapRow('m', dayAgo(9), 'critical', 5), 1),                                                    // old rules: not comparable
+      withVersion(snapRow('n', TODAY, 'elevated', 3), 2), withVersion(snapRow('n', dayAgo(9), 'watch', 1), 2),
+    );
+    const got = await run(db, () => stress.getForCustomers(ORG, ['m', 'n'], { now: NOW, withTrend: true }));
+    assert.strictEqual(got.get('m').category, 'elevated', 'the corrected rating, not the stale Stable beside it');
+    assert.strictEqual(got.get('m').trend, null, 'a change of rules is not a change in the buyer');
+    assert.strictEqual(got.get('m').previous, null);
+    assert.strictEqual(got.get('n').trend, 'worse', 'same rules on both days: a real trend');
+    const all = await run(db, () => stress.latestForOrg(ORG, { now: NOW }));
+    assert.strictEqual(all.get('m').category, 'elevated');
+  });
+
+  await testAsync('regeneration: a buyer whose snapshot today is from older rules gets the corrected one beside it — with the new index; nothing is edited, no task is filed, and a second run adds nothing', async () => {
+    const db = dbWith([{ id: 'b', spec: ELEVATED }]);
+    db.re_payment_stress_snapshots.push(withVersion(snapRow('b', TODAY, 'stable', 0), 1), withVersion(snapRow('b', dayAgo(1), 'stable', 0), 1));
+    const before = JSON.stringify(db.re_payment_stress_snapshots);
+    const noUnique = {}; // migrations/110: the index is per (day, rule-set version) — one row per version is all the fake needs to model
+    const first = await withFakeStore(db, () => quiet(() => stress.computeAndStoreForOrg(ORG, { now: NOW })), noUnique);
+    assert.strictEqual(first.inserted, 1);
+    assert.strictEqual(first.tasks_filed, 0, 'Stable→Elevated across a change of rules is not "moved up": the old rating is not a baseline');
+    assert.strictEqual(db.re_payment_stress_snapshots.length, 3);
+    assert.ok(before.length && JSON.stringify(db.re_payment_stress_snapshots.slice(0, 2)) === before, 'the old rows are exactly as they were');
+    const fresh = db.re_payment_stress_snapshots.find((r) => r.evidence.v === 2);
+    assert.strictEqual(fresh.category, 'elevated');
+    const second = await withFakeStore(db, () => quiet(() => stress.computeAndStoreForOrg(ORG, { now: NOW })), noUnique);
+    assert.strictEqual(second.inserted, 0);
+    assert.strictEqual(db.re_payment_stress_snapshots.length, 3);
+  });
+
+  await testAsync('before migration 110 the old one-per-day index refuses the corrected row: the run reports it, writes nothing and does not throw — tomorrow\'s run writes it', async () => {
+    const db = dbWith([{ id: 'b', spec: ELEVATED }]);
+    db.re_payment_stress_snapshots.push(withVersion(snapRow('b', TODAY, 'stable', 0), 1));
+    const warns = []; const realWarn = console.warn; console.warn = (m) => warns.push(String(m));
+    let res;
+    try { res = await withFakeStore(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }), UNIQUES); } finally { console.warn = realWarn; }
+    assert.strictEqual(res.inserted, 0);
+    assert.strictEqual(res.blocked_by_older_snapshot, 1);
+    assert.ok(warns.some((w) => /migrations\/110/.test(w)), warns.join('|'));
+    assert.strictEqual(db.re_payment_stress_snapshots.length, 1);
+  });
+
+  await testAsync('a buyer who really moves up across the SAME rules still gets the review task (the version gate does not switch it off)', async () => {
+    const db = dbWith([{ id: 'b', spec: ELEVATED, name: 'Task Buyer' }]);
+    db.re_payment_stress_snapshots.push(snapRow('b', dayAgo(1), 'stable', 0));   // snapRow is version 2
+    const res = await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.strictEqual(res.tasks_filed, 1);
+  });
+
+  await testAsync('categoryBefore ignores older-rules snapshots: a hardship recommendation never rests on a rating that could call an unpaid buyer Stable', async () => {
+    const db = emptyDb();
+    db.re_payment_stress_snapshots.push(withVersion(snapRow('h', dayAgo(2), 'stable', 0), 1));
+    assert.strictEqual(await run(db, () => stress.categoryBefore(ORG, 'h', TODAY)), null);
+    db.re_payment_stress_snapshots.push(withVersion(snapRow('h', dayAgo(3), 'watch', 1), 2));
+    const got = await run(db, () => stress.categoryBefore(ORG, 'h', TODAY));
+    assert.strictEqual(got.category, 'watch');
+  });
+
+  // ── Who sees it ───────────────────────────────────────────────────────────
+  await testAsync('Documentation sees no category and so no overdue fact: neither days nor a count of missed installments reaches the list or the drawer', async () => {
+    for (const path of ['/', '/aaaaaaaa-0000-4000-8000-000000000001']) {
+      const res = await http(customersRouter, path, listDb(), { role: 'documentation' });
+      assert.ok(res.status === 200 || res.status === 404, `${path} ${res.status}`);
+      const text = JSON.stringify(res.body);
+      assert.ok(!/payment_stress|days_overdue|missed_installments/.test(text), `documentation ${path}: ${text.slice(0, 200)}`);
+    }
+    for (const role of ['owner', 'sales_director', 'collections']) {
+      const res = await http(customersRouter, '/', listDb(), { role });
+      assert.ok(res.body.every((r) => !r.payment_stress || (typeof r.payment_stress.days_overdue === 'number' && typeof r.payment_stress.missed_installments === 'number')), role);
+      assert.ok(!/₦|amount|naira/i.test(JSON.stringify(res.body.map((r) => r.payment_stress))), `${role}: counts and days, never an amount`);
+    }
+  });
+
+  test('the fact carries no naira anywhere it travels: the service, the list row, the CSV cell', () => {
+    const text = codeOnly(readSrc('services/paymentStressService.js'));
+    const facts = text.slice(text.indexOf('async function overdueFactsFor'), text.indexOf('async function overdueDaysFor'));
+    assert.ok(/days_overdue/.test(facts) && /missed_installments/.test(facts));
+    const setBlock = (facts.match(/out\.set\(customerId, \{([^}]*)\}\)/) || [])[1] || '';
+    assert.ok(/days_overdue/.test(setBlock) && /missed_installments/.test(setBlock) && !/amount|kobo|naira/i.test(setBlock), 'only counts and days are returned: ' + setBlock);
+    assert.ok(/days_overdue: entry\.days_overdue \|\| 0, missed_installments: entry\.missed_installments \|\| 0/.test(readSrc('routes/customers.js')));
+  });
+
+  test('the buyers CSV and the custom report cell: "Category — N days overdue" or "Category — not overdue" for every rated category; blank only when not assessed', () => {
+    const reportsSrc = readSrc('routes/reports.js');
+    assert.ok(/return `\$\{entry\.label\} — \$\{days > 0/.test(reportsSrc));
+    assert.ok(!/if \(entry\.category !== 'insufficient_data'\) return entry\.label;/.test(reportsSrc), 'the old Insufficient-Data-only branch is gone');
+  });
+
+  // ── Migration 110, the regeneration script, the daily job ────────────────
+  test('migration 110 only replaces the unique index: the new one first, the old one after, no grant or revoke, and it checks the table is still closed', () => {
+    const sql = readSrc('../migrations/110_payment_stress_model_version.sql').replace(/--[^\n]*/g, '');
+    assert.ok(sql.indexOf('uniq_re_payment_stress_per_day_version') < sql.indexOf('drop index if exists uniq_re_payment_stress_per_day;'), 'create before drop — never a moment without uniqueness');
+    assert.ok(/coalesce\(evidence ->> 'v', '1'\)/.test(sql));
+    assert.ok(!/\bgrant\b|\brevoke\b|\bdelete\b|\bupdate\b\s+re_|truncate\s+table|alter table/i.test(sql.replace(/has_table_privilege[^;]*;/g, '').replace(/array\[[^\]]*\]/g, '')), 'no privilege or data change');
+    assert.ok(/has_table_privilege\('service_role'/.test(sql));
+    assert.ok(/insert into schema_migrations/.test(sql));
+  });
+
+  test('npm run regenerate:payment-stress refuses without the two-word confirmation (host and today\'s date) and never touches the network when refused', () => {
+    const { spawnSync } = require('child_process');
+    const script = path.join(__dirname, '..', '..', 'scripts', 'regenerate-payment-stress.js');
+    const env = { ...process.env, SUPABASE_URL: 'https://example-staging.supabase.co', SUPABASE_SERVICE_ROLE_KEY: 'x', JWT_SECRET: 'x'.repeat(40), RE_REGEN_CONFIRM: '' };
+    const none = spawnSync(process.execPath, [script], { env, encoding: 'utf8' });
+    assert.strictEqual(none.status, 1);
+    assert.ok(/RE_REGEN_CONFIRM=example-staging\.supabase\.co:\d{4}-\d{2}-\d{2}/.test(none.stderr), none.stderr);
+    const stale = spawnSync(process.execPath, [script], { env: { ...env, RE_REGEN_CONFIRM: 'example-staging.supabase.co:2020-01-01' }, encoding: 'utf8' });
+    assert.strictEqual(stale.status, 1, 'a confirmation from another day does not count');
+    assert.ok(JSON.parse(nodeFs.readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8')).scripts['regenerate:payment-stress']);
+    const src = codeOnly(nodeFs.readFileSync(script, 'utf8'));
+    assert.ok(!/\.(update|delete|upsert)\(/.test(src), 'it only runs the normal assessment: no edit, no delete');
   });
 
   section('Payment Stress — erasure');
@@ -10929,6 +11872,7 @@ async function runPaymentStressTests() {
   await runSmallFixesBatchTests();
   await runLagosMoneyFollowUpTests();
   await runPaymentStressTests();
+  await runCorsFrontendTests();
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

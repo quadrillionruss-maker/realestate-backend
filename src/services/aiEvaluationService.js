@@ -94,7 +94,7 @@ async function clearEvalWorkspace() {
 // once: two active projects with a clear leader in this month's collections
 // (Eval Gardens Phase 1 > Eval Heights), a decline from last month (Eval
 // Buyer Charlie's larger payment fell in the prior month), one buyer who is
-// both overdue and the highest default risk (Eval Buyer Bravo), and one
+// both overdue and at Elevated payment stress (Eval Buyer Bravo), and one
 // archived project with a pre-written institutional-memory summary (Eval
 // Riverside). See tests/ai-evaluation/cases.js's own header for how each
 // question maps back to these rows.
@@ -140,10 +140,7 @@ async function seedEvalWorkspace() {
 
   await must(supabaseRaw.from('re_reservations').insert([
     { id: ids.resAlpha, organization_id: EVAL_ORG_ID, unit_id: ids.unitA1, customer_id: ids.customerAlpha, status: 'reserved' },
-    // default_risk_score set directly (>HIGH_RISK_THRESHOLD=70) rather than
-    // computed from history — defaultRiskService.topDefaultRisks reads this
-    // stored column, it does not recompute it live.
-    { id: ids.resBravo, organization_id: EVAL_ORG_ID, unit_id: ids.unitB1, customer_id: ids.customerBravo, status: 'reserved', default_risk_score: 85 },
+    { id: ids.resBravo, organization_id: EVAL_ORG_ID, unit_id: ids.unitB1, customer_id: ids.customerBravo, status: 'reserved' },
     { id: ids.resCharlie, organization_id: EVAL_ORG_ID, unit_id: ids.unitA2, customer_id: ids.customerCharlie, status: 'reserved' },
   ]));
 
@@ -167,6 +164,15 @@ async function seedEvalWorkspace() {
     // Last month: 4.0m, comfortably above this month's 2.5m total — a real decline to explain.
     { organization_id: EVAL_ORG_ID, schedule_id: ids.schedCharlie, amount: 4_000_000, method: 'bank_transfer', paid_at: `${lastMonthPayDate}T10:00:00Z` },
   ]));
+
+  // Bravo's Payment Stress category, written directly (as the 07:00 job would have):
+  // Elevated, from today. The assistant's "buyers needing attention" reads this
+  // snapshot; it does not recompute it live. The snapshots go with the buyers
+  // (ON DELETE CASCADE) when the workspace is cleared.
+  await must(supabaseRaw.from('re_payment_stress_snapshots').insert([{
+    organization_id: EVAL_ORG_ID, customer_id: ids.customerBravo, generated_on: today,
+    category: 'elevated', points: 3, evidence: { v: 2, signals: {} },
+  }]));
 
   await must(supabaseRaw.from('re_project_summaries').insert([{
     organization_id: EVAL_ORG_ID,

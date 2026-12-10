@@ -203,30 +203,6 @@ async function recompute(orgId, reservationId) {
   }
 }
 
-// The morning brief's "Likely to default this month" — the three live
-// reservations (not cancelled, not completed) with the highest STORED
-// score, computed fresh at every payment rather than recomputed live for
-// every reservation in the org on every brief run.
-async function topDefaultRisks(orgId, limit = 3) {
-  const { data, error } = await supabaseAdmin
-    .from('re_reservations')
-    .select('id, default_risk_score, re_customers(id, full_name), re_units(unit_number, re_projects(name))')
-    .eq('organization_id', orgId)
-    .in('status', ['reserved', 'confirmed'])
-    .gt('default_risk_score', HIGH_RISK_THRESHOLD)
-    .order('default_risk_score', { ascending: false })
-    .limit(limit);
-  if (error) throw error;
-  return (data || []).map((r) => ({
-    reservation_id: r.id,
-    customer_id: r.re_customers?.id || null,
-    customer_name: r.re_customers?.full_name || 'Unknown buyer',
-    unit_number: r.re_units?.unit_number || null,
-    project: r.re_units?.re_projects?.name || null,
-    default_risk_score: r.default_risk_score,
-  }));
-}
-
 module.exports = {
-  WEIGHTS, HIGH_RISK_THRESHOLD, computeFromHistory, computeBreakdown, recompute, topDefaultRisks,
+  WEIGHTS, HIGH_RISK_THRESHOLD, computeFromHistory, computeBreakdown, recompute,
 };

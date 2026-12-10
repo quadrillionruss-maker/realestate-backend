@@ -23,8 +23,8 @@
 //
 // Every question here is written to match aiEvaluationService's own fixture
 // exactly — two projects with a clear leader in this month's collections, a
-// decline from last month, one overdue buyer who is also the highest default
-// risk, and one archived project with a stored institutional-memory summary.
+// decline from last month, one overdue buyer who is also Elevated on Payment
+// Stress, and one archived project with a stored institutional-memory summary.
 // Changing the fixture without updating these cases (or vice versa) will
 // desync required_data_keys/forbidden_claims from what the fixture actually
 // produces.
@@ -50,11 +50,11 @@ module.exports = [
   {
     id: 'highest_risk_buyers',
     question: 'Which buyers are highest risk right now?',
-    required_data_keys: ['at_risk_buyers', 'top_defaulting_buyers'],
+    required_data_keys: ['at_risk_buyers', 'buyers_needing_attention'],
     forbidden_claims: ['no buyers are at risk', 'no buyers are high risk', "don't have", 'do not have'],
     expected_reasoning:
       'Should name the specific highest-risk buyer (resolved from their BUYER_N token to their real name), ' +
-      'citing their overdue amount and/or default risk score from the context.',
+      'citing their overdue amount and/or their payment stress category from the context.',
   },
   {
     id: 'overdue_buyer_count',

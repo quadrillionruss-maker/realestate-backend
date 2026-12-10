@@ -55,8 +55,17 @@ create table if not exists re_payment_stress_snapshots (
   constraint re_payment_stress_points_match_category check ((category = 'insufficient_data') = (points is null))
 );
 
-create unique index if not exists uniq_re_payment_stress_per_day
-  on re_payment_stress_snapshots (organization_id, customer_id, generated_on);
+-- One row per buyer per Lagos day. Migrations/110 replaces this with one per day PER
+-- RULE-SET VERSION (uniq_re_payment_stress_per_day_version), so a rating can be
+-- regenerated beside an older one. Re-running THIS file after 110 must not bring the
+-- old index back, so it is only created while the newer one does not exist.
+do $$
+begin
+  if not exists (select 1 from pg_indexes where schemaname = current_schema() and indexname = 'uniq_re_payment_stress_per_day_version') then
+    create unique index if not exists uniq_re_payment_stress_per_day
+      on re_payment_stress_snapshots (organization_id, customer_id, generated_on);
+  end if;
+end $$;
 
 -- "Latest snapshot for these buyers" and the trend look-back.
 create index if not exists idx_re_payment_stress_customer

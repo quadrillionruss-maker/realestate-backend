@@ -139,7 +139,7 @@ async function updateCustomerSentiment(orgId, customerId, text) {
 }
 
 // The morning brief's "flagged as at-risk based on recent messages" list —
-// mirrors defaultRiskService.topDefaultRisks' own shape (a small,
+// mirrors paymentStressService.buyersNeedingAttention's own shape (a small,
 // deterministic, code-computed list attached to the brief payload rather
 // than something asked of the model — see aiBrief.js's own comment on that
 // architecture choice).

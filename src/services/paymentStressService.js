@@ -16,13 +16,25 @@
 // numbers appear only as evidence lines under the category (see
 // routes/customers.js), never as a separate rating beside it.
 //
-// ── THE SIX SIGNALS ────────────────────────────────────────────────────────
+// ── THE SEVEN SIGNALS ──────────────────────────────────────────────────────
+//   missed_installments installments past due that still owe money (a FACT)
 //   delays              days-late rising across the last installments
 //   partial_payments    installments paid in part or in pieces
 //   consistency         on-time share, recent three against the three before
 //   broken_promises     promises to pay that were broken, last 180 days
 //   communication_gaps  logged contact attempts with no reply
 //   restructuring       restructures and hardship requests, last 12 months
+//
+// ── MISSED INSTALLMENTS ARE FACTS, NOT TRENDS ──────────────────────────────
+// The other six read a pattern and need history to see one. This one reads what is
+// owed right now, through overdueService.summarizeOverdue — the same count and age
+// the dashboard's Overdue figures use, with reallocated credit counted as paid.
+// So: (1) a buyer with any missed installment can never read Stable; (2) such a
+// buyer is never Insufficient Data — "not enough history to see a trend" must not
+// hide a payment that was due and did not arrive; (3) it carries a category floor
+// (config MISSED) because one signal's points alone cannot carry a buyer who has
+// stopped paying; (4) "N days overdue" is shown beside every category, always from
+// the same definition.
 //
 // ── WHAT COUNTS AS EVIDENCE ────────────────────────────────────────────────
 // * "Past due" is overdueService.isPastDue and nothing else. This file has no
@@ -53,7 +65,9 @@
 
 const { supabaseAdmin } = require('../middleware/orgContext');
 const cfg = require('../config/paymentStress');
-const { lagosToday, isPastDue } = require('./overdueService');
+const {
+  lagosToday, isPastDue, isLiveReceivable, summarizeOverdue, summarizeOverdueBy, overdueThroughDate,
+} = require('./overdueService');
 const { lagosDateOf, addDays, lagosDayStartInstant } = require('../utils/lagosTime');
 const { toKobo } = require('../utils/money');
 const decisionLedger = require('./decisionLedgerService');
@@ -211,6 +225,36 @@ function signalRestructuring(buyer, hardship, today) {
   return { signal: { state, events, window_days: cfg.RESTRUCTURING.window_days }, restructuredOn };
 }
 
+// The overdue summary for one buyer: every non-waived installment of their ACTIVE
+// plans on live (not cancelled) reservations, against every LIVE payment — a
+// reallocation row included, because it is credit that really was applied to that
+// installment (the timing signals leave it out; this is about money owed).
+function overdueSummaryFor(buyer, livePaymentsBySchedule, now) {
+  const rows = [];
+  const payments = [];
+  for (const reservation of asArray(buyer.reservations)) {
+    for (const plan of asArray(reservation.plans)) {
+      if (!isLiveReceivable(plan.status || 'active', reservation.status)) continue;
+      for (const row of asArray(plan.schedule)) {
+        rows.push(row);
+        for (const p of asArray(livePaymentsBySchedule.get(row.id))) payments.push({ schedule_id: row.id, amount: p.amount });
+      }
+    }
+  }
+  return summarizeOverdue(rows, payments, { now });
+}
+
+function signalMissed(summary) {
+  const count = summary.count;
+  const oldest = summary.rows.reduce((max, r) => Math.max(max, r.age_days), 0);
+  const m = cfg.MISSED;
+  let state = 'clear';
+  if (count >= m.strong_count || oldest > m.strong_days) state = 'strong';
+  else if (count >= m.present_count) state = 'present';
+  const floorElevated = count >= m.elevated_floor_count || (count > 0 && oldest >= m.elevated_floor_days);
+  return { state, missed_count: count, oldest_days_overdue: oldest, floor: floorElevated ? 'elevated' : null };
+}
+
 function categoryFor(points) {
   if (points >= cfg.CATEGORY_MIN_POINTS.critical) return 'critical';
   if (points >= cfg.CATEGORY_MIN_POINTS.elevated) return 'elevated';
@@ -228,7 +272,10 @@ function assessBuyer(buyer, state, ctx) {
   const timed = resolved.filter((r) => r.timed);
   const restructuring = signalRestructuring(buyer, state.hardshipByCustomer.get(buyer.id), today);
 
+  const missed = signalMissed(overdueSummaryFor(buyer, state.livePaymentsBySchedule || state.paymentsBySchedule, now));
+
   const signals = {
+    missed_installments: missed,
     delays: signalDelays(timed),
     partial_payments: signalPartial(timed),
     consistency: signalConsistency(timed),
@@ -236,9 +283,15 @@ function assessBuyer(buyer, state, ctx) {
     communication_gaps: signalCommunication(state.activitiesByCustomer.get(buyer.id), state.messagesByCustomer.get(buyer.id), today),
     restructuring: restructuring.signal,
   };
-  const points = Object.values(signals).reduce((sum, s) => sum + (cfg.POINTS[s.state] || 0), 0);
-  const known = Object.values(signals).filter((s) => s.state !== 'unknown').length;
-  const sufficient = timed.length >= cfg.MIN_TIMED_INSTALLMENTS && known >= cfg.MIN_KNOWN_SIGNALS;
+  const raw = Object.values(signals).reduce((sum, s) => sum + (cfg.POINTS[s.state] || 0), 0);
+  // The floor lifts the points to the category's own minimum, so points and category
+  // never disagree anywhere they are read (sorting, the brief, the ledger).
+  const points = missed.floor ? Math.max(raw, cfg.CATEGORY_MIN_POINTS[missed.floor]) : raw;
+  // The six trend signals decide whether there is enough HISTORY. A missed
+  // installment is not history, so it neither counts toward that floor nor is
+  // blocked by it.
+  const known = Object.entries(signals).filter(([name, s]) => name !== 'missed_installments' && s.state !== 'unknown').length;
+  const sufficient = missed.state !== 'clear' || (timed.length >= cfg.MIN_TIMED_INSTALLMENTS && known >= cfg.MIN_KNOWN_SIGNALS);
 
   return {
     customer_id: buyer.id,
@@ -248,12 +301,13 @@ function assessBuyer(buyer, state, ctx) {
     points: sufficient ? points : null,
     // Counts and days only: no names, no naira.
     evidence: {
-      v: 1,
+      v: cfg.MODEL_VERSION,
       timed_installments: timed.length,
       resolved_installments: resolved.length,
       untimed_installments: resolved.length - timed.length,
       known_signals: known,
       points: sufficient ? points : null,
+      floor: missed.floor,
       signals,
       restructured_on: restructuring.restructuredOn,
     },
@@ -277,6 +331,7 @@ function describeEvidence(evidence) {
   const lines = [];
   const add = (sig, text) => { if (sig && (sig.state === 'present' || sig.state === 'strong')) lines.push({ strong: sig.state === 'strong', text }); };
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  add(s.missed_installments, `${plural(s.missed_installments && s.missed_installments.missed_count, 'installment')} unpaid past due, the oldest ${s.missed_installments && s.missed_installments.oldest_days_overdue} ${s.missed_installments && s.missed_installments.oldest_days_overdue === 1 ? 'day' : 'days'} overdue`);
   add(s.delays, `paid later each time across the last ${s.delays && s.delays.rising_run} installments (latest ${s.delays && s.delays.latest_days_late} days late)`);
   add(s.broken_promises, `${plural(s.broken_promises && s.broken_promises.broken_count, 'promise')} to pay broken in the last ${s.broken_promises && s.broken_promises.window_days} days`);
   add(s.partial_payments, `${plural(s.partial_payments && s.partial_payments.partial_count, 'installment')} paid in part, of the last ${s.partial_payments && s.partial_payments.of_last}`);
@@ -351,17 +406,22 @@ async function gatherStressState(orgId, now = new Date()) {
     .filter((p) => (p.status || 'active') === 'active').flatMap((p) => p.schedule.map((s) => s.id))));
 
   const paymentsBySchedule = new Map();
+  const livePaymentsBySchedule = new Map();
   for (const ids of chunk(scheduleIds, SELECT_CHUNK)) {
     const rows = await pagedSelect(() => supabaseAdmin
       .from('re_payments')
-      .select('id, schedule_id, amount, paid_at, created_at')
+      .select('id, schedule_id, amount, paid_at, created_at, reallocated_from_payment_id')
       .eq('organization_id', orgId)
       .in('schedule_id', ids)
       .is('voided_at', null)
-      // A reallocation row is credit MOVED, stamped with whenever staff did it.
-      .is('reallocated_from_payment_id', null)
       .order('id', { ascending: true }));
-    for (const [k, list] of groupBy(rows, 'schedule_id')) paymentsBySchedule.set(k, list);
+    for (const [k, list] of groupBy(rows, 'schedule_id')) {
+      livePaymentsBySchedule.set(k, list);
+      // TIMING evidence leaves a reallocation row out: it is credit MOVED, stamped
+      // with whenever staff did it. MONEY owed (the missed signal) keeps it in.
+      const timing = list.filter((p) => !p.reallocated_from_payment_id);
+      if (timing.length) paymentsBySchedule.set(k, timing);
+    }
   }
 
   const promisesByCustomer = new Map();
@@ -393,14 +453,19 @@ async function gatherStressState(orgId, now = new Date()) {
     for (const [k, v] of groupBy(hardship, 'customer_id')) hardshipByCustomer.set(k, v);
   }
 
-  return { today, buyers: open, paymentsBySchedule, promisesByCustomer, activitiesByCustomer, messagesByCustomer, hardshipByCustomer };
+  return { today, buyers: open, paymentsBySchedule, livePaymentsBySchedule, promisesByCustomer, activitiesByCustomer, messagesByCustomer, hardshipByCustomer };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SNAPSHOTS
 // ═══════════════════════════════════════════════════════════════════════════
 
-const sortedTrim = (rows) => rows.slice().sort((a, b) => String(b.generated_on).localeCompare(String(a.generated_on)));
+// Which rule-set wrote a row (evidence.v; rows from before the field are version 1).
+const rowVersion = (row) => Number(row && row.evidence && row.evidence.v) || 1;
+// Newest day first; on the same day the newest rule-set first (a regenerated row
+// sits beside the one it replaces — see config MODEL_VERSION).
+const sortedTrim = (rows) => rows.slice().sort((a, b) =>
+  String(b.generated_on).localeCompare(String(a.generated_on)) || rowVersion(b) - rowVersion(a));
 
 function taskTitle(category, name) {
   return `${TASK_PREFIX} — ${cfg.CATEGORY_LABELS[category]}: ${name}`;
@@ -442,18 +507,22 @@ async function computeAndStoreForOrg(orgId, { now = new Date() } = {}) {
   const model = buildStressModel(state, { now });
   const today = state.today;
   const ids = [...model.keys()];
-  const result = { assessed: model.size, inserted: 0, tasks_filed: 0, by_category: {} };
+  const result = { assessed: model.size, inserted: 0, tasks_filed: 0, by_category: {}, blocked_by_older_snapshot: 0 };
   if (!ids.length) return result;
 
   // What is already on file for today (a re-run) and what each buyer was before today.
+  // Only rows written by THIS rule-set count for both: a snapshot from older rules is
+  // not "already done today" (it gets regenerated beside it) and is not a baseline
+  // (a change of rules is not a change in the buyer, so it files no "moved up" task).
   const existingToday = new Set();
   const previous = new Map();
   for (const part of chunk(ids, SELECT_CHUNK)) {
     const rows = await pagedSelect(() => supabaseAdmin.from('re_payment_stress_snapshots')
-      .select('customer_id, generated_on, category')
+      .select('customer_id, generated_on, category, evidence')
       .eq('organization_id', orgId).in('customer_id', part)
       .gte('generated_on', addDays(today, -cfg.PREVIOUS_LOOKBACK_DAYS)).order('id', { ascending: true }));
     for (const row of sortedTrim(rows)) {
+      if (rowVersion(row) < cfg.MODEL_VERSION) continue;
       if (row.generated_on === today) existingToday.add(row.customer_id);
       else if (!previous.has(row.customer_id)) previous.set(row.customer_id, row.category);
     }
@@ -474,6 +543,14 @@ async function computeAndStoreForOrg(orgId, { now = new Date() } = {}) {
       if (!one.error) written.push(row);
       else if (one.error.code !== '23505') throw one.error;
     }
+  }
+  // A unique violation on a buyer with no current-version row today is not a race:
+  // it is today's OLDER-rules snapshot, which only migrations/110 lets a new one sit
+  // beside. Say so once, rather than leaving a stale rating for a day with no word.
+  const writtenIds = new Set(written.map((r) => r.customer_id));
+  result.blocked_by_older_snapshot = toInsert.filter((r) => !writtenIds.has(r.customer_id)).length;
+  if (result.blocked_by_older_snapshot) {
+    console.warn(`[payment-stress] ${result.blocked_by_older_snapshot} buyer(s) keep today's snapshot from older rules until tomorrow's run — apply migrations/110 to regenerate it today`);
   }
   result.inserted = written.length;
   for (const row of written) result.by_category[row.category] = (result.by_category[row.category] || 0) + 1;
@@ -499,31 +576,55 @@ async function computeAndStoreForOrg(orgId, { now = new Date() } = {}) {
 // READS
 // ═══════════════════════════════════════════════════════════════════════════
 
-// The Lagos-day days-overdue fact, the same one At Risk shows: the age of the
-// OLDEST installment the sweep has marked overdue. 0 means nothing is overdue.
-async function overdueDaysFor(orgId, customerIds, now = new Date()) {
-  const today = lagosToday(now);
-  const out = new Map(customerIds.map((id) => [id, 0]));
+// The overdue FACT shown beside every category: how many installments are past due
+// and unpaid, and the age in Lagos days of the oldest. Counts and days only, never
+// a naira figure. It is overdueService.summarizeOverdue — the same definition the
+// dashboard's Overdue figures use (the 18:00 cutoff, part-payments subtracted,
+// voided payments out, reallocated credit in) — read LIVE, so it is today's fact
+// even when the snapshot beside it is a day or two old.
+// Map(customerId → { days_overdue, missed_installments }); 0 and 0 means nothing is overdue.
+async function overdueFactsFor(orgId, customerIds, now = new Date()) {
+  const through = overdueThroughDate(now);
+  const out = new Map(customerIds.map((id) => [id, { days_overdue: 0, missed_installments: 0 }]));
   for (const ids of chunk(customerIds, SELECT_CHUNK)) {
     const rows = await pagedSelect(() => supabaseAdmin
       .from('re_installment_schedule')
-      .select('id, due_date, re_installment_plans!inner(status, re_reservations!inner(customer_id, status))')
+      .select('id, due_date, amount_due, status, re_installment_plans!inner(status, re_reservations!inner(customer_id, status))')
       .eq('organization_id', orgId)
-      .eq('status', 'overdue')
+      .in('status', ['pending', 'overdue'])
+      .lte('due_date', through)
       .eq('re_installment_plans.status', 'active')
       .in('re_installment_plans.re_reservations.customer_id', ids)
       .order('id', { ascending: true }));
-    for (const row of rows) {
-      const reservation = row.re_installment_plans && row.re_installment_plans.re_reservations;
-      if (!reservation || reservation.status === 'cancelled') continue;
-      const days = Math.max(0, daysBetweenDates(today, String(row.due_date).slice(0, 10)));
-      if (days > (out.get(reservation.customer_id) || 0)) out.set(reservation.customer_id, days);
+    const live = rows.filter((r) => {
+      const reservation = r.re_installment_plans && r.re_installment_plans.re_reservations;
+      return reservation && isLiveReceivable(r.re_installment_plans.status, reservation.status);
+    });
+    const payments = [];
+    for (const part of chunk(live.map((r) => r.id), SELECT_CHUNK)) {
+      payments.push(...await pagedSelect(() => supabaseAdmin.from('re_payments')
+        .select('id, schedule_id, amount')
+        .eq('organization_id', orgId).in('schedule_id', part).is('voided_at', null)
+        .order('id', { ascending: true })));
+    }
+    const byBuyer = summarizeOverdueBy(live, payments, (r) => r.re_installment_plans.re_reservations.customer_id, { now });
+    for (const [customerId, summary] of byBuyer) {
+      out.set(customerId, {
+        days_overdue: summary.rows.reduce((max, r) => Math.max(max, r.age_days), 0),
+        missed_installments: summary.count,
+      });
     }
   }
   return out;
 }
 
-// Map(customerId → { category, label, as_of, points, evidence, trend, previous, days_overdue })
+// Kept for callers that only want the days.
+async function overdueDaysFor(orgId, customerIds, now = new Date()) {
+  const facts = await overdueFactsFor(orgId, customerIds, now);
+  return new Map([...facts].map(([id, f]) => [id, f.days_overdue]));
+}
+
+// Map(customerId → { category, label, as_of, points, evidence, trend, previous, days_overdue, missed_installments })
 // for the buyers who have a FRESH snapshot. Anyone else is simply absent
 // ("not assessed yet"). `withTrend` loads the earlier snapshots too.
 async function getForCustomers(orgId, customerIds, { now = new Date(), withTrend = false } = {}) {
@@ -546,9 +647,10 @@ async function getForCustomers(orgId, customerIds, { now = new Date(), withTrend
         points: latest.points, evidence: latest.evidence, trend: null, previous: null,
       };
       if (withTrend) {
-        // An earlier snapshot at least TREND_MIN_DAYS_APART before this one, or no trend at all.
+        // An earlier snapshot at least TREND_MIN_DAYS_APART before this one, written by
+        // the same rules, or no trend at all.
         const baselineCeiling = addDays(latest.generated_on, -cfg.TREND_MIN_DAYS_APART);
-        const base = ordered.find((r) => r.generated_on <= baselineCeiling);
+        const base = ordered.find((r) => r.generated_on <= baselineCeiling && rowVersion(r) === rowVersion(latest));
         if (base) {
           entry.previous = { category: base.category, label: cfg.CATEGORY_LABELS[base.category], as_of: base.generated_on };
           if (base.category !== 'insufficient_data' && latest.category !== 'insufficient_data') {
@@ -561,19 +663,25 @@ async function getForCustomers(orgId, customerIds, { now = new Date(), withTrend
     }
   }
 
-  // Insufficient Data never stands alone: it always carries the overdue fact.
-  const needDays = [...result.entries()].filter(([, e]) => e.category === 'insufficient_data').map(([id]) => id);
-  if (needDays.length) {
-    const days = await overdueDaysFor(orgId, needDays, now);
-    for (const id of needDays) result.get(id).days_overdue = days.get(id) || 0;
+  // Every category carries the overdue fact, so "Stable" is never read as "nothing
+  // is late" and "Insufficient data" is never read as "this buyer is fine".
+  if (result.size) {
+    const facts = await overdueFactsFor(orgId, [...result.keys()], now);
+    for (const [id, entry] of result) {
+      const f = facts.get(id) || { days_overdue: 0, missed_installments: 0 };
+      entry.days_overdue = f.days_overdue;
+      entry.missed_installments = f.missed_installments;
+    }
   }
   return result;
 }
 
-// Elevated and Critical buyers, worst first — the Command Center brief and the
-// forecast card ("Buyers needing attention"). Names are resolved here, after the
-// category, and are never sent to a model.
-async function buyersNeedingAttention(orgId, { limit = 5, now = new Date() } = {}) {
+// The latest FRESH snapshot of every assessed buyer in a workspace:
+// Map(customerId → { customer_id, generated_on, category, points, evidence }).
+// Every workspace-wide read below (the brief and forecast card, the assistant's
+// context, Developer DNA, campaign audiences, the custom report) goes through this
+// one function, so "who is Elevated right now" has one answer.
+async function latestForOrg(orgId, { now = new Date() } = {}) {
   const today = lagosToday(now);
   const rows = await pagedSelect(() => supabaseAdmin.from('re_payment_stress_snapshots')
     .select('customer_id, generated_on, category, points, evidence')
@@ -581,6 +689,51 @@ async function buyersNeedingAttention(orgId, { limit = 5, now = new Date() } = {
     .order('id', { ascending: true }));
   const latest = new Map();
   for (const row of sortedTrim(rows)) if (!latest.has(row.customer_id)) latest.set(row.customer_id, row);
+  return latest;
+}
+
+// How many assessed buyers sit in each category — the assistant's context and
+// Developer DNA read this. Counts only.
+async function categoryDistribution(orgId, { now = new Date() } = {}) {
+  const counts = Object.fromEntries(cfg.CATEGORIES.map((c) => [c, 0]));
+  for (const row of (await latestForOrg(orgId, { now })).values()) counts[row.category] += 1;
+  return counts;
+}
+
+// The share of RATED buyers (Stable, Watch, Elevated, Critical — Insufficient Data
+// is not on the scale) who are Elevated or Critical. Null below the data floor:
+// a handful of buyers is never shown as a percentage.
+async function elevatedShare(orgId, { now = new Date() } = {}) {
+  const counts = await categoryDistribution(orgId, { now });
+  const rated = counts.stable + counts.watch + counts.elevated + counts.critical;
+  if (rated < cfg.DNA_MIN_RATED_BUYERS) return { rated, share: null };
+  return { rated, share: Math.round(((counts.elevated + counts.critical) / rated) * 10000) / 10000 };
+}
+
+// The category a buyer had BEFORE a given Lagos day: the latest snapshot dated
+// earlier than `beforeDay`, no more than PREVIOUS_LOOKBACK_DAYS before it. The
+// hardship recommendation reads this, not today's: the restructuring signal counts
+// a hardship request, so a snapshot taken after the buyer asked would be partly
+// made of the request being recommended on. Null when there is none.
+async function categoryBefore(orgId, customerId, beforeDay) {
+  const { data, error } = await supabaseAdmin.from('re_payment_stress_snapshots')
+    .select('generated_on, category, evidence')
+    .eq('organization_id', orgId).eq('customer_id', customerId)
+    .lt('generated_on', beforeDay).gte('generated_on', addDays(beforeDay, -cfg.PREVIOUS_LOOKBACK_DAYS))
+    .order('generated_on', { ascending: false });
+  if (error) throw error;
+  // Older-rules snapshots are not used: before the missed-installments signal a buyer
+  // with unpaid installments could read Stable, and a hardship recommendation must not
+  // rest on that.
+  const row = sortedTrim(data || []).find((r) => rowVersion(r) >= cfg.MODEL_VERSION);
+  return row ? { category: row.category, label: cfg.CATEGORY_LABELS[row.category], as_of: row.generated_on } : null;
+}
+
+// Elevated and Critical buyers, worst first — the Command Center brief and the
+// forecast card ("Buyers needing attention"). Names are resolved here, after the
+// category, and are never sent to a model.
+async function buyersNeedingAttention(orgId, { limit = 5, now = new Date() } = {}) {
+  const latest = await latestForOrg(orgId, { now });
   const flagged = [...latest.values()]
     .filter((r) => r.category === 'elevated' || r.category === 'critical')
     .sort((a, b) => cfg.CATEGORY_RANK[b.category] - cfg.CATEGORY_RANK[a.category] || (b.points || 0) - (a.points || 0))
@@ -606,6 +759,31 @@ async function buyersNeedingAttention(orgId, { limit = 5, now = new Date() } = {
     category_label: cfg.CATEGORY_LABELS[r.category],
     reasons: describeEvidence(r.evidence).slice(0, 2),
   }));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PRUNING (migrations/108)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// The one sanctioned removal of old snapshots: daily rows for 90 Lagos days, then
+// one per buyer per week up to 24 months, then none. The policy lives in the SQL
+// function (a caller cannot widen it); this passes only today's Lagos date, which
+// the function checks against its own clock. Platform-wide, so called once per
+// run of the 07:00 job, not per workspace. Returns counts; never throws — a
+// database that has not run 108 yet is "skipped", not an error, so a deploy
+// ahead of the migration does not break the morning job.
+async function pruneSnapshots({ now = new Date() } = {}) {
+  try {
+    const { data, error } = await supabaseAdmin.rpc('re_prune_payment_stress_snapshots', { p_today: lagosToday(now) });
+    if (error) {
+      if (error.code === 'PGRST202' || error.code === '42883') return { skipped: true, reason: 'migration 108 not applied', expired: 0, thinned: 0 };
+      throw error;
+    }
+    return { skipped: false, expired: Number(data && data.expired) || 0, thinned: Number(data && data.thinned) || 0 };
+  } catch (err) {
+    console.warn('[payment-stress] could not prune snapshots:', err.message);
+    return { skipped: true, reason: 'failed', expired: 0, thinned: 0 };
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -653,7 +831,9 @@ module.exports = {
   buildStressModel, assessBuyer, evaluateInstallments, isPromptlyRecorded, categoryFor, describeEvidence,
   signalDelays, signalPartial, signalConsistency, signalPromises, signalCommunication, signalRestructuring,
   // io
-  gatherStressState, computeAndStoreForOrg, getForCustomers, buyersNeedingAttention, overdueDaysFor,
+  gatherStressState, computeAndStoreForOrg, getForCustomers, buyersNeedingAttention, overdueDaysFor, overdueFactsFor,
+  signalMissed, overdueSummaryFor,
+  latestForOrg, categoryDistribution, elevatedShare, categoryBefore, pruneSnapshots,
   recordTaskDecision, isStressTask,
   TASK_PREFIX, taskTitle,
   CATEGORIES: cfg.CATEGORIES, CATEGORY_LABELS: cfg.CATEGORY_LABELS, CATEGORY_RANK: cfg.CATEGORY_RANK,

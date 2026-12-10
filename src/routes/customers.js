@@ -133,12 +133,13 @@ router.get('/', requirePermission('customers.read'), async (req, res, next) => {
     const { data, error } = await query;
     if (error) throw error;
 
-    // SECTION 3 — credit_score is a judgment built from payment behaviour,
-    // the same category of fact as an amount. Documentation, who "must
-    // never see what a buyer paid", does not see this either.
-    const rows = can(req, 'financial.view')
-      ? data
-      : (data || []).map((c) => ({ ...c, credit_score: null }));
+    // The stored 0-100 credit score is NOT returned to staff, whatever their role:
+    // the one rating a buyer carries on screen is the Payment Stress category
+    // (attached below), and a second number in the response is a second rating a
+    // person could read off the network tab and compare. The score is still
+    // computed and stored — the forecast, financing eligibility and outcome
+    // tracking read it — it just is not part of what staff are sent.
+    const rows = (data || []).map(({ credit_score: _score, ...rest }) => rest);
 
     // The one Payment Stress category per buyer, for the rows this caller was
     // already allowed to see (the own-buyers filter above has run).
@@ -265,7 +266,9 @@ router.get('/:id', requirePermission('customers.read'), async (req, res, next) =
     // which has no payments.read, gets no payment annotations whatsoever.
     if (can(req, 'payments.read')) await attachReviewFlags(req.orgId, data);
 
-    // Payment Stress: the category, why, and the older scores as evidence under it.
+    // Payment Stress: the category, why, and the counts behind it. The stored
+    // credit score is not sent (see the list above).
+    delete data.credit_score;
     if (can(req, 'paymentStress.read')) await attachStressToDetail(req.orgId, data);
 
     // FEATURE — hardship request count on the buyer drawer, owner/director
@@ -324,12 +327,13 @@ router.get('/:id/decisions', requirePermission('customers.read'), async (req, re
 // single-customer response, never the list (re_customers itself carries no
 // amount of its own).
 // ── Payment Stress ──────────────────────────────────────────────────────────
-// What a LIST row carries: the category and, for Insufficient Data, the overdue
-// fact that always travels with it. Never the evidence. Never throws: a failure
-// here must not blank the buyers screen.
+// What a LIST row carries: the category and the overdue fact that travels with
+// EVERY category (days since the oldest unpaid past-due installment, and how many
+// are unpaid — counts and days, never an amount). Never the evidence. Never
+// throws: a failure here must not blank the buyers screen.
 const slimStress = (entry) => (entry ? {
   category: entry.category, label: entry.label, as_of: entry.as_of,
-  ...(entry.category === 'insufficient_data' ? { days_overdue: entry.days_overdue || 0 } : {}),
+  days_overdue: entry.days_overdue || 0, missed_installments: entry.missed_installments || 0,
 } : null);
 
 async function attachStressToList(orgId, rows) {
@@ -342,23 +346,18 @@ async function attachStressToList(orgId, rows) {
   }
 }
 
-// The drawer: the same category with its trend, the counts behind it in words, and
-// the existing scores as INPUTS under it (the Buyers list no longer shows them as
-// a rating of their own).
+// The drawer: the same category with its trend and the counts behind it in words.
+// It carries no other rating: the credit score and the default-risk score are not
+// inputs to the category (paymentStressService's header), and showing them under it
+// put a second, differently-scaled judgment of the same buyer on the same screen.
 async function attachStressToDetail(orgId, customer) {
   try {
     const found = await paymentStress.getForCustomers(orgId, [customer.id], { withTrend: true });
     const entry = found.get(customer.id);
     if (!entry) { customer.payment_stress = null; return; }
-    const { data: reservations } = await supabaseAdmin
-      .from('re_reservations').select('default_risk_score')
-      .eq('organization_id', orgId).eq('customer_id', customer.id)
-      .in('status', ['reserved', 'confirmed']);
-    const risks = (reservations || []).map((r) => r.default_risk_score).filter((n) => n != null);
     const evidence = entry.evidence || {};
     customer.payment_stress = {
       ...slimStress(entry),
-      days_overdue: entry.days_overdue,
       points: entry.points,
       trend: entry.trend,
       previous: entry.previous,
@@ -367,11 +366,8 @@ async function attachStressToDetail(orgId, customer) {
       timed_installments: evidence.timed_installments ?? null,
       untimed_installments: evidence.untimed_installments ?? null,
       restructured_on: evidence.restructured_on || null,
-      inputs: {
-        credit_score: customer.credit_score == null ? null : customer.credit_score,
-        default_risk_score: risks.length ? Math.max(...risks) : null,
-        pattern: customer.behavioral_fingerprint_summary || null,
-      },
+      // A sentence about when and how this buyer tends to pay (not a rating).
+      pattern: customer.behavioral_fingerprint_summary || null,
     };
   } catch (err) {
     console.warn('[payment-stress] could not attach the category to the buyer:', err.message);

@@ -2952,32 +2952,22 @@
   /* ══ BUYERS ═════════════════════════════════════════════════════════════ */
   var CUSTOMERS_PER_PAGE = 50;
 
-  // SECTION 3 — mirrors src/services/creditScoreService.js's tier() exactly
-  // (80/60/40 breakpoints, same reasoning there for reusing moss on both
-  // of the top two tiers rather than inventing a fourth colour this
-  // product's palette does not otherwise have).
-  function creditTier(score) {
-    if (score == null) return null;
-    if (score >= 80) return { key: 'excellent', label: 'Excellent' };
-    if (score >= 60) return { key: 'good', label: 'Good' };
-    if (score >= 40) return { key: 'fair', label: 'Fair' };
-    return { key: 'at_risk', label: 'At risk' };
-  }
-
   // ── PAYMENT STRESS ─────────────────────────────────────────────────────
   // ONE category per buyer, from paymentStressService.js: Stable, Watch, Elevated,
   // Critical, or Insufficient data. It DESCRIBES payment behaviour on record and
   // predicts nothing, so nothing on screen says "likely to default" or shows a
-  // probability. The credit score and the other stored numbers are INPUTS shown
-  // under it in the buyer drawer, never a second rating beside it. Absent for a
+  // probability. It is the ONLY rating of a buyer on any staff screen: the 0-100
+  // credit score and the default-risk score are not sent to the browser at all, so
+  // two ratings of one buyer can never disagree on the same screen. Absent for a
   // role without paymentStress.read (Documentation), and never in the buyer portal.
   var STRESS_LABELS = {
     stable: 'Stable', watch: 'Watch', elevated: 'Elevated', critical: 'Critical', insufficient_data: 'Insufficient data',
   };
   var STRESS_ORDER = ['critical', 'elevated', 'watch', 'stable', 'insufficient_data'];
 
-  // Insufficient Data never stands alone: it always carries the overdue fact, so
-  // "we cannot rate this buyer" is never read as "this buyer is fine".
+  // EVERY category carries the overdue fact — days since the oldest unpaid past-due
+  // installment — so "Stable" is never read as "nothing is late" and "we cannot rate
+  // this buyer" is never read as "this buyer is fine".
   function stressOverdueFact(days) {
     return days > 0 ? R.plural(days, 'day') + ' overdue' : 'Not overdue';
   }
@@ -2985,7 +2975,7 @@
   function stressBadge(s, options) {
     if (!s || !STRESS_LABELS[s.category]) return '<span class="page-sub">Not assessed</span>';
     var out = '<span class="badge stress-' + esc(s.category) + '">' + esc(STRESS_LABELS[s.category]) + '</span>';
-    if (s.category === 'insufficient_data' && !(options && options.noFact)) {
+    if (!(options && options.noFact)) {
       out += ' <span class="page-sub stress-fact">' + esc(stressOverdueFact(s.days_overdue)) + '</span>';
     }
     return out;
@@ -2995,20 +2985,13 @@
 
   // The drawer block: the category, its trend (only once there is an earlier
   // snapshot a week or more older), why in plain counts, any restructure note, and
-  // the older scores as inputs.
+  // the evidence behind it.
   function stressPanel(c) {
     var s = c.payment_stress;
     if (!s) {
       return '<div class="stress-panel mb-2"><div class="page-sub label-caps mb-1">Payment stress</div>' +
         '<span class="page-sub">Not assessed yet. Buyers with an open balance are assessed each morning.</span></div>';
     }
-    var inputs = s.inputs || {};
-    var inputLines = [];
-    if (inputs.credit_score != null) {
-      var tier = creditTier(inputs.credit_score);
-      inputLines.push('Credit score ' + esc(inputs.credit_score) + (tier ? ' (' + esc(tier.label) + ')' : ''));
-    }
-    if (inputs.default_risk_score != null) inputLines.push('Default-risk score ' + esc(inputs.default_risk_score) + '/100');
     var trend = s.trend && s.previous
       ? ' <span class="page-sub">' + esc(STRESS_TREND[s.trend]) + ' ' + esc(fmtDate(s.previous.as_of)) +
           ' (' + esc(STRESS_LABELS[s.previous.category]) + ')</span>'
@@ -3026,10 +3009,9 @@
       '<div class="page-sub label-caps mb-1">Payment stress</div>' +
       '<div class="mb-1">' + stressBadge(s) + trend + '</div>' +
       why + restructured +
-      '<details class="stress-inputs"><summary class="page-sub">Inputs and evidence</summary>' +
-        '<p class="page-sub mb-1">As of ' + esc(fmtDate(s.as_of)) + '. Stored scores feed other screens; they are shown here as inputs, not as a rating.</p>' +
-        (inputLines.length ? '<ul class="stress-reasons mb-1">' + inputLines.map(function (l) { return '<li>' + l + '</li>'; }).join('') + '</ul>' : '') +
-        (inputs.pattern ? '<p class="page-sub mb-0">' + esc(inputs.pattern) + '</p>' : '') +
+      '<details class="stress-inputs"><summary class="page-sub">Evidence</summary>' +
+        '<p class="page-sub mb-1">As of ' + esc(fmtDate(s.as_of)) + '. Counts from this buyer\'s own payment history; this describes what is on record and does not predict what the buyer will do.</p>' +
+        (s.pattern ? '<p class="page-sub mb-0">' + esc(s.pattern) + '</p>' : '') +
       '</details>' +
     '</div>';
   }
@@ -4672,14 +4654,23 @@
      (campaigns.write/campaigns.send) — see permissions.js's own comment. */
   var CAMPAIGN_AUDIENCES = [
     ['all', 'All buyers'], ['overdue', 'Overdue buyers only'],
-    ['project', 'Buyers in a specific project'], ['credit_below', 'Buyers with credit score below…'],
+    ['project', 'Buyers in a specific project'], ['payment_stress', 'Buyers by payment stress…'],
+  ];
+  var CAMPAIGN_STRESS_FLOORS = [
+    ['watch', 'Watch, Elevated or Critical'], ['elevated', 'Elevated or Critical'], ['critical', 'Critical only'],
   ];
 
   function campaignAudienceLabel(filter) {
     filter = filter || {};
     var found = CAMPAIGN_AUDIENCES.find(function (a) { return a[0] === (filter.audience || 'all'); });
     var label = found ? found[1] : 'All buyers';
-    if (filter.audience === 'credit_below') label = 'Credit score below ' + filter.credit_score_below;
+    if (filter.audience === 'payment_stress') {
+      var floor = CAMPAIGN_STRESS_FLOORS.find(function (f) { return f[0] === filter.payment_stress_min; });
+      label = 'Payment stress: ' + (floor ? floor[1] : 'unknown');
+    }
+    // The credit-score audience was retired. A campaign saved with it keeps its
+    // record, but cannot be sent: the server refuses it with an explanation.
+    if (filter.audience === 'credit_below') label = 'Retired audience (credit score) — cannot be sent';
     return label;
   }
 
@@ -4772,9 +4763,12 @@
               projects.map(function (p) { return '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>'; }).join('') +
             '</select></div>' +
         '</div>' +
-        '<div class="field-row" id="cmp-credit-row" hidden>' +
-          '<div class="field"><label for="cmp-credit">Credit score below</label>' +
-            '<input class="input" id="cmp-credit" name="credit_score_below" type="number" min="0" max="100" value="50"></div>' +
+        '<div class="field-row" id="cmp-stress-row" hidden>' +
+          '<div class="field"><label for="cmp-stress">Payment stress</label>' +
+            '<select class="select" id="cmp-stress" name="payment_stress_min">' +
+              CAMPAIGN_STRESS_FLOORS.map(function (f) { return '<option value="' + f[0] + '"' + (f[0] === 'elevated' ? ' selected' : '') + '>' + f[1] + '</option>'; }).join('') +
+            '</select>' +
+            '<p class="field-hint">Buyers with an open balance whose current category is at or above this. Buyers not yet assessed are not included.</p></div>' +
         '</div>' +
         '<div class="field"><label for="cmp-body">Message</label>' +
           '<textarea class="textarea" id="cmp-body" name="message_body" rows="4" required></textarea></div>' +
@@ -4796,13 +4790,13 @@
 
     function buildTargetFilter(v) {
       if (v.audience === 'project') return { audience: 'project', project_id: v.project_id };
-      if (v.audience === 'credit_below') return { audience: 'credit_below', credit_score_below: Number(v.credit_score_below) };
+      if (v.audience === 'payment_stress') return { audience: 'payment_stress', payment_stress_min: v.payment_stress_min };
       return { audience: v.audience };
     }
 
     R.qs('#cmp-audience', panel.form).addEventListener('change', function (e) {
       R.el('cmp-project-row').hidden = e.target.value !== 'project';
-      R.el('cmp-credit-row').hidden = e.target.value !== 'credit_below';
+      R.el('cmp-stress-row').hidden = e.target.value !== 'payment_stress';
     });
 
     R.qs('#cmp-preview', panel.form).addEventListener('click', async function (button) {
@@ -7623,6 +7617,9 @@
     ['restructuring_rate', 'Buyers who restructure', function (v) { return Math.round(v * 100) + '%'; }],
     ['avg_days_reservation_to_allocation_letter', 'Days to allocation letter', function (v) { return Math.round(v); }],
     ['avg_credit_score', 'Average buyer credit score', function (v) { return Math.round(v); }],
+    // Beside the credit-score average, not instead of it: the average keeps its
+    // history and its peer benchmark. Absent until a workspace has 10 rated buyers.
+    ['stress_elevated_share', 'Rated buyers at Elevated or Critical payment stress', function (v) { return Math.round(v * 100) + '%'; }],
     ['rep_gini_coefficient', 'Sales rep deal concentration', function (v) { return v.toFixed(2); }],
   ];
 
@@ -7698,7 +7695,7 @@
     ['unit_number', 'Unit number'], ['project_name', 'Project name'],
     ['total_contracted', 'Total contracted'], ['total_paid', 'Total paid'],
     ['balance', 'Balance'], ['overdue_amount', 'Overdue amount'],
-    ['credit_score', 'Credit score'], ['sales_rep_name', 'Sales rep name'],
+    ['payment_stress', 'Payment stress'], ['sales_rep_name', 'Sales rep name'],
     ['reservation_date', 'Reservation date'], ['last_payment_date', 'Last payment date'],
     ['next_due_date', 'Next due date'], ['escalation_stage', 'Escalation stage'],
     ['referral_code', 'Referral code'],

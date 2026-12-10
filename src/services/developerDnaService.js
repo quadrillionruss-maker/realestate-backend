@@ -10,6 +10,7 @@
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const commissions = require('./commissionService');
+const paymentStress = require('./paymentStressService');
 
 const MIN_PEER_ORGS = 5;
 
@@ -153,6 +154,22 @@ async function computeAvgCreditScore(orgId) {
   return scores.length ? round(scores.reduce((a, b) => a + b, 0) / scores.length, 2) : null;
 }
 
+// The share of this workspace's RATED buyers who are Elevated or Critical on the
+// Payment Stress category (paymentStressService.elevatedShare) — null below 10 rated
+// buyers, and for a workspace the snapshots have not reached yet. It sits BESIDE
+// avg_credit_score, which is untouched: that column keeps its history and its
+// cross-workspace benchmark, and this one starts from the first snapshot. It
+// describes payment behaviour on record; the thresholds behind it are untuned.
+async function computeStressShare(orgId) {
+  try {
+    const { share } = await paymentStress.elevatedShare(orgId);
+    return share;
+  } catch (err) {
+    console.warn('[developer-dna] could not compute the payment-stress share:', err.message);
+    return null;
+  }
+}
+
 // Same monthly-bucket shape routes/reports.js's own GET /collections builds
 // (not imported from there — that logic lives in a route handler, not a
 // service, and this needs only the twelve totals, not that route's full
@@ -192,7 +209,7 @@ async function computeRepGini(orgId) {
 async function computeDna(orgId) {
   const [
     avgBuyerDefaultRate, avgDaysToLetter, milestoneCompletionRate, restructuring,
-    promiseKeptRate, avgCreditScore, collectionsConsistency, repGini,
+    promiseKeptRate, avgCreditScore, collectionsConsistency, repGini, stressElevatedShare,
   ] = await Promise.all([
     computeAvgDefaultRate(orgId),
     computeAvgDaysToAllocationLetter(orgId),
@@ -202,6 +219,7 @@ async function computeDna(orgId) {
     computeAvgCreditScore(orgId),
     computeCollectionsConsistency(orgId),
     computeRepGini(orgId),
+    computeStressShare(orgId),
   ]);
 
   return {
@@ -214,14 +232,26 @@ async function computeDna(orgId) {
     avg_credit_score: avgCreditScore,
     collections_consistency_score: collectionsConsistency,
     rep_gini_coefficient: repGini,
+    stress_elevated_share: stressElevatedShare,
   };
 }
 
+// A column the database does not have yet (PostgREST PGRST204, Postgres 42703):
+// migration 109 not applied. The weekly job must not stop computing every OTHER
+// metric because the newest one has nowhere to go yet.
+const isMissingColumn = (err) => err && (err.code === 'PGRST204' || err.code === '42703');
+
 async function recomputeForOrg(orgId) {
   const dna = await computeDna(orgId);
-  const { error } = await supabaseAdmin
+  const save = (row) => supabaseAdmin
     .from('re_developer_dna')
-    .upsert({ organization_id: orgId, ...dna, computed_at: new Date().toISOString() }, { onConflict: 'organization_id' });
+    .upsert({ organization_id: orgId, ...row, computed_at: new Date().toISOString() }, { onConflict: 'organization_id' });
+  let { error } = await save(dna);
+  if (error && isMissingColumn(error)) {
+    console.warn('[developer-dna] stress_elevated_share has no column yet — apply migrations/109; saving without it');
+    const { stress_elevated_share: _omitted, ...withoutStress } = dna;
+    ({ error } = await save(withoutStress));
+  }
   if (error) throw error;
   return dna;
 }
@@ -265,10 +295,10 @@ async function getDna(orgId) {
 // its own number folded back into "the average"), and only once at least
 // MIN_PEER_ORGS other organizations have a computed row at all.
 async function getPeerBenchmark(orgId) {
-  const { data, error } = await supabaseAdmin
-    .from('re_developer_dna')
-    .select('avg_buyer_default_rate, avg_days_reservation_to_allocation_letter, milestone_completion_rate, restructuring_rate, avg_restructuring_month, promise_kept_rate, avg_credit_score, collections_consistency_score, rep_gini_coefficient')
-    .neq('organization_id', orgId);
+  const BASE_COLUMNS = 'avg_buyer_default_rate, avg_days_reservation_to_allocation_letter, milestone_completion_rate, restructuring_rate, avg_restructuring_month, promise_kept_rate, avg_credit_score, collections_consistency_score, rep_gini_coefficient';
+  const read = (columns) => supabaseAdmin.from('re_developer_dna').select(columns).neq('organization_id', orgId);
+  let { data, error } = await read(`${BASE_COLUMNS}, stress_elevated_share`);
+  if (error && isMissingColumn(error)) ({ data, error } = await read(BASE_COLUMNS)); // migration 109 not applied yet
   if (error) throw error;
 
   const peers = data || [];
@@ -292,6 +322,9 @@ async function getPeerBenchmark(orgId) {
       avg_credit_score: avgOf('avg_credit_score'),
       collections_consistency_score: avgOf('collections_consistency_score'),
       rep_gini_coefficient: avgOf('rep_gini_coefficient'),
+      // Peers that have no value (a workspace under the data floor, or one not yet
+      // recomputed since migration 109) are left out of the average, not read as 0.
+      stress_elevated_share: avgOf('stress_elevated_share'),
     },
   };
 }
@@ -301,6 +334,7 @@ module.exports = {
   giniCoefficient,
   coefficientOfVariation,
   computeDna,
+  computeStressShare,
   recomputeForOrg,
   recomputeForAllOrgs,
   getDna,
