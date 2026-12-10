@@ -1453,6 +1453,33 @@ table.data td.num, table.data th.num {
 .badge.waived { opacity: 0.7; }
 
 /* ── Risk severity, shared by risk-chip and any future severity badge ──── */
+/* "Needs review" on a payment (re_payments.review_reason). A real <button>
+   so tap and keyboard work; the reason opens beneath it. Amber, like every
+   other "not wrong yet, but a human should look" state; once an owner or
+   director marks it reviewed it drops to the neutral tone and stays visible —
+   the flag is a record, not an alert to be cleared. */
+button.badge.review-needed, button.badge.review-done, .badge.review-needed {
+  font-family: inherit;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.badge.review-needed { background: var(--warn-soft); color: var(--warn); border-color: #FDE68A; }
+.badge.review-done { background: var(--panel-3); color: var(--text-faint); border-color: var(--line-strong); }
+span.badge.review-needed { cursor: default; }
+.review-flag { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+.review-reason {
+  flex-basis: 100%; white-space: normal; text-align: left;
+  font-size: 12px; line-height: 1.45; color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.review-cell { display: flex; justify-content: flex-end; }
+/* Payments → History, any width: td.num is nowrap (right for a figure), so a
+   voided payment's reason — a sentence — stretched the whole table past its
+   card and pushed Receipt/Void into the card's own sideways scroll. The note
+   wraps under the amount instead. */
+.pay-history-table td.pay-amount .cell-meta { white-space: normal; max-width: 280px; margin-left: auto; text-align: right; overflow-wrap: anywhere; }
+.sched-paid-summary .badge.review-needed { margin: 0 8px; }
+
 .badge.high { background: var(--danger-soft); color: var(--danger); border-color: #FECACA; }
 .badge.medium { background: var(--warn-soft); color: var(--warn); border-color: #FDE68A; }
 .badge.low { background: var(--accent-soft); color: var(--accent); border-color: rgba(30, 79, 99, 0.24); }
@@ -2858,6 +2885,50 @@ tr.is-current > td { background: var(--accent-faint); }
   /* A role without escrow.manage gets an empty cell here. */
   tr.escrow-release-row > td.rel-actions:empty { display: none; }
 
+  /* Payments → History — the same idea as Escrow → Releases above. Receipt and
+     Void are the last column, so on a phone they were the part that scrolled
+     out of sight, inside the card's own horizontal scroll. Each payment
+     restacks into a small card and the table never scrolls sideways:
+
+         02 Nov 2026   Adaeze Okafor           ₦1,500,000
+         voided — entered against the wrong buyer      (voided rows)
+         [Needs review]                                (flagged rows)
+                                       [ Receipt ] [ Void ]
+
+     Row one is three auto-placed items (date, buyer, amount); everything after
+     it spans the full width and falls onto its own line, so a payment with no
+     void note and no flag simply has no such lines. The amount cell is
+     display:contents so its figure joins row one while its notes drop below.
+     The actions sit at the LEFT: the Archta Intelligence bubble is fixed at the
+     bottom-right and, on the last row of a page, covered a right-aligned Void. */
+  .pay-history-table table.data,
+  .pay-history-table table.data tbody { display: block; width: 100%; }
+  .pay-history-table table.data thead { display: none; }
+  tr.pay-history-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    column-gap: 12px;
+    row-gap: 4px;
+    align-items: baseline;
+    padding: 11px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  table.data tbody tr.pay-history-row:last-child { border-bottom: none; }
+  tr.pay-history-row > td { display: block; padding: 0; border-bottom: none; }
+  /* Unit and Method are hide-mobile columns. The rule above is more specific than
+     .hide-mobile, so without this they un-hide and squeeze the buyer to a sliver
+     (the same trap tr.buyer-summary-row > td.hide-mobile guards against). */
+  tr.pay-history-row > td.hide-mobile { display: none; }
+  tr.pay-history-row > td.pay-amount { display: contents; }
+  tr.pay-history-row > td.pay-date { white-space: nowrap; }
+  tr.pay-history-row > td.pay-buyer { min-width: 0; overflow-wrap: anywhere; }
+  tr.pay-history-row .pay-amt { justify-self: end; white-space: nowrap; }
+  /* td.num's nowrap/right-align reach these through display:contents; a void
+     reason is a sentence and reads left-aligned under the buyer. */
+  tr.pay-history-row .pay-amount > .cell-meta { grid-column: 1 / -1; margin: 0; max-width: none; white-space: normal; text-align: left; overflow-wrap: anywhere; }
+  tr.pay-history-row .pay-amount > .review-cell { justify-content: flex-start; }
+  tr.pay-history-row > td.pay-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 8px; margin-top: 2px; }
+
   /* Installment row — shared verbatim across the buyer drawer, the
      payments-accordion detail, the restructure preview and the buyer
      portal (see the 820px breakpoint above). display:contents on the
@@ -2871,6 +2942,8 @@ tr.is-current > td { background: var(--accent-faint); }
   .sched .mono { order: 2; }
   .sched > .badge { order: 3; margin-left: auto; }
   .sched .page-sub { order: 4; flex-basis: 100%; }
+  .sched .review-flag { order: 4; flex-basis: 100%; }
+  .badge.review-needed, .badge.review-done { min-height: 28px; }
   .sched > .btn-quiet { order: 5; flex: 1 1 auto; text-align: center; }
   .sched > .record-paid { order: 5; flex: 1 1 auto; }
   .sched > .record-paid > .btn-quiet { flex: 1 1 auto; justify-content: center; }

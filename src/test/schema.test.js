@@ -47,7 +47,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -95,7 +95,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -4182,6 +4182,85 @@ function check(name, cond, detail) {
 
     const [{ n: ledger104 }] = await q(`select count(*)::int as n from schema_migrations where filename = '104_paystack_payment_lock.sql'`);
     check('104: applied repeatedly, it is registered in the migrations ledger exactly once', ledger104 === 1, String(ledger104));
+  }
+
+  // ── 105: marking a flagged payment as reviewed ──────────────────────────
+  // reviewed_at / reviewed_by sit BESIDE review_reason (104), which is never
+  // cleared. The database itself refuses a "reviewed" payment that was never
+  // flagged, and a reviewer recorded without a time.
+  {
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const payCols = await colsOf('re_payments');
+    check('105: re_payments has reviewed_at and reviewed_by', payCols.includes('reviewed_at') && payCols.includes('reviewed_by'), payCols.join(', '));
+
+    const [{ id: rvProject }] = await q(`insert into re_projects (organization_id, name) values ($1,'Review Estate') returning id`, [userId]);
+    const [{ id: rvUnit }] = await q(`insert into re_units (organization_id, project_id, unit_number, list_price) values ($1,$2,'REV-1',900000) returning id`, [userId, rvProject]);
+    const [{ id: rvCustomer }] = await q(`insert into re_customers (organization_id, full_name) values ($1,'Review Buyer') returning id`, [userId]);
+    const [{ id: rvRes }] = await q(`insert into re_reservations (organization_id, unit_id, customer_id) values ($1,$2,$3) returning id`, [userId, rvUnit, rvCustomer]);
+    const [{ id: rvPlan }] = await q(
+      `insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date)
+       values ($1,$2,900000,1,'2026-01-01') returning id`, [userId, rvRes]);
+    const [{ id: rvSched }] = await q(
+      `insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due, status)
+       values ($1,$2,1,'2026-01-01',900000,'pending') returning id`, [userId, rvPlan]);
+    const [{ id: rvUser }] = await q(`select id from users limit 1`);
+
+    const [{ id: flaggedId }] = await q(
+      `insert into re_payments (organization_id, schedule_id, amount, method, paystack_reference, review_reason, provider_currency)
+       values ($1,$2,100,'paystack','REINST-rev-0001','Settled in USD, not NGN','USD') returning id`, [userId, rvSched]);
+    const [{ id: plainId }] = await q(
+      `insert into re_payments (organization_id, schedule_id, amount, method, paystack_reference)
+       values ($1,$2,100,'paystack','REINST-rev-0002') returning id`, [userId, rvSched]);
+
+    const reviewed = await errorOf(() => q(`update re_payments set reviewed_at = now(), reviewed_by = $2 where id = $1`, [flaggedId, rvUser]));
+    const [after] = await q(`select review_reason, reviewed_at, reviewed_by, amount from re_payments where id = $1`, [flaggedId]);
+    check('105: a flagged payment can be marked reviewed, and its reason and amount are untouched',
+      !reviewed && after.reviewed_at && after.reviewed_by === rvUser && after.review_reason === 'Settled in USD, not NGN' && Number(after.amount) === 100,
+      JSON.stringify(after));
+
+    const unflagged = await errorOf(() => q(`update re_payments set reviewed_at = now() where id = $1`, [plainId]));
+    check('105: a payment that was never flagged cannot be marked reviewed',
+      unflagged && unflagged.code === '23514' && /re_payments_review_consistent/.test(unflagged.message), unflagged?.message);
+
+    const orphanReviewer = await errorOf(() => q(`update re_payments set reviewed_by = $2 where id = $1`, [plainId, rvUser]));
+    check('105: a reviewer cannot be recorded without a review time', orphanReviewer && orphanReviewer.code === '23514', orphanReviewer?.message);
+
+    const [{ n: unreviewed }] = await q(`select count(*)::int as n from re_payments where review_reason is not null and reviewed_at is null and organization_id = $1`, [userId]);
+    const [idx] = await q(`select indexdef from pg_indexes where indexname = 'idx_re_payments_unreviewed'`);
+    check('105: the "flagged and not yet reviewed" index exists and is partial; the reviewed payment is out of it',
+      idx && /review_reason IS NOT NULL/i.test(idx.indexdef) && /reviewed_at IS NULL/i.test(idx.indexdef) && unreviewed === 1, JSON.stringify({ unreviewed, def: idx?.indexdef }));
+
+    const [{ n: ledger105 }] = await q(`select count(*)::int as n from schema_migrations where filename = '105_payment_review.sql'`);
+    check('105: applied repeatedly, it is registered in the migrations ledger exactly once', ledger105 === 1, String(ledger105));
+    const [{ n: constraints105 }] = await q(`select count(*)::int as n from pg_constraint where conname = 're_payments_review_consistent'`);
+    check('105: the consistency constraint exists once, not once per application', constraints105 === 1, String(constraints105));
+  }
+
+  // ── GET /payments names its columns (routes/payments.js) ────────────────
+  // The list used to be select('*'), so every column added to re_payments was
+  // public the day it was added (reviewed_by, a user id, among them). Read the
+  // lists out of the route's own source — no require, so no server env — and
+  // hold them against the real table: every listed column must exist, and every
+  // column that is NOT listed must be one somebody decided to keep back.
+  {
+    const src = fs.readFileSync(require('path').join(__dirname, '../routes/payments.js'), 'utf8');
+    const listOf = (name) => {
+      const at = src.indexOf(`const ${name} = [`);
+      const m = at < 0 ? null : /\[([^\]]*)\]/.exec(src.slice(at));
+      return m ? [...m[1].matchAll(/'([a-z_]+)'/g)].map((x) => x[1]) : [];
+    };
+    const listed = [...listOf('PAYMENT_LIST_BASE'), ...listOf('PAYMENT_LIST_M104')];
+    // m105's two columns are chosen by role inside paymentListColumnSets.
+    const reviewCols = ['reviewed_at', 'reviewed_by'];
+    check('payments list: the column lists were found in the route source', listed.length >= 15, listed.join(', '));
+    check('payments list: reviewed_by is added only inside the role check, never in a fixed list',
+      !listed.includes('reviewed_by') && /canSeeReviewer \? \['reviewed_at', 'reviewed_by'\] : \['reviewed_at'\]/.test(src));
+    const payColsNow = await colsOf('re_payments');
+    const missing = [...listed, ...reviewCols].filter((c) => !payColsNow.includes(c));
+    check('payments list: every column it names exists on re_payments', missing.length === 0, missing.join(', '));
+    const heldBack = payColsNow.filter((c) => !listed.includes(c) && !reviewCols.includes(c)).sort();
+    check('payments list: the only columns not returned are the four kept back on purpose (organization_id, idempotency_key, deleted_at, deleted_by) — a new column must be decided, not leaked',
+      JSON.stringify(heldBack) === JSON.stringify(['deleted_at', 'deleted_by', 'idempotency_key', 'organization_id']), heldBack.join(', '));
   }
 
   // ── Embed hints that name a constraint ──────────────────────────────────

@@ -14,6 +14,7 @@ const outcomes = require('../services/outcomeService');
 const behavioralFingerprint = require('../services/behavioralFingerprintService');
 const decisionLedger = require('../services/decisionLedgerService');
 const { lagosToday } = require('../services/overdueService');
+const { loadReviewFlags } = require('../services/paystackService');
 const { toKobo, toNaira } = require('../utils/money');
 const rateLimit = require('express-rate-limit');
 const simpleImport = require('../services/simpleImportService');
@@ -253,6 +254,12 @@ router.get('/:id', requirePermission('customers.read'), async (req, res, next) =
       stripFinancials(data);
     }
 
+    // "Needs review" badges on the installments, for whoever can read payments
+    // at all (payments.read). The flag text names a currency, never a figure,
+    // but the gate is the same one the Payments screen uses: Documentation,
+    // which has no payments.read, gets no payment annotations whatsoever.
+    if (can(req, 'payments.read')) await attachReviewFlags(req.orgId, data);
+
     // FEATURE — hardship request count on the buyer drawer, owner/director
     // only (the same tier that reviews these requests — permissions.js's
     // hardship.review — since a count with no way to act on it is just a
@@ -377,6 +384,24 @@ async function attachInstallmentPaidAmounts(orgId, customer) {
     row.amount_paid = toNaira(paid);
     row.amount_outstanding = toNaira(Math.max(0, toKobo(row.amount_due || 0) - paid));
   }
+}
+
+// Sets flagged_payments ([{ id, reason, reviewed_at }]) on every installment
+// nested in a customer's reservations (mutates in place). loadReviewFlags never
+// throws and tolerates a database that has not run migrations 104/105, so the
+// buyer drawer can never fail on a badge.
+async function attachReviewFlags(orgId, customer) {
+  const rows = [];
+  for (const reservation of customer.re_reservations || []) {
+    const plans = Array.isArray(reservation.re_installment_plans)
+      ? reservation.re_installment_plans
+      : [reservation.re_installment_plans].filter(Boolean);
+    for (const plan of plans) {
+      for (const row of plan.re_installment_schedule || []) rows.push(row);
+    }
+  }
+  const flags = await loadReviewFlags(orgId, rows.map((r) => r.id));
+  for (const row of rows) row.flagged_payments = flags.get(row.id) || [];
 }
 
 async function findUnallocatedCredit(orgId, customer) {

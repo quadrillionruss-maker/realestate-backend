@@ -513,8 +513,10 @@ async function documentDownloadUrl(req, holdingId, documentId) {
 //   recorded payment)", NEVER deducted from anything.
 //
 // Money here is integer kobo; callers convert at the edge. Pure: no database.
-const LAGOS_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit' });
-const lagosMonthOf = (value) => LAGOS_DAY.format(new Date(value)).slice(0, 7);
+// lagosMonthOf is the shared definition (utils/lagosTime.js) — the dashboard, the
+// group dashboard and the forecast bucket months with the same function, so a
+// payment cannot be in one month here and another there.
+const { lagosMonthOf } = require('../utils/lagosTime');
 
 const UNMATCHED_LABEL = 'In escrow (not matched to a recorded payment)';
 

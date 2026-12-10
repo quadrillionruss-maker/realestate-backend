@@ -15,8 +15,9 @@
  *
  * ── CHANGING IT ──────────────────────────────────────────────────────────
  * Edit PRODUCTION_API below. Nothing else in the app hardcodes a host.
- * Localhost keeps pointing at a local server so `npm start` still works
- * without editing anything.
+ * Localhost talks to the server that served the page (same origin), so
+ * `npm start` and a staging server both work without editing anything. It
+ * never defaults to a fixed localhost:4000 — see "LOCALHOST ON ANY OTHER PORT".
  *
  * Two OTHER files hardcode a deployment host too, independently, because
  * there is no build step shared across these three deploy targets. Moving
@@ -34,7 +35,6 @@
   'use strict';
 
   var PRODUCTION_API = 'https://realestate-backend-e55w.onrender.com/api';
-  var LOCAL_API = 'http://localhost:4000/api';
 
   var host = window.location.hostname;
   var isLocal = host === 'localhost' || host === '127.0.0.1' || host === '' || host === '[::1]';
@@ -43,5 +43,19 @@
   // works on any host and port without this file knowing which.
   var sameOrigin = window.location.port === '4000' || Boolean(window.__SAME_ORIGIN_API__);
 
-  window.__API_BASE__ = sameOrigin ? '/api' : (isLocal ? LOCAL_API : PRODUCTION_API);
+  // ── LOCALHOST ON ANY OTHER PORT ────────────────────────────────────────
+  // This used to send every localhost page that was not on :4000 to
+  // http://localhost:4000/api — the everyday dev server, whose .env points at
+  // the PRODUCTION database. A staging server on :4001, a second checkout, a
+  // port picked by a tool: each silently wrote to real customers' data while
+  // looking like a test. A local page now talks to the server that served it
+  // (same origin, '/api'). If that is not an API server the calls fail
+  // loudly (404), which is the correct failure — nothing is guessed, and
+  // nothing reaches production. `npm start` (:4000) and a staging server both
+  // serve this app themselves, so both work unchanged.
+  if (isLocal && !sameOrigin && typeof console !== 'undefined' && console.warn) {
+    console.warn('[archta] This page is on a local port other than 4000: API calls go to this same origin (/api), never to a fixed port.');
+  }
+
+  window.__API_BASE__ = (sameOrigin || isLocal) ? '/api' : PRODUCTION_API;
 })();

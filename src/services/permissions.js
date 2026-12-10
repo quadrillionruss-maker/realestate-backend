@@ -357,6 +357,10 @@ const PERMISSIONS = {
   // one. It was owner/admin before this model existed and stays at the
   // equivalent tier rather than widening to collections.
   'payments.void': DIRECTORS,
+  // Marking a flagged payment (re_payments.review_reason, migrations/104) as
+  // looked at. Owner and sales director only; deliberately NOT in any branch
+  // manager toggle, so it is not reachable by the "corrections" switch either.
+  'payments.review': DIRECTORS,
   // FEATURE — escrow tracking (migrations/096). Recording a custodian's
   // holding, a release against it, voiding a release and attaching the
   // custodian's paperwork. Record-keeping only: Archta never holds or moves

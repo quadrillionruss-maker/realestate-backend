@@ -935,6 +935,102 @@ async function voidPayment(orgId, paymentId, reason) {
   return { ...voided, installment_still_paid: result.fullyPaid, total_paid: result.totalPaid };
 }
 
+// ── "Needs review" flags (migrations/104 review_reason, 105 reviewed_*) ──────
+//
+// A payment carries a review_reason when a human should look at it (a Paystack
+// charge settled in another currency). The flag is a fact about the row and is
+// never cleared: marking it reviewed adds reviewed_at / reviewed_by beside it.
+//
+// The migration that adds a column has not been applied to this database.
+// Postgres says 42703 (undefined_column) when a SELECT names it; PostgREST says
+// PGRST204 ("Could not find the 'x' column ... in the schema cache") when an
+// UPDATE or INSERT payload does — found on staging, where 105 was not yet
+// applied. Every read here steps down rather than fails, because the badge is
+// an annotation on pages that must keep loading.
+function isMissingColumn(err) {
+  return err?.code === '42703' || err?.code === 'PGRST204';
+}
+
+// schedule id → [{ id, reason, reviewed_at }] for the LIVE flagged payments on
+// those installments. A voided payment no longer counts, so it no longer needs
+// a human. Never throws and never returns a partial lie: on any failure other
+// than a missing column it logs and returns an empty map (a missing badge is
+// better than a failed payments page).
+async function loadReviewFlags(orgId, scheduleIds) {
+  const flags = new Map();
+  const ids = [...new Set((scheduleIds || []).filter(Boolean))];
+  if (!ids.length) return flags;
+
+  const CHUNK = 100;
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const chunk = ids.slice(i, i + CHUNK);
+    const query = (columns) => supabaseAdmin
+      .from('re_payments')
+      .select(columns)
+      .eq('organization_id', orgId)
+      .in('schedule_id', chunk)
+      .not('review_reason', 'is', null)
+      .is('voided_at', null);
+
+    let { data, error } = await query('id, schedule_id, review_reason, reviewed_at');
+    if (error && isMissingColumn(error)) {
+      // 104 applied, 105 not: the flag exists, "reviewed" cannot yet.
+      ({ data, error } = await query('id, schedule_id, review_reason'));
+    }
+    if (error) {
+      if (!isMissingColumn(error)) console.warn('[re-paystack] could not read payment review flags:', error.message);
+      continue; // 104 itself not applied (or a read failure): no badge, page intact
+    }
+    for (const row of data || []) {
+      const list = flags.get(row.schedule_id) || [];
+      list.push({ id: row.id, reason: row.review_reason, reviewed_at: row.reviewed_at || null });
+      flags.set(row.schedule_id, list);
+    }
+  }
+  return flags;
+}
+
+// An owner or sales director records that they have looked at a flagged
+// payment. One atomic claim — `reviewed_at is null` in the WHERE — so two
+// clicks cannot both succeed and the first reviewer is never overwritten.
+// Reviewing changes no money figure and does not touch review_reason.
+async function markPaymentReviewed(orgId, paymentId, reviewerId) {
+  const { data: claimed, error } = await supabaseAdmin
+    .from('re_payments')
+    .update({ reviewed_at: new Date().toISOString(), reviewed_by: reviewerId || null })
+    .eq('id', paymentId)
+    .eq('organization_id', orgId)
+    .not('review_reason', 'is', null)
+    .is('reviewed_at', null)
+    .is('voided_at', null)
+    .select('id, schedule_id, amount, review_reason, reviewed_at, reviewed_by')
+    .maybeSingle();
+
+  if (error) {
+    if (isMissingColumn(error)) {
+      throw Object.assign(
+        new Error('Marking a payment as reviewed needs a database update that has not been applied yet (migration 105).'),
+        { statusCode: 503, code: 'MIGRATION_PENDING' }
+      );
+    }
+    throw error;
+  }
+  if (claimed) return claimed;
+
+  // Nothing claimed: say why, so the answer is useful rather than a bare 404.
+  const { data: existing, error: lookupErr } = await supabaseAdmin
+    .from('re_payments')
+    .select('id, review_reason, reviewed_at, voided_at')
+    .eq('id', paymentId)
+    .eq('organization_id', orgId)
+    .maybeSingle();
+  if (lookupErr) throw lookupErr;
+  if (!existing) throw Object.assign(new Error('Payment not found'), { statusCode: 404 });
+  if (!existing.review_reason) throw Object.assign(new Error('This payment is not flagged for review.'), { statusCode: 400 });
+  if (existing.voided_at) throw Object.assign(new Error('This payment has been voided, so there is nothing left to review.'), { statusCode: 409 });
+  throw Object.assign(new Error('This payment has already been marked as reviewed.'), { statusCode: 409 });
+}
+
 // Never throws — the payment itself is already voided in the database by
 // the time this runs; a failure superseding a receipt or recomputing a
 // score must not turn a correction into a 500 or undo the void itself.
@@ -987,6 +1083,9 @@ module.exports = {
   recordManualPayment,
   reallocateOverpayment,
   voidPayment,
+  loadReviewFlags,
+  markPaymentReviewed,
+  isMissingColumn,
   applyPaymentsToSchedule,
   parseInstallmentReference,
   isRealEstateReference,

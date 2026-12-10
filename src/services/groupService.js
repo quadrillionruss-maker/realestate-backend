@@ -15,6 +15,8 @@
 // per-branch row for that same branch should always agree.
 const { supabaseAdmin } = require('../middleware/orgContext');
 const escrow = require('./escrowService');
+const { lagosToday } = require('./overdueService');
+const { lagosDateOf, monthStartOfDate } = require('../utils/lagosTime');
 
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
 const sum = (rows, key) => rows.reduce((total, row) => total + Number(row[key] || 0), 0);
@@ -74,12 +76,17 @@ async function getBranchesGrantedTo(userId) {
 // collected_total / receivables_overdue definitions either way, so a branch's
 // own investor report, the owner's per-branch row and a grantee's per-branch
 // row for that same branch can never disagree with each other.
-async function buildDashboard(groups, branchRows) {
+async function buildDashboard(groups, branchRows, now = new Date()) {
   if (!branchRows.length) return { groups, branches: [], totals: emptyTotals() };
 
   const branchIds = branchRows.map((b) => b.id);
-  const today = new Date().toISOString().slice(0, 10);
-  const monthStart = today.slice(0, 8) + '01';
+  // "This month" is the Africa/Lagos month, the same one escrow matches
+  // payments to and the dashboard uses. It used to be UTC (`new Date()
+  // .toISOString()`), so in the first hour of a Lagos month this read the
+  // previous month, and a payment at 00:30 Lagos on the 1st (23:30 UTC the day
+  // before) was counted in the month that had just ended.
+  const today = lagosToday(now);
+  const monthStart = monthStartOfDate(today);
 
   const [unitsRes, reservationsRes, paymentsRes, customersRes] = await Promise.all([
     supabaseAdmin.from('re_units').select('organization_id, list_price').in('organization_id', branchIds),
@@ -143,8 +150,10 @@ async function buildDashboard(groups, branchRows) {
       gross_development_value: round2(sum(branchUnits, 'list_price')),
       contracted_value: round2(contracted),
       collected_total: round2(collected),
+      // The Lagos DAY of the payment, never the first ten characters of its UTC
+      // timestamp (see utils/lagosTime.js).
       collected_this_month: round2(
-        sum(branchPayments.filter((p) => (p.paid_at || '').slice(0, 10) >= monthStart), 'amount')
+        sum(branchPayments.filter((p) => (lagosDateOf(p.paid_at) || '') >= monthStart), 'amount')
       ),
       receivables_outstanding: round2(scheduledRemaining),
       receivables_overdue: round2(overdueAmount),
@@ -181,7 +190,7 @@ async function buildDashboard(groups, branchRows) {
 // at all. The two are mutually exclusive by construction — ownership is
 // always the wider access, so an owner who also happens to hold a grant on
 // one of their own branches gains nothing from it.
-async function getDashboard(userId) {
+async function getDashboard(userId, now = new Date()) {
   const ownedGroups = await getGroupsOwnedBy(userId);
   if (ownedGroups.length) {
     const groupIds = ownedGroups.map((g) => g.id);
@@ -190,7 +199,7 @@ async function getDashboard(userId) {
       .select('id, name, parent_organization_id')
       .in('parent_organization_id', groupIds);
     if (error) throw error;
-    const dashboard = await buildDashboard(ownedGroups, branchRows || []);
+    const dashboard = await buildDashboard(ownedGroups, branchRows || [], now);
     return { is_group_owner: true, is_branch_viewer: false, ...dashboard };
   }
 
@@ -205,7 +214,7 @@ async function getDashboard(userId) {
   if (groupErr) throw groupErr;
 
   const branchRows = granted.map((g) => ({ id: g.team_id, name: g.name, parent_organization_id: g.group_id }));
-  const dashboard = await buildDashboard(groupRows || [], branchRows);
+  const dashboard = await buildDashboard(groupRows || [], branchRows, now);
   return { is_group_owner: false, is_branch_viewer: true, ...dashboard };
 }
 

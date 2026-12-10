@@ -6,6 +6,7 @@
 // result — nothing about what a developer sees changed.
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosToday } = require('./overdueService');
+const { lagosDateOf, dateRangeBounds } = require('../utils/lagosTime');
 const escrow = require('./escrowService');
 
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
@@ -37,8 +38,8 @@ const emptyTotals = () => ({
 // every payment this org has ever recorded — a workspace years into
 // operation with this report open on a dashboard, refreshed routinely,
 // otherwise re-fetches its entire payment history on every single view.
-async function getInvestorReport(orgId, projectId = null, { from = null, to = null } = {}) {
-  const today = lagosToday();
+async function getInvestorReport(orgId, projectId = null, { from = null, to = null, now = new Date() } = {}) {
+  const today = lagosToday(now);
 
   let projectQuery = supabaseAdmin
     .from('re_projects')
@@ -81,8 +82,12 @@ async function getInvestorReport(orgId, projectId = null, { from = null, to = nu
     .eq('organization_id', orgId)
     .in('re_installment_schedule.re_installment_plans.re_reservations.re_units.project_id', projectIds)
     .is('voided_at', null);
-  if (from) paymentsQuery = paymentsQuery.gte('paid_at', from);
-  if (to) paymentsQuery = paymentsQuery.lte('paid_at', to);
+  // A bare from/to is a Lagos calendar day (dateRangeBounds): "to 30 Dec" used to
+  // be `<= 30 Dec 00:00 UTC`, which left out the whole of the last day.
+  const bounds = dateRangeBounds(from, to);
+  if (bounds.gte) paymentsQuery = paymentsQuery.gte('paid_at', bounds.gte);
+  if (bounds.lt) paymentsQuery = paymentsQuery.lt('paid_at', bounds.lt);
+  if (bounds.lte) paymentsQuery = paymentsQuery.lte('paid_at', bounds.lte);
   const { data: payments, error: payErr } = await paymentsQuery;
   if (payErr) throw payErr;
 
@@ -177,7 +182,7 @@ async function getInvestorReport(orgId, projectId = null, { from = null, to = nu
       contracted_value: round2(contracted),
       collected_total: round2(collected),
       collected_this_month: round2(
-        sum(projectPayments.filter((p) => (p.paid_at || '').slice(0, 10) >= monthStart), 'amount')
+        sum(projectPayments.filter((p) => (lagosDateOf(p.paid_at) || '') >= monthStart), 'amount')
       ),
       collected_total_in_escrow: position && !windowed ? position.in_escrow_matched : 0,
       collected_this_month_in_escrow: position && !windowed ? position.in_escrow_matched_in_month : 0,

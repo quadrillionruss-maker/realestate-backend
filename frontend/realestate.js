@@ -27,7 +27,10 @@
 (function () {
   'use strict';
 
-  var API_BASE = window.__API_BASE__ || 'http://localhost:4000/api';
+  // config.js always sets this. The fallback is the same origin, never a
+  // fixed localhost:4000 (the dev server, whose .env is the production
+  // database): if config.js failed to load, a wrong guess must fail loudly.
+  var API_BASE = window.__API_BASE__ || '/api';
   var TOKEN_KEY = 'archta.token';
   var WORKSPACE_KEY = 'archta.workspace';
 

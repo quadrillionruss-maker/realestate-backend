@@ -1,18 +1,47 @@
 const express = require('express');
 const { toKobo, toNaira } = require('../utils/money');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
-const { initInstallmentPayment, recordManualPayment, reallocateOverpayment, voidPayment, staffPaymentLinkFailure } = require('../services/paystackService');
+const { requirePermission, can, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
+const { initInstallmentPayment, recordManualPayment, reallocateOverpayment, voidPayment, staffPaymentLinkFailure, loadReviewFlags, markPaymentReviewed, isMissingColumn } = require('../services/paystackService');
 const clientErrors = require('../services/clientErrorService');
 const { onPaymentRecorded } = require('../services/paymentEvents');
 const { generateReceipt } = require('../services/receiptService');
 const { getDownloadUrl } = require('../services/documentService');
 const { audit } = require('../services/auditService');
+const { dateRangeBounds } = require('../utils/lagosTime');
 const approvals = require('../services/approvalService');
 const router = express.Router();
 
 const PAYMENT_METHODS = ['paystack', 'bank_transfer', 'cash', 'pos'];
 const SCHEDULE_STATUSES = ['pending', 'paid', 'overdue', 'waived'];
+
+// The columns GET / returns, named — not `*`. A new column on re_payments is
+// then private until somebody decides a caller should see it, instead of public
+// the day it is added (which is how `reviewed_by`, a user id, would have reached
+// every role that can read payments). Left out on purpose: `organization_id`
+// (the caller's own, and nothing reads it), `idempotency_key` (a client's retry
+// token, not part of the payment) and `deleted_at` / `deleted_by` (the soft-delete
+// stamp — always null on a live row, and a user id when it is not).
+//
+// Grouped by the migration that added them, because a database that has not
+// applied one must still serve the page: the list steps down past a missing
+// column (42703) instead of failing, the way loadReviewFlags does.
+const PAYMENT_LIST_BASE = [
+  'id', 'schedule_id', 'amount', 'paystack_reference', 'method', 'paid_at', 'created_at',
+  'overpayment', 'reallocated_from_payment_id', 'voided_at', 'void_reason', 'payer_name',
+  'vat_rate', 'vat_amount', 'vat_inclusive',
+];
+const PAYMENT_LIST_M104 = ['provider_currency', 'review_reason'];
+// `reviewed_at` is what draws "Reviewed" instead of "Needs review", so every
+// reader gets it. `reviewed_by` is WHO — only a person who may review sees it.
+function paymentListColumnSets(canSeeReviewer) {
+  const m105 = canSeeReviewer ? ['reviewed_at', 'reviewed_by'] : ['reviewed_at'];
+  return [
+    [...PAYMENT_LIST_BASE, ...PAYMENT_LIST_M104, ...m105],
+    [...PAYMENT_LIST_BASE, ...PAYMENT_LIST_M104],
+    PAYMENT_LIST_BASE,
+  ];
+}
 
 // Most recent first. Capped rather than paginated for v1 — a developer with
 // 500 buyers reviews this month's money, not three years of it.
@@ -27,12 +56,16 @@ router.get('/', requirePermission('payments.read'), async (req, res, next) => {
     // re_units is !inner here (unlike the plain select elsewhere) only because
     // the project_id filter below needs it to actually narrow the top-level
     // rows — same reasoning as the sales_rep_id !inner chain above it.
-    let query = supabaseAdmin
+    const embed = 're_installment_schedule!inner(installment_number, due_date, amount_due, status, re_installment_plans!inner(re_reservations!inner(sales_rep_id, re_customers(full_name), re_units!inner(project_id, unit_number, re_projects(name)))))';
+    const buildQuery = (columns) => supabaseAdmin
       .from('re_payments')
-      .select('*, re_installment_schedule!inner(installment_number, due_date, amount_due, status, re_installment_plans!inner(re_reservations!inner(sales_rep_id, re_customers(full_name), re_units!inner(project_id, unit_number, re_projects(name)))))')
+      .select(`${columns.join(', ')}, ${embed}`)
       .eq('organization_id', req.orgId)
       .order('paid_at', { ascending: false })
       .limit(limit);
+    // Filters below are written once against this holder and applied to
+    // whichever column set ends up serving the request.
+    const filters = [];
 
     // A Sales Executive sees payment STATUS for their own buyers only — the
     // permission grant (permissions.js) opens this route to sales_rep, and
@@ -42,34 +75,38 @@ router.get('/', requirePermission('payments.read'), async (req, res, next) => {
     // everywhere else a rep's own book is scoped.
     if (isOwnRecordsOnly(req.orgRole)) {
       const repIds = await salesRepIdsFor(req);
-      query = query.in(
+      filters.push((q) => q.in(
         're_installment_schedule.re_installment_plans.re_reservations.sales_rep_id',
         repIds.length ? repIds : [MATCHES_NOTHING]
-      );
+      ));
     }
 
     if (req.query.project_id) {
-      query = query.eq('re_installment_schedule.re_installment_plans.re_reservations.re_units.project_id', req.query.project_id);
+      filters.push((q) => q.eq('re_installment_schedule.re_installment_plans.re_reservations.re_units.project_id', req.query.project_id));
     }
-    if (req.query.method) query = query.eq('method', req.query.method);
-    if (req.query.from) query = query.gte('paid_at', req.query.from);
-    if (req.query.to) {
-      // paid_at is a timestamptz. A bare "YYYY-MM-DD" is a calendar day, not
-      // an instant — lte against it means <= midnight, which excludes every
-      // payment made later that same day, i.e. nearly all of them. Advance to
-      // the start of the next day and use lt so "to 30 Jul" actually includes
-      // 30 Jul. A caller that already passed a full timestamp is trusted as-is.
-      if (/^\d{4}-\d{2}-\d{2}$/.test(req.query.to)) {
-        const nextDay = new Date(`${req.query.to}T00:00:00.000Z`);
-        nextDay.setUTCDate(nextDay.getUTCDate() + 1);
-        query = query.lt('paid_at', nextDay.toISOString());
-      } else {
-        query = query.lte('paid_at', req.query.to);
-      }
-    }
+    if (req.query.method) filters.push((q) => q.eq('method', req.query.method));
+    // paid_at is a timestamptz and a bare "YYYY-MM-DD" is a calendar day, which
+    // here means a LAGOS day (utils/lagosTime.dateRangeBounds): "from 1 Dec"
+    // starts at 00:00 Lagos and "to 30 Dec" runs to the end of 30 Dec Lagos.
+    // Read as midnight UTC it would drop the first hour of `from` and cut `to`
+    // off an hour into its own day. A caller that passed a full timestamp is
+    // trusted as-is.
+    const bounds = dateRangeBounds(req.query.from, req.query.to);
+    if (bounds.gte) filters.push((q) => q.gte('paid_at', bounds.gte));
+    if (bounds.lt) filters.push((q) => q.lt('paid_at', bounds.lt));
+    if (bounds.lte) filters.push((q) => q.lte('paid_at', bounds.lte));
 
-    const { data, error } = await query;
-    if (error) throw error;
+    // Most complete column set first; a missing column (migration 104 / 105 not
+    // applied yet) steps down to the next instead of failing the page.
+    let data = null;
+    let lastError = null;
+    for (const columns of paymentListColumnSets(can(req, 'payments.review'))) {
+      const result = await filters.reduce((q, apply) => apply(q), buildQuery(columns));
+      if (!result.error) { data = result.data; lastError = null; break; }
+      lastError = result.error;
+      if (!isMissingColumn(result.error)) break;
+    }
+    if (lastError) throw lastError;
     res.json(data);
   } catch (e) { next(e); }
 });
@@ -174,6 +211,11 @@ router.get('/schedule', requirePermission('payments.schedule'), async (req, res,
       }
     }
 
+    // "Needs review" badges for the installments in this response — read
+    // separately because the column may not exist yet (loadReviewFlags steps
+    // down and never throws), so the schedule can never fail on a flag.
+    const flagsBySchedule = await loadReviewFlags(req.orgId, ids);
+
     res.json((data || []).map((row) => {
       const paidKobo = paidBySchedule.get(row.id) || 0;
       const dueKobo = toKobo(row.amount_due || 0);
@@ -181,6 +223,7 @@ router.get('/schedule', requirePermission('payments.schedule'), async (req, res,
         ...row,
         amount_paid: toNaira(paidKobo),
         amount_outstanding: toNaira(Math.max(0, dueKobo - paidKobo)),
+        flagged_payments: flagsBySchedule.get(row.id) || [],
       };
     }));
   } catch (e) { next(e); }
@@ -358,6 +401,27 @@ router.post('/:paymentId/reallocate', requirePermission('payments.reallocate'), 
     });
 
     res.status(201).json({ ...payment, effects });
+  } catch (e) { next(e); }
+});
+
+// A flagged payment (re_payments.review_reason — e.g. a Paystack charge in a
+// currency other than NGN) has been looked at. Owner or sales director. The
+// flag and the payment are untouched; reviewed_at / reviewed_by are added
+// beside them (migrations/105), and the audit entry names the payment and the
+// reviewer — never the buyer.
+router.post('/:paymentId/review', requirePermission('payments.review'), async (req, res, next) => {
+  try {
+    const payment = await markPaymentReviewed(req.orgId, req.params.paymentId, req.userId);
+
+    audit(req, {
+      action: 'payment.reviewed',
+      entityType: 're_payments',
+      entityId: payment.id,
+      summary: `Flagged payment ${String(payment.id).slice(0, 8)} (₦${Number(payment.amount).toLocaleString('en-NG')}) marked reviewed by ${req.user?.email || 'a team member'}`,
+      metadata: { review_reason: payment.review_reason, reviewed_by: req.userId || null, schedule_id: payment.schedule_id },
+    });
+
+    res.json({ id: payment.id, reviewed_at: payment.reviewed_at, reviewed_by: payment.reviewed_by });
   } catch (e) { next(e); }
 });
 

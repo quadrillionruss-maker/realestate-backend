@@ -26,6 +26,7 @@
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { STAGES, describeStage } = require('./escalationService');
 const { isPastDue } = require('./overdueService');
+const { lagosDateOf } = require('../utils/lagosTime');
 
 const WEIGHTS = { consistency: 40, promises: 20, response: 20, defaults: 20 };
 
@@ -94,7 +95,10 @@ function computeFromHistory({ reservations, promises, hardshipCount = 0 }) {
           // "before midnight down to the second". Still tracked as a
           // default event even though it now also counts as "paid" above —
           // paying late is still a default, it just isn't an UNRESOLVED one.
-          const paidOnDate = String(row.paid_at || '').slice(0, 10);
+          // The Lagos day, not the UTC date (the first ten characters of the
+          // timestamp): 00:30 Lagos the day after the due date is 23:30 UTC ON
+          // the due date, which read a late payment as on time.
+          const paidOnDate = lagosDateOf(row.paid_at) || '';
           const dueDate = row.due_date;
           if (!(paidOnDate && dueDate && paidOnDate <= dueDate)) defaultEvents += 1;
         } else if (row.status === 'overdue') {

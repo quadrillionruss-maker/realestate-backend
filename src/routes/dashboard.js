@@ -7,6 +7,7 @@ const projectHealth = require('../services/projectHealthService');
 const onboarding = require('../services/onboardingService');
 const escrowService = require('../services/escrowService');
 const simpleImport = require('../services/simpleImportService');
+const { lagosDayStartInstant } = require('../utils/lagosTime');
 const router = express.Router();
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -84,6 +85,10 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
     }
     const today = lagosToday();
     const monthStart = today.slice(0, 8) + '01';
+    // The instant the Lagos month BEGINS, for the paid_at filter below. A bare
+    // 'YYYY-MM-01' is read by Postgres as midnight UTC (= 01:00 Lagos), which
+    // dropped any payment made in the first hour of the Lagos month.
+    const monthStartInstant = lagosDayStartInstant(monthStart);
     const in7 = new Date(Date.parse(today) + 7 * 86_400_000).toISOString().slice(0, 10);
     const ownOnly = isOwnRecordsOnly(req.orgRole);
     const repIds = ownOnly ? await salesRepIdsFor(req) : null;
@@ -96,7 +101,7 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
     let paymentsQuery = supabaseAdmin.from('re_payments')
       .select('amount, re_installment_schedule!inner(re_installment_plans!inner(re_reservations!inner(property_type, sales_rep_id, re_units!inner(project_id))))')
       .eq('organization_id', orgId)
-      .gte('paid_at', monthStart)
+      .gte('paid_at', monthStartInstant)
       .is('voided_at', null);
 
     let scheduleQuery = supabaseAdmin.from('re_installment_schedule')

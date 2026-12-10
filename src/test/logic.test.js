@@ -7434,7 +7434,9 @@ async function runPortalGapsTests() {
   });
 
   test('the service worker was bumped for this frontend change', () => {
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v12';/);
+    // v12 was the statement-of-account batch; v13 is the payment-review badge
+    // and the localhost-API change (config.js, realestate.js, screens.js, css).
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v14';/);
   });
 }
 
@@ -8783,6 +8785,1033 @@ async function runPaystackWebhookEndToEndTests() {
   });
 }
 
+// ── Small fixes: the "needs review" flag, the localhost API trap, Lagos months ──
+async function runSmallFixesBatchTests() {
+  const express = require('express');
+  const nodeFs = require('fs');
+  const vm = require('vm');
+  const Module = require('module');
+  const perms = require('../services/permissions');
+  const lagos = require('../utils/lagosTime');
+  const paystack = require('../services/paystackService');
+  const overdueSvc = require('../services/overdueService');
+  const fc = require('../services/forecastService');
+  const { supabaseAdmin } = require('../middleware/orgContext');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const srcPath = (rel) => path.join(__dirname, '..', rel);
+  const readSrc = (rel) => nodeFs.readFileSync(srcPath(rel), 'utf8');
+  const readFrontend = (name) => nodeFs.readFileSync(path.join(__dirname, '..', '..', 'frontend', name), 'utf8');
+  // Source with whole-line comments removed, so a rule that forbids a string in
+  // CODE is not tripped by the comment that explains why.
+  const codeOnly = (text) => text.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+
+  // A mutant of a real module, compiled in place: one replacement per entry,
+  // each of which must match EXACTLY once so a mutation that silently did not
+  // apply can never make a "this test can fail" check pass.
+  function loadMutant(rel, replacements) {
+    const file = srcPath(rel);
+    // Normalise line endings: a Windows checkout is CRLF and the targets are written with \n.
+    let text = nodeFs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+    for (const [from, to] of replacements) {
+      assert.strictEqual(text.split(from).length - 1, 1, `mutation target must occur exactly once in ${rel}: ${from}`);
+      text = text.replace(from, () => to);
+    }
+    const m = new Module(file, module);
+    m.filename = file;
+    m.paths = Module._nodeModulePaths(path.dirname(file));
+    m._compile(text, file);
+    return m.exports;
+  }
+
+  // ═══ 1. "Needs review" on a flagged payment ═══════════════════════════════
+  section('Payments — "Needs review" flag: visible, reviewable by owner / sales director, never cleared (migrations/104, 105)');
+
+  test('payments.review is owner and sales director only — never collections, a rep, documentation or a branch manager, whatever the toggles', () => {
+    for (const role of ['owner', 'sales_director']) assert.ok(perms.canAccess(role, 'payments.review'), role);
+    for (const role of ['collections', 'sales_rep', 'documentation']) assert.ok(!perms.canAccess(role, 'payments.review'), role);
+    const everythingOn = { sales: true, collections: true, inventory: true, documents: true, reporting: true, commissions: true, corrections: true, escrow: true };
+    assert.ok(!perms.canAccess('branch_manager', 'payments.review', everythingOn), 'not even with every toggle on');
+    assert.ok(!perms.canAccess('branch_manager', 'payments.review', {}));
+  });
+
+  test('the flag is readable by exactly the roles that can already read payments', () => {
+    const readers = ['owner', 'sales_director', 'collections', 'sales_rep'];
+    for (const role of readers) assert.ok(perms.canAccess(role, 'payments.read'), role);
+    assert.ok(!perms.canAccess('documentation', 'payments.read'));
+    const customers = readSrc('routes/customers.js');
+    assert.ok(/if \(can\(req, 'payments\.read'\)\) await attachReviewFlags\(req\.orgId, data\);/.test(customers),
+      'the buyer view attaches flags only behind payments.read');
+  });
+
+  const flagged = (over = {}) => ({
+    id: 'p-flag', organization_id: 'org-r', schedule_id: 's1', amount: 100, method: 'paystack',
+    review_reason: 'Paystack settled this charge in USD, not NGN.', reviewed_at: null, reviewed_by: null, voided_at: null, deleted_at: null, ...over,
+  });
+  const reviewDb = () => ({
+    re_payments: [
+      flagged(),
+      flagged({ id: 'p-plain', review_reason: null }),
+      flagged({ id: 'p-void', voided_at: '2026-12-01T00:00:00Z' }),
+      flagged({ id: 'p-other-org', organization_id: 'org-other' }),
+    ],
+    re_audit_log: [],
+  });
+
+  await testAsync('markPaymentReviewed stamps who and when, and leaves the payment exactly as it was', async () => {
+    const db = reviewDb();
+    const result = await withFakeStore(db, () => paystack.markPaymentReviewed('org-r', 'p-flag', 'user-1'));
+    assert.strictEqual(result.reviewed_by, 'user-1');
+    assert.ok(result.reviewed_at);
+    const row = db.re_payments.find((p) => p.id === 'p-flag');
+    assert.strictEqual(row.review_reason, 'Paystack settled this charge in USD, not NGN.', 'the flag is never cleared');
+    assert.strictEqual(row.amount, 100);
+    assert.strictEqual(row.voided_at, null);
+  });
+
+  await testAsync('refusals: already reviewed (and the first reviewer stands), not flagged, voided, and another workspace\'s payment', async () => {
+    const db = reviewDb();
+    await withFakeStore(db, () => paystack.markPaymentReviewed('org-r', 'p-flag', 'user-1'));
+    await assert.rejects(withFakeStore(db, () => paystack.markPaymentReviewed('org-r', 'p-flag', 'user-2')), (e) => e.statusCode === 409 && /already/.test(e.message));
+    assert.strictEqual(db.re_payments.find((p) => p.id === 'p-flag').reviewed_by, 'user-1', 'a second reviewer never overwrites the first');
+    await assert.rejects(withFakeStore(db, () => paystack.markPaymentReviewed('org-r', 'p-plain', 'user-1')), (e) => e.statusCode === 400);
+    await assert.rejects(withFakeStore(db, () => paystack.markPaymentReviewed('org-r', 'p-void', 'user-1')), (e) => e.statusCode === 409 && /voided/.test(e.message));
+    await assert.rejects(withFakeStore(db, () => paystack.markPaymentReviewed('org-r', 'p-other-org', 'user-1')), (e) => e.statusCode === 404);
+    assert.strictEqual(db.re_payments.find((p) => p.id === 'p-other-org').reviewed_at, null, 'another workspace\'s row was not touched');
+  });
+
+  await testAsync('two reviewers clicking together: exactly one wins', async () => {
+    const db = reviewDb();
+    const outcomes = await withFakeStore(db, () => Promise.allSettled([
+      paystack.markPaymentReviewed('org-r', 'p-flag', 'user-1'),
+      paystack.markPaymentReviewed('org-r', 'p-flag', 'user-2'),
+    ]));
+    assert.strictEqual(outcomes.filter((o) => o.status === 'fulfilled').length, 1);
+  });
+
+  await testAsync('MUTATION: a claim that does not require "not yet reviewed" lets a second reviewer overwrite the first — the test above would catch it', async () => {
+    const mutant = loadMutant('services/paystackService.js', [[
+      "    .not('review_reason', 'is', null)\n    .is('reviewed_at', null)\n    .is('voided_at', null)\n    .select('id, schedule_id, amount, review_reason, reviewed_at, reviewed_by')",
+      "    .not('review_reason', 'is', null)\n    .is('voided_at', null)\n    .select('id, schedule_id, amount, review_reason, reviewed_at, reviewed_by')",
+    ]]);
+    const db = reviewDb();
+    await withFakeStore(db, () => mutant.markPaymentReviewed('org-r', 'p-flag', 'user-1'));
+    await withFakeStore(db, () => mutant.markPaymentReviewed('org-r', 'p-flag', 'user-2')).catch(() => {});
+    assert.strictEqual(db.re_payments.find((p) => p.id === 'p-flag').reviewed_by, 'user-2', 'the mutant overwrites, so the real assertion (user-1 stands) fails on it');
+  });
+
+  // The route, over HTTP, with the real permission gate and the real audit write.
+  async function postReview(db, role, paymentId) {
+    const paymentsRouter = require('../routes/payments');
+    const app = express();
+    app.use((req, _res, next) => {
+      req.orgId = 'org-r'; req.userId = 'user-1'; req.orgRole = role; req.orgBranchPermissions = null;
+      req.user = { id: 'user-1', email: 'director@example.test' }; next();
+    });
+    app.use('/', paymentsRouter);
+    app.use((err, _req, res, _next) => res.status(err.statusCode || 500).json({ error: err.message, code: err.code }));
+    const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    try {
+      return await withFakeStore(db, async () => {
+        const res = await fetch(`http://127.0.0.1:${server.address().port}/${paymentId}/review`, { method: 'POST' });
+        await sleep(30); // audit() is fire-and-forget
+        return { status: res.status, body: await res.json() };
+      });
+    } finally { server.close(); }
+  }
+
+  await testAsync('POST /payments/:id/review: owner and sales director may; collections, a rep, documentation and a branch manager get 403 and nothing changes', async () => {
+    for (const role of ['collections', 'sales_rep', 'documentation', 'branch_manager']) {
+      const db = reviewDb();
+      const r = await postReview(db, role, 'p-flag');
+      assert.strictEqual(r.status, 403, role);
+      assert.strictEqual(db.re_payments.find((p) => p.id === 'p-flag').reviewed_at, null, `${role} changed nothing`);
+    }
+    for (const role of ['owner', 'sales_director']) {
+      const db = reviewDb();
+      const r = await postReview(db, role, 'p-flag');
+      assert.strictEqual(r.status, 200, role);
+      assert.ok(r.body.reviewed_at);
+    }
+  });
+
+  await testAsync('the audit entry names the payment and the reviewer — never a buyer', async () => {
+    const db = reviewDb();
+    db.re_customers = [{ id: 'c1', organization_id: 'org-r', full_name: 'Ngozi Okafor' }];
+    await postReview(db, 'owner', 'p-flag');
+    const entry = db.re_audit_log.find((a) => a.action === 'payment.reviewed');
+    assert.ok(entry, 'an audit entry was written');
+    const text = JSON.stringify(entry);
+    assert.ok(text.includes('p-flag'.slice(0, 8)) || entry.entity_id === null || /p-flag/.test(text), 'names the payment');
+    assert.ok(text.includes('director@example.test'), 'names the reviewer');
+    assert.ok(!/Ngozi|Okafor/.test(text), 'no buyer name');
+    assert.strictEqual(entry.entity_type, 're_payments');
+    assert.strictEqual(entry.reversible, false);
+  });
+
+  await testAsync('GET /payments/schedule carries flagged_payments per installment: live flagged ones only, with the reviewed state', async () => {
+    const paymentsRouter = require('../routes/payments');
+    const sched = (id, n) => ({
+      id, organization_id: 'org-r', installment_number: n, due_date: '2026-12-01', amount_due: 100, status: 'paid', plan_id: 'pl',
+      re_installment_plans: { status: 'active', reservation_id: 'r1', re_reservations: { id: 'r1', status: 'confirmed', re_customers: {}, re_units: {} } },
+    });
+    const db = {
+      re_installment_schedule: [sched('s1', 1), sched('s2', 2), sched('s3', 3)],
+      re_payments: [
+        flagged({ id: 'pf1', schedule_id: 's1' }),
+        flagged({ id: 'pf2', schedule_id: 's2', reviewed_at: '2026-12-02T10:00:00Z', reviewed_by: 'user-1' }),
+        flagged({ id: 'pv', schedule_id: 's3', voided_at: '2026-12-01T00:00:00Z' }),
+        flagged({ id: 'pn', schedule_id: 's3', review_reason: null }),
+      ],
+    };
+    const app = express();
+    app.use((req, _res, next) => { req.orgId = 'org-r'; req.userId = 'u'; req.orgRole = 'collections'; req.orgBranchPermissions = null; next(); });
+    app.use('/', paymentsRouter);
+    app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
+    const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    let rows;
+    try { rows = await withFakeStore(db, async () => (await fetch(`http://127.0.0.1:${server.address().port}/schedule`)).json()); } finally { server.close(); }
+    const byId = Object.fromEntries(rows.map((r) => [r.id, r.flagged_payments]));
+    assert.deepStrictEqual(byId.s1.map((f) => [f.id, f.reviewed_at]), [['pf1', null]]);
+    assert.deepStrictEqual(byId.s2.map((f) => [f.id, Boolean(f.reviewed_at)]), [['pf2', true]]);
+    assert.deepStrictEqual(byId.s3, [], 'a voided or unflagged payment is not a flag');
+    assert.match(byId.s1[0].reason, /USD/);
+  });
+
+  await testAsync('before the migrations: a missing review column never breaks a page — 105 missing keeps the flag, 104 missing shows no flag', async () => {
+    const saved = supabaseAdmin.from;
+    const seen = [];
+    const stub = (failOn) => (table) => {
+      const q = { cols: '' };
+      const chain = {
+        select(cols) { q.cols = cols; seen.push(cols); return chain; },
+        then(resolve, reject) {
+          const missing = failOn.some((c) => q.cols.includes(c));
+          return Promise.resolve(missing
+            ? { data: null, error: { code: '42703', message: 'column does not exist' } }
+            : { data: [{ id: 'pf1', schedule_id: 's1', review_reason: 'why' }], error: null }).then(resolve, reject);
+        },
+      };
+      for (const m of ['eq', 'in', 'not', 'is']) chain[m] = () => chain;
+      return chain;
+    };
+    try {
+      supabaseAdmin.from = stub(['reviewed_at']);
+      const only104 = await paystack.loadReviewFlags('org-r', ['s1']);
+      assert.deepStrictEqual(only104.get('s1'), [{ id: 'pf1', reason: 'why', reviewed_at: null }], '105 missing: the badge still shows, reviewable state absent');
+      supabaseAdmin.from = stub(['reviewed_at', 'review_reason']);
+      const neither = await paystack.loadReviewFlags('org-r', ['s1']);
+      assert.strictEqual(neither.size, 0, '104 missing: no flag, no throw');
+      supabaseAdmin.from = () => { throw new Error('boom'); };
+      await assert.rejects(paystack.loadReviewFlags('org-r', ['s1']), /boom/, 'only a missing column is swallowed — a thrown error is not hidden');
+    } finally { supabaseAdmin.from = saved; }
+  });
+
+  // Both codes are real: 42703 from Postgres on a SELECT, PGRST204 from PostgREST
+  // on an UPDATE whose payload names a column the schema cache does not have
+  // (the second one is what staging actually returned before 105 was applied).
+  for (const [code, message] of [['42703', 'column "reviewed_at" does not exist'], ['PGRST204', "Could not find the 'reviewed_at' column of 're_payments' in the schema cache"]]) {
+    await testAsync(`marking reviewed before migration 105 (${code}) answers 503 MIGRATION_PENDING, not a 500`, async () => {
+      const saved = supabaseAdmin.from;
+      const chain = {
+        update() { return chain; }, select() { return chain; },
+        maybeSingle: async () => ({ data: null, error: { code, message } }),
+      };
+      for (const m of ['eq', 'not', 'is']) chain[m] = () => chain;
+      supabaseAdmin.from = () => chain;
+      try {
+        await assert.rejects(paystack.markPaymentReviewed('org-r', 'p-flag', 'u'), (e) => e.statusCode === 503 && e.code === 'MIGRATION_PENDING');
+      } finally { supabaseAdmin.from = saved; }
+    });
+  }
+
+  test('the screens show the badge in the Payments list, the buyer\'s installments and the schedule drawer; only payments.review sees the action', () => {
+    const screens = readFrontend('screens.js');
+    assert.ok(/row\.review_reason && !row\.voided_at/.test(screens), 'Payments history row');
+    assert.ok(/reviewFlagHtml\(s\.flagged_payments\)/g.test(screens) && screens.match(/reviewFlagHtml\(s\.flagged_payments\)/g).length === 2, 'buyer drawer row and schedule drawer row');
+    assert.ok(/R\.can\('payments\.review'\)\s*\?\s*'<button type="button" class="btn-quiet" data-review-mark=|!done && R\.can\('payments\.review'\)/.test(screens));
+    assert.ok(/wireReviewFlags\(panel\.body, function \(\) \{ openCustomer\(id\); \}\)/.test(screens));
+    assert.ok(/wireReviewFlags\(view, function \(id, result\)/.test(screens), 'Payments history re-renders in place');
+    assert.ok(/needReview \? 'Hide' : 'Show'/.test(screens), 'a flagged paid installment is not hidden behind the folded group');
+    assert.ok(/\.badge\.review-needed/.test(readFrontend('realestate.css')));
+  });
+
+  // ═══ 2. The localhost API trap ═══════════════════════════════════════════
+  section('Frontend API base — a local page never defaults to localhost:4000 (the dev server on the production database)');
+
+  const runConfig = (text, { hostname, port = '', sameOriginFlag = false }) => {
+    const win = { location: { hostname, port } };
+    if (sameOriginFlag) win.__SAME_ORIGIN_API__ = true;
+    vm.runInNewContext(text, { window: win, console: { warn() {} } });
+    return win.__API_BASE__;
+  };
+  const PROD_API = /^https:\/\/[^/]+onrender\.com\/api$/;
+  // Every place a page can be opened from, and what is allowed to come back.
+  const LOCAL_PAGES = [
+    { hostname: 'localhost', port: '4000' }, // npm start: API and app, one process
+    { hostname: 'localhost', port: '4001' }, // staging
+    { hostname: 'localhost', port: '5173' }, // any tool-picked port
+    { hostname: '127.0.0.1', port: '8080' },
+    { hostname: '[::1]', port: '3000' },
+    { hostname: '', port: '' },              // file://
+    { hostname: 'localhost', port: '4001', sameOriginFlag: true },
+  ];
+  const trapViolations = (text) => LOCAL_PAGES
+    .map((page) => ({ page, base: runConfig(text, page) }))
+    .filter(({ base }) => base !== '/api');
+
+  test('every local page, on any port, talks to the server that served it ("/api") — nothing is guessed', () => {
+    assert.deepStrictEqual(trapViolations(readFrontend('config.js')), []);
+  });
+
+  test('the production frontend is unaffected: a non-local host still gets the production API', () => {
+    for (const hostname of ['archta.vercel.app', 'app.archta.example', 'my-preview-abc.vercel.app']) {
+      assert.match(runConfig(readFrontend('config.js'), { hostname, port: '' }), PROD_API, hostname);
+    }
+    assert.match(runConfig(readFrontend('config.js'), { hostname: 'archta.vercel.app', port: '443' }), PROD_API);
+  });
+
+  test('MUTATION: the old rule (any local port but 4000 → http://localhost:4000/api) is caught by the check above', () => {
+    const real = readFrontend('config.js');
+    const target = "window.__API_BASE__ = (sameOrigin || isLocal) ? '/api' : PRODUCTION_API;";
+    assert.strictEqual(real.split(target).length - 1, 1);
+    const old = real.replace(target, "window.__API_BASE__ = sameOrigin ? '/api' : (isLocal ? 'http://localhost:4000/api' : PRODUCTION_API);");
+    const bad = trapViolations(old);
+    assert.ok(bad.length >= 3, `the old rule must fail on several local pages, failed on ${bad.length}`);
+    assert.ok(bad.every(({ base }) => /localhost:4000/.test(base)));
+  });
+
+  test('no frontend script hardcodes localhost:4000 in code (realestate.js falls back to the same origin too)', () => {
+    for (const name of ['config.js', 'realestate.js', 'screens.js', 'portal.js', 'sign.js', 'admin.js', 'offline-queue.js', 'service-worker.js']) {
+      assert.ok(!/localhost:4000/.test(codeOnly(readFrontend(name))), `${name} must not hardcode localhost:4000`);
+    }
+    assert.ok(/var API_BASE = window\.__API_BASE__ \|\| '\/api';/.test(readFrontend('realestate.js')));
+  });
+
+  // ═══ 3. Month boundaries are Africa/Lagos ════════════════════════════════
+  section('Money months — dashboard, group dashboard and forecast bucket by the Africa/Lagos month, not UTC');
+
+  test('lagosTime: which Lagos day or month an instant is in, and when a Lagos day begins', () => {
+    assert.strictEqual(lagos.lagosDateOf('2026-11-30T22:30:00Z'), '2026-11-30', '23:30 Lagos on the last day: still November');
+    assert.strictEqual(lagos.lagosDateOf('2026-11-30T23:30:00+00:00'), '2026-12-01', '00:30 Lagos on the 1st: already December');
+    assert.strictEqual(lagos.lagosDateOf('2026-11-30T23:30:00.000Z').slice(0, 7), '2026-12');
+    assert.strictEqual(lagos.lagosMonthOf('2026-12-31T23:05:00Z'), '2027-01', '23:05 UTC on 31 Dec is 00:05 Lagos on 1 Jan');
+    for (const bad of [null, undefined, '', 'not a date']) assert.strictEqual(lagos.lagosDateOf(bad), null);
+    assert.strictEqual(lagos.lagosDayStartInstant('2026-12-01'), '2026-11-30T23:00:00.000Z');
+    assert.strictEqual(lagos.lagosDayStartInstant('2027-01-01'), '2026-12-31T23:00:00.000Z');
+    for (const d of ['2026-12-01', '2027-01-01', '2028-02-29', '2028-03-01', '2026-06-30', '2026-07-01']) {
+      const start = Date.parse(lagos.lagosDayStartInstant(d));
+      assert.strictEqual(lagos.lagosDateOf(new Date(start)), d, `${d} begins at its own start instant`);
+      assert.notStrictEqual(lagos.lagosDateOf(new Date(start - 1)), d, `one millisecond earlier is the previous day (${d})`);
+    }
+    assert.throws(() => lagos.lagosDayStartInstant('December'), /expected YYYY-MM-DD/);
+  });
+
+  // ── Group dashboard ────────────────────────────────────────────────────
+  const groupDb = (payments) => ({
+    parent_organizations: [{ id: 'grp', owner_id: 'owner-1', name: 'G', created_at: '2026-01-01T00:00:00Z' }],
+    teams: [{ id: 'br1', name: 'Branch 1', parent_organization_id: 'grp' }],
+    re_units: [{ organization_id: 'br1', list_price: 1000000 }],
+    re_reservations: [], re_customers: [{ organization_id: 'br1', id: 'c1' }],
+    re_payments: payments.map(([amount, paid_at], i) => ({ id: `gp${i}`, organization_id: 'br1', amount, paid_at, voided_at: null })),
+  });
+  const groupMonth = async (service, payments, now) => {
+    const quiet = console.warn; console.warn = () => {};
+    try {
+      const out = await withFakeStore(groupDb(payments), () => service.getDashboard('owner-1', new Date(now)));
+      return { month: out.branches[0].collected_this_month, total: out.branches[0].collected_total };
+    } finally { console.warn = quiet; }
+  };
+  const GROUP_CASES = [
+    {
+      name: 'a payment at 00:30 Lagos on the 1st (23:30 UTC the day before) is in the NEW month, and 23:30 Lagos on the last day is in the OLD one',
+      now: '2026-12-15T10:00:00Z',
+      payments: [[100000, '2026-11-30T23:30:00.000Z'], [200000, '2026-11-30T22:30:00.000Z'], [400000, '2026-12-10T09:00:00.000Z']],
+      expectMonth: 500000, expectTotal: 700000,
+    },
+    {
+      name: '23:30 Lagos on the last day of a month — the same day in UTC — is still in that month while it is that month',
+      now: '2026-11-30T22:40:00Z', // 23:40 Lagos on 30 Nov
+      payments: [[200000, '2026-11-30T22:30:00.000Z'], [70000, '2026-11-05T09:00:00.000Z']],
+      expectMonth: 270000, expectTotal: 270000,
+    },
+    {
+      name: 'in the first minutes of a Lagos month that is still the previous UTC day, "this month" is the NEW month',
+      now: '2026-12-31T23:10:00Z', // 00:10 Lagos on 1 Jan 2027
+      payments: [[300000, '2026-12-20T09:00:00.000Z'], [50000, '2026-12-31T23:05:00.000Z']],
+      expectMonth: 50000, expectTotal: 350000,
+    },
+  ];
+  const groupService = require('../services/groupService');
+  for (const c of GROUP_CASES) {
+    await testAsync(`group dashboard: ${c.name}`, async () => {
+      const got = await groupMonth(groupService, c.payments, c.now);
+      assert.deepStrictEqual(got, { month: c.expectMonth, total: c.expectTotal });
+    });
+  }
+
+  await testAsync('MUTATION (group): the old UTC month start and UTC payment day are caught by the cases above', async () => {
+    const mutant = loadMutant('services/groupService.js', [
+      ['const today = lagosToday(now);', 'const today = now.toISOString().slice(0, 10);'],
+      ["(lagosDateOf(p.paid_at) || '') >= monthStart", "(p.paid_at || '').slice(0, 10) >= monthStart"],
+    ]);
+    const failing = [];
+    for (const c of GROUP_CASES) {
+      const got = await groupMonth(mutant, c.payments, c.now);
+      if (got.month !== c.expectMonth) failing.push(c.name.slice(0, 40));
+    }
+    assert.ok(failing.length >= 2, `the UTC version must fail the Lagos-boundary cases; it failed ${failing.length}`);
+  });
+
+  // ── Dashboard ─────────────────────────────────────────────────────────
+  const dashboardMonth = async (router, payments) => {
+    const saved = supabaseAdmin.from;
+    supabaseAdmin.from = (table) => {
+      const q = { gte: {} };
+      const chain = {
+        select() { return chain; },
+        gte(col, v) { q.gte[col] = v; return chain; },
+        maybeSingle() { return Promise.resolve({ data: null, error: null }); },
+        then(resolve, reject) { return Promise.resolve(settle()).then(resolve, reject); },
+      };
+      for (const m of ['eq', 'in', 'is', 'lte', 'order', 'limit', 'or', 'neq', 'range']) chain[m] = () => chain;
+      function settle() {
+        if (table === 're_payments' && q.gte.paid_at !== undefined) {
+          // Postgres reads a bare 'YYYY-MM-DD' as midnight UTC; a full ISO instant as itself.
+          // Both compare correctly as strings against a 'Z' timestamp.
+          return { data: payments.filter((p) => p.paid_at >= q.gte.paid_at), error: null };
+        }
+        return { data: [], error: null };
+      }
+      return chain;
+    };
+    try {
+      const app = express();
+      app.use((req, _res, next) => { req.orgId = 'org-1'; req.userId = 'u-1'; req.orgRole = 'collections'; req.orgBranchPermissions = null; next(); });
+      app.use('/', router);
+      app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
+      const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+      try { return (await (await fetch(`http://127.0.0.1:${server.address().port}/`)).json()).collected_this_month; } finally { server.close(); }
+    } finally { supabaseAdmin.from = saved; }
+  };
+  const thisLagosMonthStart = Date.parse(lagos.lagosDayStartInstant(lagos.monthStartOfDate(overdueSvc.lagosToday())));
+  const atOffset = (ms) => new Date(thisLagosMonthStart + ms).toISOString();
+  const DASH_PAYMENTS = [
+    { amount: 1000, paid_at: atOffset(30 * 60_000) },        // 00:30 Lagos on the 1st — this month
+    { amount: 5000, paid_at: atOffset(3 * 3_600_000) },      // 03:00 Lagos on the 1st — this month
+    { amount: 70000, paid_at: atOffset(-30 * 60_000) },      // 23:30 Lagos on the last day of last month — NOT this month
+  ];
+  const dashboardRouter = require('../routes/dashboard');
+
+  await testAsync('GET /dashboard: collected this month starts at the Lagos month\'s first instant, so 00:30 Lagos on the 1st counts and 23:30 the night before does not', async () => {
+    assert.strictEqual(await dashboardMonth(dashboardRouter, DASH_PAYMENTS), 6000);
+  });
+
+  await testAsync('MUTATION (dashboard): filtering on the bare date (midnight UTC = 01:00 Lagos) drops the 00:30 payment — caught', async () => {
+    const mutant = loadMutant('routes/dashboard.js', [[".gte('paid_at', monthStartInstant)", ".gte('paid_at', monthStart)"]]);
+    assert.strictEqual(await dashboardMonth(mutant, DASH_PAYMENTS), 5000, 'the mutant misses the first hour — the real test (6000) would fail on it');
+  });
+
+  // ── Forecast ──────────────────────────────────────────────────────────
+  const forecastDb = (payments) => ({
+    re_projects: [{ id: 'pj', organization_id: 'org-f', status: 'active', name: 'P', total_units: 5 }],
+    re_reservations: [{
+      id: 'r1', organization_id: 'org-f', status: 'confirmed', customer_id: 'c1',
+      re_units: { project_id: 'pj', list_price: 1000 },
+      re_installment_plans: [{ id: 'pl', status: 'active', total_amount: 1000, re_installment_schedule: [{ id: 's1', amount_due: 100, status: 'paid', due_date: '2026-11-01', paid_at: null }] }],
+    }],
+    re_customers: [],
+    re_payments: payments.map(([amount, paid_at], i) => ({ id: `fp${i}`, organization_id: 'org-f', schedule_id: 's1', amount, paid_at, voided_at: null })),
+  });
+  const FORECAST_NOW = new Date('2026-12-15T10:00:00Z');
+  const FORECAST_PAYMENTS = [[100, '2026-11-30T23:30:00.000Z'], [200, '2026-11-30T22:30:00.000Z'], [400, '2026-12-10T09:00:00.000Z']];
+  const monthlyOf = async (service) => {
+    const state = await withFakeStore(forecastDb(FORECAST_PAYMENTS), () => service.gatherForecastState('org-f', FORECAST_NOW));
+    return state.overall.monthly_collections_last_12;
+  };
+
+  await testAsync('forecast: monthly collections are Lagos months — 00:30 Lagos on 1 Dec is December\'s, 23:30 Lagos on 30 Nov is November\'s', async () => {
+    assert.deepStrictEqual(await monthlyOf(fc), [{ month: '2026-11', amount: 200 }, { month: '2026-12', amount: 500 }]);
+  });
+
+  await testAsync('MUTATION (forecast): bucketing by the first seven characters of the UTC timestamp moves the 00:30 payment into November — caught', async () => {
+    const mutant = loadMutant('services/forecastService.js', [["const month = lagosMonthOf(payment.paid_at) || '';", "const month = String(payment.paid_at || '').slice(0, 7);"]]);
+    assert.deepStrictEqual(await monthlyOf(mutant), [{ month: '2026-11', amount: 300 }, { month: '2026-12', amount: 400 }]);
+  });
+
+  // due 30 Nov; paid 23:30 UTC on the due date = 00:30 Lagos on 1 Dec (late), or
+  // 22:30 UTC = 23:30 Lagos on the due date (on time). Three resolved installments
+  // make a window, so a buyer who paid every one on time has a best run of 100%.
+  const onTimeBook = (paidStamp) => {
+    const mk = (due) => ({ id: due, due_date: due, amount_due: 100, status: 'paid', paid_at: paidStamp(due) });
+    return {
+      reservations: [{
+        id: 'r1', status: 'confirmed', customer_id: 'c1', sales_rep_id: null, project_id: 'pA', default_risk_score: null, escalation_stage: 'none',
+        plans: [{ id: 'pl', status: 'active', schedule: [mk('2026-09-30'), mk('2026-10-31'), mk('2026-11-30')] }],
+      }],
+      payments: [], outcomes: [],
+      customers: [{ id: 'c1', full_name: 'A', credit_score: 100, promise_reliability_score: null }],
+      projects: [{ id: 'pA', name: 'Alpha' }], reps: [],
+    };
+  };
+  const afterMidnightLagos = (due) => `${due}T23:30:00.000Z`;  // 00:30 Lagos the NEXT day — late
+  const beforeMidnightLagos = (due) => `${due}T22:30:00.000Z`; // 23:30 Lagos on the due date — on time
+  const bestRun = (service, stamp) => service.buildRevenueModel(onTimeBook(stamp), { now: FORECAST_NOW }).buyerProb.get('c1').best;
+
+  test('forecast: paid 23:30 Lagos on the due date is ON TIME; paid 00:30 Lagos the next day is LATE (23:30 UTC on the due date)', () => {
+    assert.strictEqual(bestRun(fc, beforeMidnightLagos), 1, 'three on-time payments: a best run of 100%');
+    assert.ok(bestRun(fc, afterMidnightLagos) < 1, 'three payments an hour after midnight Lagos are late, not on time');
+  });
+
+  test('MUTATION (forecast): reading the paid day as the UTC date turns three late payments into a perfect run — caught', () => {
+    const mutant = loadMutant('services/forecastService.js', [["const paidDay = (row) => lagosDateOf(row.paid_at) || '';", "const paidDay = (row) => String(row.paid_at || '').slice(0, 10);"]]);
+    assert.strictEqual(bestRun(mutant, afterMidnightLagos), 1, 'the mutant calls the late book perfect — the real assertion (< 1) fails on it');
+  });
+
+  test('the credit score on-time test uses the Lagos day too (it feeds the forecast per-buyer probability)', () => {
+    const { computeFromHistory } = require('../services/creditScoreService');
+    const history = (stamp) => ({
+      reservations: [{ escalation_stage: 'none', re_installment_plans: [{ re_installment_schedule: [{ status: 'paid', due_date: '2026-11-30', paid_at: stamp }] }] }],
+      promises: [], hardshipCount: 0,
+    });
+    assert.strictEqual(computeFromHistory(history('2026-11-30T22:30:00.000Z')).breakdown.default_history.default_events, 0, '23:30 Lagos on the due date: on time');
+    assert.strictEqual(computeFromHistory(history('2026-11-30T23:30:00.000Z')).breakdown.default_history.default_events, 1, '00:30 Lagos the next day: late');
+  });
+
+  test('a UTC month or day is never derived from a payment timestamp on the dashboard, group or forecast paths (static guard)', () => {
+    const bad = /paid_at[^;\n]*\.slice\(0,\s*(7|10)\)|\.toISOString\(\)\.slice\(0,\s*10\)\s*;\s*\n\s*const monthStart/;
+    for (const file of ['routes/dashboard.js', 'services/groupService.js', 'services/forecastService.js']) {
+      assert.ok(!bad.test(codeOnly(readSrc(file))), `${file} slices a UTC timestamp for a month/day`);
+    }
+    for (const file of ['services/escrowService.js', 'services/forecastService.js', 'services/groupService.js']) {
+      assert.ok(!/new Intl\.DateTimeFormat/.test(codeOnly(readSrc(file))), `${file} must use utils/lagosTime, not its own formatter`);
+    }
+    assert.ok(/require\('\.\.\/utils\/lagosTime'\)/.test(readSrc('services/escrowService.js')), 'escrow shares the one definition');
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Follow-up batch — the remaining Lagos-time money figures (investor report,
+// payments list filters, rep performance / leaderboard, the AI assistant's
+// month and "yesterday"), GET /payments naming its columns, and the phone
+// layout of the payments history.
+// ─────────────────────────────────────────────────────────────────────────
+async function runLagosMoneyFollowUpTests() {
+  const express = require('express');
+  const nodeFs = require('fs');
+  const Module = require('module');
+  const lagos = require('../utils/lagosTime');
+  const { supabaseRaw } = require('../middleware/orgContext');
+  const srcPath = (rel) => path.join(__dirname, '..', rel);
+  const readSrc = (rel) => nodeFs.readFileSync(srcPath(rel), 'utf8');
+  const readFrontend = (name) => nodeFs.readFileSync(path.join(__dirname, '..', '..', 'frontend', name), 'utf8');
+  const codeOnly = (text) => text.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+  const quiet = async (fn) => {
+    const warn = console.warn; console.warn = () => {};
+    try { return await fn(); } finally { console.warn = warn; }
+  };
+  function loadMutant(rel, replacements) {
+    const file = srcPath(rel);
+    let text = nodeFs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+    for (const [from, to] of replacements) {
+      assert.strictEqual(text.split(from).length - 1, 1, `mutation target must occur exactly once in ${rel}: ${from}`);
+      text = text.replace(from, () => to);
+    }
+    const m = new Module(file, module);
+    m.filename = file;
+    m.paths = Module._nodeModulePaths(path.dirname(file));
+    m._compile(text, file);
+    return m.exports;
+  }
+
+  section('Lagos time — the money figures that were still reading the UTC day (investor report, payments list, rep performance, AI assistant)');
+
+  test('lagosTime.dateRangeBounds: a bare from/to is a LAGOS day; a timestamp or a non-date passes through untouched', () => {
+    assert.deepStrictEqual(lagos.dateRangeBounds('2026-12-01', '2026-12-31'),
+      { gte: '2026-11-30T23:00:00.000Z', lt: '2026-12-31T23:00:00.000Z', lte: null });
+    assert.deepStrictEqual(lagos.dateRangeBounds('2026-12-31', '2026-12-31'),
+      { gte: '2026-12-30T23:00:00.000Z', lt: '2026-12-31T23:00:00.000Z', lte: null }, 'one day: 00:00 Lagos to the next 00:00 Lagos');
+    assert.deepStrictEqual(lagos.dateRangeBounds('2026-12-01T05:00:00Z', '2026-12-31T05:00:00Z'),
+      { gte: '2026-12-01T05:00:00Z', lt: null, lte: '2026-12-31T05:00:00Z' });
+    assert.deepStrictEqual(lagos.dateRangeBounds(null, undefined), { gte: null, lt: null, lte: null });
+    assert.deepStrictEqual(lagos.dateRangeBounds('2026-13-45', 'tomorrow'), { gte: '2026-13-45', lt: null, lte: 'tomorrow' },
+      'a value that is not a real date is not rewritten; the database refuses it as it always did');
+    assert.strictEqual(lagos.addDays('2026-12-31', 1), '2027-01-01');
+    assert.strictEqual(lagos.addDays('2028-03-01', -1), '2028-02-29');
+    assert.ok(lagos.isBareDate('2028-02-29') && !lagos.isBareDate('2027-02-29') && !lagos.isBareDate('2026-12-01T00:00:00Z'));
+  });
+
+  // ── 1. Payments list: from / to ─────────────────────────────────────────
+  const payRow = (id, paid_at, over = {}) => ({
+    id, organization_id: 'org-p', schedule_id: `s-${id}`, amount: 100, method: 'bank_transfer', paid_at, created_at: paid_at,
+    overpayment: 0, reallocated_from_payment_id: null, voided_at: null, void_reason: null, payer_name: null,
+    vat_rate: null, vat_amount: null, vat_inclusive: null, idempotency_key: 'k-secret', provider_currency: null,
+    review_reason: null, reviewed_at: null, reviewed_by: 'u-reviewer', deleted_at: null, deleted_by: null, ...over,
+  });
+  async function getPayments(router, db, role, query = '', wrap = null) {
+    const app = express();
+    app.use((req, _res, next) => { req.orgId = 'org-p'; req.userId = 'u-1'; req.orgRole = role; req.orgBranchPermissions = null; req.user = { id: 'u-1', email: 'x@example.test' }; next(); });
+    app.use('/', router);
+    app.use((err, _req, res, _next) => res.status(err.statusCode || 500).json({ error: err.message, code: err.code }));
+    const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    try {
+      return await withFakeStore(db, async () => {
+        const restore = wrap ? wrap() : null;
+        try {
+          const res = await fetch(`http://127.0.0.1:${server.address().port}/${query}`);
+          return { status: res.status, body: await res.json() };
+        } finally { if (restore) restore(); }
+      });
+    } finally { server.close(); }
+  }
+  const paymentsRouter = require('../routes/payments');
+  const RANGE_DB = () => ({
+    re_payments: [
+      payRow('before', '2026-11-30T22:30:00.000Z'),      // 23:30 Lagos on 30 Nov
+      payRow('first-hour', '2026-11-30T23:30:00.000Z'),  // 00:30 Lagos on 1 Dec
+      payRow('mid', '2026-12-15T09:00:00.000Z'),
+      payRow('last-hour', '2026-12-31T22:30:00.000Z'),   // 23:30 Lagos on 31 Dec
+      payRow('after', '2026-12-31T23:30:00.000Z'),       // 00:30 Lagos on 1 Jan
+    ],
+  });
+  const idsOf = (res) => res.body.map((p) => p.id).sort();
+
+  await testAsync('GET /payments?from=2026-12-01&to=2026-12-31 is the whole Lagos month: 00:30 Lagos on the 1st is in, 23:30 Lagos on the 31st is in, the hour either side is out', async () => {
+    const res = await getPayments(paymentsRouter, RANGE_DB(), 'owner', '?from=2026-12-01&to=2026-12-31');
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(idsOf(res), ['first-hour', 'last-hour', 'mid']);
+  });
+
+  await testAsync('GET /payments: a single day (from = to) is that Lagos day, midnight to midnight', async () => {
+    const res = await getPayments(paymentsRouter, RANGE_DB(), 'owner', '?from=2026-12-31&to=2026-12-31');
+    assert.deepStrictEqual(idsOf(res), ['last-hour']);
+  });
+
+  await testAsync('GET /payments: a full timestamp is still trusted as given', async () => {
+    const res = await getPayments(paymentsRouter, RANGE_DB(), 'owner', '?from=2026-12-15T00:00:00.000Z&to=2026-12-31T22:30:00.000Z');
+    assert.deepStrictEqual(idsOf(res), ['last-hour', 'mid']);
+  });
+
+  await testAsync('MUTATION (payments list): reading a bare from as midnight UTC drops 00:30 Lagos on the 1st, and the UTC next-day for `to` lets in 00:30 Lagos on 1 Jan — both caught', async () => {
+    const mutant = loadMutant('routes/payments.js', [[
+      'const bounds = dateRangeBounds(req.query.from, req.query.to);',
+      "const bounds = { gte: req.query.from || null, lt: req.query.to ? new Date(Date.parse(req.query.to + 'T00:00:00.000Z') + 86400000).toISOString() : null, lte: null };",
+    ]]);
+    const res = await getPayments(mutant, RANGE_DB(), 'owner', '?from=2026-12-01&to=2026-12-31');
+    assert.deepStrictEqual(idsOf(res), ['after', 'last-hour', 'mid'],
+      'the old reading loses first-hour and gains after — the real assertion (first-hour, last-hour, mid) fails on it');
+  });
+
+  // The call the 'flaky' staging check made: from = to = one day. Walk payments
+  // across each Lagos midnight (an ordinary day, a month end, a year end) from 90
+  // minutes before to 90 minutes after, in 5-minute steps and at +-1 ms. The
+  // expected side of the line is decided by comparing instants against the
+  // boundary written out by hand, NOT by calling lagosDateOf, so the check does
+  // not grade the helper with itself.
+  const BOUNDARIES = [
+    { name: 'an ordinary day (Lagos midnight into 10 Dec)', at: '2026-12-09T23:00:00.000Z', before: '2026-12-09', after: '2026-12-10' },
+    { name: 'a month end (into 1 Dec)', at: '2026-11-30T23:00:00.000Z', before: '2026-11-30', after: '2026-12-01' },
+    { name: 'a year end (into 1 Jan 2027)', at: '2026-12-31T23:00:00.000Z', before: '2026-12-31', after: '2027-01-01' },
+  ];
+  const OFFSETS_MIN = [];
+  for (let m = -90; m <= 90; m += 5) OFFSETS_MIN.push(m);
+  for (const b of BOUNDARIES) {
+    await testAsync(`GET /payments?from=D&to=D across ${b.name}: every payment from 90 minutes before to 90 minutes after lands on exactly one side, and the instant itself opens the new day`, async () => {
+      const boundary = Date.parse(b.at);
+      const offsetsMs = [...OFFSETS_MIN.map((m) => m * 60_000), -1, 1];
+      const db = { re_payments: offsetsMs.map((ms) => payRow(`o${ms}`, new Date(boundary + ms).toISOString())) };
+      const wantAfter = offsetsMs.filter((ms) => ms >= 0).map((ms) => `o${ms}`).sort();
+      const wantBefore = offsetsMs.filter((ms) => ms < 0).map((ms) => `o${ms}`).sort();
+      for (let i = 0; i < 10; i += 1) {
+        const after = await getPayments(paymentsRouter, db, 'owner', `?from=${b.after}&to=${b.after}`);
+        const before = await getPayments(paymentsRouter, db, 'owner', `?from=${b.before}&to=${b.before}`);
+        assert.strictEqual(after.status, 200, `iteration ${i}: status`);
+        assert.strictEqual(before.status, 200, `iteration ${i}: status`);
+        assert.deepStrictEqual(idsOf(after), wantAfter, `iteration ${i}: the new day`);
+        assert.deepStrictEqual(idsOf(before), wantBefore, `iteration ${i}: the old day`);
+      }
+    });
+  }
+
+  // A fixed "now" at 23:59, 00:00 and 00:01 Lagos. The route has no clock of its
+  // own, so "today" is what a client computes from that now (overdueService
+  // .lagosToday, cross-checked against the hand-written Lagos day), and the
+  // payments are the ones recorded at that now and an hour and a minute either side.
+  const overdueSvcNow = require('../services/overdueService');
+  const FIXED_NOWS = [];
+  for (const b of [...BOUNDARIES, { name: 'a February end (into 1 Mar 2027)', at: '2027-02-28T23:00:00.000Z', before: '2027-02-28', after: '2027-03-01' }]) {
+    const boundary = Date.parse(b.at);
+    for (const [label, minutes] of [['23:59 Lagos', -1], ['00:00 Lagos', 0], ['00:01 Lagos', 1]]) {
+      FIXED_NOWS.push({ title: `${label} — ${b.name}`, now: new Date(boundary + minutes * 60_000), day: minutes < 0 ? b.before : b.after, boundary, b });
+    }
+  }
+  for (const f of FIXED_NOWS) {
+    await testAsync(`owner GET /payments?from=today&to=today x30 with now fixed at ${f.title}`, async () => {
+      assert.strictEqual(overdueSvcNow.lagosToday(f.now), f.day, 'the hand-written Lagos day and lagosToday agree about this instant');
+      const offsets = [-60, -1, 0, 1, 60].map((m) => m * 60_000);
+      const stamps = offsets.map((ms) => new Date(f.now.getTime() + ms).toISOString());
+      const db = { re_payments: stamps.map((iso, i) => payRow(`n${i}`, iso)) };
+      const want = stamps
+        .map((iso, i) => ({ i, day: Date.parse(iso) < f.boundary ? f.b.before : f.b.after }))
+        .filter((x) => x.day === f.day).map((x) => `n${x.i}`).sort();
+      assert.ok(want.length >= 1, 'the fixture has payments on the day being asked for');
+      const failures = [];
+      for (let i = 0; i < 30; i += 1) {
+        const res = await getPayments(paymentsRouter, db, 'owner', `?from=${f.day}&to=${f.day}`);
+        if (res.status !== 200 || JSON.stringify(idsOf(res)) !== JSON.stringify(want)) failures.push({ i, status: res.status, body: JSON.stringify(res.body).slice(0, 200) });
+      }
+      assert.deepStrictEqual(failures, [], `want ${want.join(',')}`);
+    });
+  }
+
+  await testAsync('GET /payments?from=D&to=D, 30 identical calls at once: every one answers 200 with the same rows', async () => {
+    const boundary = Date.parse('2026-12-09T23:00:00.000Z');
+    const db = { re_payments: [-61, -1, 0, 1, 59].map((m) => payRow(`c${m}`, new Date(boundary + m * 60_000).toISOString())) };
+    const calls = await Promise.all(Array.from({ length: 30 }, () => getPayments(paymentsRouter, db, 'owner', '?from=2026-12-10&to=2026-12-10')));
+    assert.ok(calls.every((c) => c.status === 200 && Array.isArray(c.body)), 'all 30 are 200 with an array');
+    for (const c of calls) assert.deepStrictEqual(idsOf(c), ['c0', 'c1', 'c59']);
+  });
+
+  // ── 2. GET /payments names its columns ──────────────────────────────────
+  // A capturing wrapper over the fake store: records each select() string, and
+  // can make the database "lack" a column the way a database without
+  // migration 104 / 105 does (PostgREST 42703).
+  const captureSelects = (lacking = () => false, errorFor = null) => {
+    const selects = [];
+    return {
+      selects,
+      wrap: () => {
+        const inner = supabaseRaw.from;
+        supabaseRaw.from = (table) => {
+          const b = inner(table);
+          if (table !== 're_payments') return b;
+          const realSelect = b.select;
+          b.select = (cols) => {
+            selects.push(cols);
+            const failure = errorFor ? errorFor(cols) : (lacking(cols) ? { code: '42703', message: 'column re_payments.reviewed_at does not exist' } : null);
+            if (failure) {
+              const dead = new Proxy({}, { get: (_t, k) => (k === 'then' ? (res, rej) => Promise.resolve({ data: null, error: failure }).then(res, rej) : () => dead) });
+              return dead;
+            }
+            return realSelect(cols);
+          };
+          return b;
+        };
+        return () => { supabaseRaw.from = inner; };
+      },
+    };
+  };
+  // The top-level column names of a select string (embedded resources dropped).
+  const columnsOf = (select) => {
+    const out = [];
+    let depth = 0;
+    let current = '';
+    for (const ch of select) {
+      if (ch === '(') depth += 1;
+      if (ch === ')') depth -= 1;
+      if (ch === ',' && depth === 0) { out.push(current.trim()); current = ''; } else current += ch;
+    }
+    out.push(current.trim());
+    return out.filter((c) => c && !c.includes('('));
+  };
+
+  await testAsync('GET /payments selects named columns, never *, and never organization_id, idempotency_key or the soft-delete stamp', async () => {
+    const cap = captureSelects();
+    const res = await getPayments(paymentsRouter, RANGE_DB(), 'owner', '', cap.wrap);
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(cap.selects.length, 1, 'one query when every column exists');
+    const cols = columnsOf(cap.selects[0]);
+    assert.ok(!cols.includes('*'), 'no select(*)');
+    for (const banned of ['organization_id', 'idempotency_key', 'deleted_at', 'deleted_by']) assert.ok(!cols.includes(banned), banned);
+    for (const needed of ['id', 'schedule_id', 'amount', 'method', 'paid_at', 'voided_at', 'void_reason', 'review_reason', 'reviewed_at']) {
+      assert.ok(cols.includes(needed), `${needed} is still returned — the payments screens read it`);
+    }
+  });
+
+  await testAsync('reviewed_by (a user id) is requested only for a role that may review: owner and sales director yes; collections, a sales rep and a branch manager no', async () => {
+    const asked = {};
+    for (const role of ['owner', 'sales_director', 'collections', 'sales_rep', 'branch_manager']) {
+      const cap = captureSelects();
+      const res = await getPayments(paymentsRouter, RANGE_DB(), role, '', cap.wrap);
+      assert.strictEqual(res.status, 200, role);
+      const cols = columnsOf(cap.selects[0]);
+      asked[role] = cols.includes('reviewed_by');
+      assert.ok(cols.includes('reviewed_at'), `${role} still sees whether a flag was reviewed`);
+    }
+    assert.deepStrictEqual(asked, { owner: true, sales_director: true, collections: false, sales_rep: false, branch_manager: false });
+  });
+
+  await testAsync('with a store that honours the column list (as PostgREST does), a role without payments.review gets no reviewed_by key at all, and the owner does', async () => {
+    const db = { re_payments: [payRow('p1', '2026-12-05T09:00:00.000Z', { review_reason: 'x', reviewed_at: '2026-12-06T09:00:00.000Z' })] };
+    const honouring = () => {
+      const base = supabaseRaw.from;
+      supabaseRaw.from = (table) => {
+        const b = base(table);
+        if (table !== 're_payments') return b;
+        const sel = b.select;
+        const then = b.then;
+        let keep = null;
+        b.select = (cols) => { keep = columnsOf(cols); return sel(cols); };
+        b.then = (res, rej) => then.call(b, (r) => res(r && Array.isArray(r.data) && keep
+          ? { ...r, data: r.data.map((row) => Object.fromEntries(Object.entries(row).filter(([k]) => keep.includes(k)))) }
+          : r), rej);
+        return b;
+      };
+      return () => { supabaseRaw.from = base; };
+    };
+    const collections = await getPayments(paymentsRouter, db, 'collections', '', honouring);
+    assert.ok(!('reviewed_by' in collections.body[0]), 'no reviewed_by for collections');
+    assert.ok(!('idempotency_key' in collections.body[0]) && !('organization_id' in collections.body[0]));
+    assert.strictEqual(collections.body[0].reviewed_at, '2026-12-06T09:00:00.000Z');
+    const owner = await getPayments(paymentsRouter, db, 'owner', '', honouring);
+    assert.strictEqual(owner.body[0].reviewed_by, 'u-reviewer');
+  });
+
+  await testAsync('a database without migration 105 (no reviewed_at) or 104 (no review_reason) still serves the list: the column set steps down', async () => {
+    const cap = captureSelects((cols) => /reviewed_at/.test(cols));
+    const res = await getPayments(paymentsRouter, RANGE_DB(), 'owner', '', cap.wrap);
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(cap.selects.length, 2);
+    assert.ok(!/reviewed_at|reviewed_by/.test(cap.selects[1]) && /review_reason/.test(cap.selects[1]));
+
+    const cap2 = captureSelects((cols) => /review_reason|reviewed_at/.test(cols));
+    const res2 = await getPayments(paymentsRouter, RANGE_DB(), 'collections', '', cap2.wrap);
+    assert.strictEqual(res2.status, 200);
+    assert.strictEqual(cap2.selects.length, 3);
+    assert.ok(!/review/.test(cap2.selects[2]) && /schedule_id/.test(cap2.selects[2]) && /amount/.test(cap2.selects[2]), 'base columns only');
+  });
+
+  await testAsync('an error that is not a missing column is not swallowed by the step-down', async () => {
+    const cap = captureSelects(() => false, () => ({ code: '57014', message: 'canceling statement due to statement timeout' }));
+    const res = await getPayments(paymentsRouter, RANGE_DB(), 'owner', '', cap.wrap);
+    assert.strictEqual(res.status, 500);
+    assert.strictEqual(cap.selects.length, 1, 'tried once, not retried with fewer columns');
+  });
+
+  test('the payments list never goes back to select(*), and the history screen reads only columns the list returns', () => {
+    const route = codeOnly(readSrc('routes/payments.js'));
+    const listStart = route.indexOf("router.get('/', requirePermission('payments.read')");
+    const listEnd = route.indexOf("router.get('/schedule'");
+    assert.ok(listStart > 0 && listEnd > listStart);
+    assert.ok(!/select\(\s*['"`]\*/.test(route.slice(listStart, listEnd)), "GET / must not select('*')");
+    const returned = new Set(['id', 'schedule_id', 'amount', 'paystack_reference', 'method', 'paid_at', 'created_at', 'overpayment', 'reallocated_from_payment_id',
+      'voided_at', 'void_reason', 'payer_name', 'vat_rate', 'vat_amount', 'vat_inclusive', 'provider_currency', 'review_reason', 'reviewed_at', 'reviewed_by', 're_installment_schedule']);
+    const screens = readFrontend('screens.js');
+    const history = screens.slice(screens.indexOf("if (tab === 'history')"), screens.indexOf("if (['all', 'overdue', 'due_week']"));
+    const used = new Set([...history.matchAll(/\brow\.([a-z_]+)/g)].map((m) => m[1]));
+    for (const col of used) assert.ok(returned.has(col), `the history screen reads row.${col}, which GET /payments does not return`);
+    assert.ok(used.size >= 6, 'the check found the columns the screen reads');
+  });
+
+  // ── 3. Investor report ──────────────────────────────────────────────────
+  const investor = require('../services/investorReportService');
+  const investorDb = (payments) => ({
+    re_projects: [{ id: 'pj', organization_id: 'org-i', name: 'Alpha', location: 'Lekki', status: 'active', total_units: 5 }],
+    re_units: [{ id: 'u1', organization_id: 'org-i', project_id: 'pj', status: 'sold', list_price: 1000 }],
+    re_reservations: [{ id: 'r1', organization_id: 'org-i', status: 'confirmed', unit_id: 'u1', created_at: '2026-01-01T00:00:00Z', re_units: { project_id: 'pj', list_price: 1000 }, re_installment_plans: [] }],
+    re_contractor_payments: [],
+    re_payments: payments.map(([amount, paid_at], i) => ({
+      id: `ip${i}`, organization_id: 'org-i', amount, vat_amount: null, paid_at, voided_at: null,
+      re_installment_schedule: { re_installment_plans: { re_reservations: { property_type: 'off_plan', re_units: { project_id: 'pj' } } } },
+    })),
+  });
+  const investorRow = async (service, payments, options) => quiet(async () => {
+    const report = await withFakeStore(investorDb(payments), () => service.getInvestorReport('org-i', null, options));
+    return { month: report.projects[0].collected_this_month, total: report.projects[0].collected_total };
+  });
+  const INV_PAYMENTS = [[100, '2026-11-30T23:30:00.000Z'], [200, '2026-11-30T22:30:00.000Z'], [400, '2026-12-10T09:00:00.000Z']];
+
+  await testAsync('investor report: "collected this month" is the Lagos month — 00:30 Lagos on 1 Dec counts as December, 23:30 Lagos on 30 Nov as November', async () => {
+    assert.deepStrictEqual(await investorRow(investor, INV_PAYMENTS, { now: new Date('2026-12-15T10:00:00Z') }), { month: 500, total: 700 });
+  });
+
+  await testAsync('investor report: in the first minutes of a Lagos month that is still the previous UTC day, "this month" is the new month', async () => {
+    const payments = [[300, '2026-12-20T09:00:00.000Z'], [50, '2026-12-31T23:05:00.000Z']];
+    assert.deepStrictEqual(await investorRow(investor, payments, { now: new Date('2026-12-31T23:10:00Z') }), { month: 50, total: 350 });
+  });
+
+  await testAsync('investor report: a from/to window is Lagos days — the whole of the last day is in (it used to end at its own midnight UTC)', async () => {
+    const payments = [[1, '2026-11-30T22:30:00.000Z'], [2, '2026-11-30T23:30:00.000Z'], [4, '2026-12-15T09:00:00.000Z'], [8, '2026-12-31T22:30:00.000Z'], [16, '2026-12-31T23:30:00.000Z']];
+    const got = await investorRow(investor, payments, { from: '2026-12-01', to: '2026-12-31', now: new Date('2027-01-05T10:00:00Z') });
+    assert.strictEqual(got.total, 2 + 4 + 8);
+  });
+
+  await testAsync('MUTATION (investor report): the UTC day of paid_at, and the bare from/to, are both caught', async () => {
+    const dayMutant = loadMutant('services/investorReportService.js', [["(lagosDateOf(p.paid_at) || '') >= monthStart", "(p.paid_at || '').slice(0, 10) >= monthStart"]]);
+    assert.deepStrictEqual(await investorRow(dayMutant, INV_PAYMENTS, { now: new Date('2026-12-15T10:00:00Z') }), { month: 400, total: 700 },
+      'the UTC day pushes the 00:30 payment into November — the real assertion (500) fails on it');
+    const rangeMutant = loadMutant('services/investorReportService.js', [['const bounds = dateRangeBounds(from, to);', 'const bounds = { gte: from || null, lt: null, lte: to || null };']]);
+    const payments = [[2, '2026-11-30T23:30:00.000Z'], [8, '2026-12-31T22:30:00.000Z']];
+    const got = await investorRow(rangeMutant, payments, { from: '2026-12-01', to: '2026-12-31', now: new Date('2027-01-05T10:00:00Z') });
+    assert.strictEqual(got.total, 0, 'the bare dates read as midnight UTC drop both — the real answer is 10');
+  });
+
+  // ── 4. Rep performance (month start) and the leaderboard period ─────────
+  const commission = require('../services/commissionService');
+  const repDb = (reservations) => ({
+    re_sales_reps: [{ id: 'rep1', organization_id: 'org-c', active: true, commission_rate: 2, users: { id: 'u9', full_name: 'Ada', email: 'ada@example.test' } }],
+    re_reservations: reservations.map(([id, created_at]) => ({ id, organization_id: 'org-c', sales_rep_id: 'rep1', status: 'confirmed', created_at, re_units: { list_price: 100, project_id: 'pj' }, re_installment_plans: [] })),
+    re_commissions: [],
+  });
+  const thisMonthCount = async (service, reservations, now) => quiet(async () => {
+    const rows = await withFakeStore(repDb(reservations), () => service.repPerformance('org-c', { now: new Date(now) }));
+    return rows[0].reservations_this_month;
+  });
+
+  await testAsync('rep performance: a deal logged at 00:30 Lagos on the 1st (23:30 UTC the day before) is this month\'s, and one at 23:30 Lagos on the last day is last month\'s', async () => {
+    const reservations = [['a', '2026-11-30T23:30:00.000Z'], ['b', '2026-11-30T22:30:00.000Z'], ['c', '2026-12-10T09:00:00.000Z']];
+    assert.strictEqual(await thisMonthCount(commission, reservations, '2026-12-15T10:00:00Z'), 2);
+  });
+
+  await testAsync('rep performance: at 00:10 Lagos on 1 Jan (still 31 Dec in UTC) "this month" is January — only the deal logged after midnight Lagos counts', async () => {
+    const reservations = [['a', '2026-12-20T09:00:00.000Z'], ['b', '2026-12-31T23:05:00.000Z']];
+    assert.strictEqual(await thisMonthCount(commission, reservations, '2026-12-31T23:10:00Z'), 1);
+  });
+
+  await testAsync('MUTATION (rep performance): the UTC month start and the UTC day of created_at are caught', async () => {
+    const mutant = loadMutant('services/commissionService.js', [
+      ['const monthStartIso = monthStartOfDate(lagosToday(now));', 'const monthStart = new Date(now); monthStart.setUTCDate(1); const monthStartIso = monthStart.toISOString().slice(0, 10);'],
+      ["(lagosDateOf(r.created_at) || '') >= monthStartIso", "(r.created_at || '').slice(0, 10) >= monthStartIso"],
+    ]);
+    assert.strictEqual(await thisMonthCount(mutant, [['a', '2026-11-30T23:30:00.000Z'], ['b', '2026-11-30T22:30:00.000Z'], ['c', '2026-12-10T09:00:00.000Z']], '2026-12-15T10:00:00Z'), 1,
+      'the mutant calls the 00:30 deal November\'s — the real answer is 2');
+    assert.strictEqual(await thisMonthCount(mutant, [['a', '2026-12-20T09:00:00.000Z'], ['b', '2026-12-31T23:05:00.000Z']], '2026-12-31T23:10:00Z'), 2,
+      'the mutant\'s month is still December at 00:10 Lagos on 1 Jan — the real answer is 1');
+  });
+
+  const leaderboardDeals = async (service, reservations, range) => quiet(async () => {
+    const rows = await withFakeStore(repDb(reservations), () => service.leaderboard('org-c', range));
+    return rows[0].deals_closed;
+  });
+  const LB = [['in-first', '2026-11-30T23:30:00.000Z'], ['out-before', '2026-11-30T22:30:00.000Z'], ['in-last', '2026-12-31T22:30:00.000Z'], ['out-after', '2026-12-31T23:30:00.000Z']];
+
+  await testAsync('leaderboard: a Reports period of bare dates (1 Dec to 31 Dec) is the Lagos month — both edge deals in, both a minute outside out', async () => {
+    assert.strictEqual(await leaderboardDeals(commission, LB, { from: '2026-12-01', to: '2026-12-31' }), 2);
+  });
+
+  await testAsync('MUTATION (leaderboard): bare dates read as midnight UTC lose both edge deals — caught', async () => {
+    const mutant = loadMutant('services/commissionService.js', [['const bounds = dateRangeBounds(from, to);', 'const bounds = { gte: from || null, lt: null, lte: to || null };']]);
+    assert.strictEqual(await leaderboardDeals(mutant, LB, { from: '2026-12-01', to: '2026-12-31' }), 0, 'the real answer is 2');
+  });
+
+  // ── 5. AI assistant: this month / last month, same day, "yesterday" ─────
+  const assistant = require('../services/aiAssistantService');
+  const sameDayDb = (payments) => ({ re_payments: payments.map(([amount, paid_at], i) => ({ id: `ap${i}`, organization_id: 'org-a', amount, paid_at, voided_at: null })) });
+  const sameDay = async (service, payments, now) => withFakeStore(sameDayDb(payments), () => service.sameDayMonthOverMonthCollections('org-a', new Date(now)));
+  const AI_PAYMENTS = [
+    [1, '2026-10-31T22:30:00.000Z'],   // 23:30 Lagos on 31 Oct — October, before last month's window
+    [2, '2026-10-31T23:30:00.000Z'],   // 00:30 Lagos on 1 Nov — the FIRST hour of last month
+    [4, '2026-11-15T14:00:00.000Z'],   // afternoon of the same day number last month
+    [8, '2026-11-15T23:30:00.000Z'],   // 00:30 Lagos on 16 Nov — after "the same point"
+    [16, '2026-11-30T22:30:00.000Z'],  // 23:30 Lagos on 30 Nov
+    [32, '2026-11-30T23:30:00.000Z'],  // 00:30 Lagos on 1 Dec — this month
+    [64, '2026-12-10T09:00:00.000Z'],
+  ];
+
+  await testAsync('AI assistant, same point last month: this month starts at 00:00 Lagos on the 1st, and last month\'s window runs from its first Lagos hour to the END of the same day number', async () => {
+    assert.deepStrictEqual(await sameDay(assistant, AI_PAYMENTS, '2026-12-15T10:00:00Z'),
+      { this_month_to_date: 32 + 64, last_month_same_point: 2 + 4 });
+  });
+
+  await testAsync('AI assistant, month-end: on the 31st, last month (30 days) is compared to its own last day, never 1 Dec', async () => {
+    const payments = [[1, '2026-11-30T14:00:00.000Z'], [2, '2026-12-01T10:00:00.000Z'], [4, '2026-12-20T10:00:00.000Z']];
+    const got = await sameDay(assistant, payments, '2026-12-31T10:00:00Z');
+    assert.strictEqual(got.last_month_same_point, 1, '1 Dec 10:00 UTC is this month — it is not "the 31st of November"');
+    assert.strictEqual(got.this_month_to_date, 2 + 4);
+  });
+
+  await testAsync('MUTATION (AI assistant): the old bare-date window, and the unclamped day, are both caught', async () => {
+    const oldWindow = loadMutant('services/aiAssistantService.js', [[
+      ".gte('paid_at', lagosDayStartInstant(lastMonthStart))\n      .lt('paid_at', lagosDayStartInstant(addDays(lastMonthSameDay, 1))).is('voided_at', null),",
+      ".gte('paid_at', lastMonthStart).lte('paid_at', lastMonthSameDay).is('voided_at', null),",
+    ]]);
+    assert.strictEqual((await sameDay(oldWindow, AI_PAYMENTS, '2026-12-15T10:00:00Z')).last_month_same_point, 0,
+      'a bare lte stops at midnight UTC, so the whole of the same day is lost — the real answer is 6');
+    const unclamped = loadMutant('services/aiAssistantService.js', [['const lastMonthSameDay = candidate > lastMonthLastDay ? lastMonthLastDay : candidate;', 'const lastMonthSameDay = candidate;']]);
+    const payments = [[1, '2026-11-30T14:00:00.000Z'], [2, '2026-12-01T10:00:00.000Z']];
+    assert.strictEqual((await sameDay(unclamped, payments, '2026-12-31T10:00:00Z')).last_month_same_point, 3, 'the unclamped day reaches into this month — the real answer is 1');
+  });
+
+  const highScoreDb = () => ({
+    re_installment_schedule: [
+      { id: 's14', organization_id: 'org-a', status: 'overdue', due_date: '2026-12-14', re_installment_plans: { re_reservations: { re_customers: { id: 'cA', full_name: 'Ada', credit_score: 90 } } } },
+      { id: 's13', organization_id: 'org-a', status: 'overdue', due_date: '2026-12-13', re_installment_plans: { re_reservations: { re_customers: { id: 'cB', full_name: 'Bayo', credit_score: 90 } } } },
+    ],
+  });
+  const newDefaulters = (service, now) => withFakeStore(highScoreDb(), () => service.findNewHighScoreDefaulters('org-a', new Date(now)));
+
+  await testAsync('AI assistant, "yesterday": at 00:30 Lagos on 15 Dec (23:30 UTC on the 14th) yesterday is the 14th, not the 13th', async () => {
+    assert.deepStrictEqual(await newDefaulters(assistant, '2026-12-14T23:30:00Z'), ['Ada']);
+    assert.deepStrictEqual(await newDefaulters(assistant, '2026-12-15T10:00:00Z'), ['Ada'], 'mid-day: the same answer');
+  });
+
+  await testAsync('MUTATION (AI assistant "yesterday"): the UTC date a day ago names the 13th in that hour — caught', async () => {
+    const mutant = loadMutant('services/aiAssistantService.js', [['const yesterday = addDays(lagosToday(now), -1);', 'const yesterday = new Date(now.getTime() - 86_400_000).toISOString().slice(0, 10);']]);
+    assert.deepStrictEqual(await newDefaulters(mutant, '2026-12-14T23:30:00Z'), ['Bayo'], 'the real answer is Ada');
+  });
+
+  await testAsync('AI assistant, the month\'s collections by project filter on the Lagos month\'s first instant, not the bare date', async () => {
+    const seen = [];
+    await withFakeStore({ re_payments: [] }, async () => {
+      const fake = supabaseRaw.from;
+      supabaseRaw.from = (table) => {
+        const b = fake(table);
+        const g = b.gte;
+        b.gte = (c, v) => { if (c === 'paid_at') seen.push(v); return g.call(b, c, v); };
+        return b;
+      };
+      try { await assistant.gatherCategoryContext('org-a', 'collections', {}, new Date('2026-12-15T10:00:00Z')); } finally { supabaseRaw.from = fake; }
+    });
+    assert.deepStrictEqual(seen, ['2026-11-30T23:00:00.000Z']);
+  });
+
+  test('none of the files filters a timestamp on a bare date or reads the UTC day of one (static guard)', () => {
+    const ai = codeOnly(readSrc('services/aiAssistantService.js'));
+    assert.ok(!/gte\('paid_at', (thisMonthStart|lastMonthStart)\)/.test(ai) && !/lte\('paid_at', lastMonthSameDay\)/.test(ai));
+    assert.ok(!/Date\.now\(\) - 86_400_000\)\.toISOString\(\)\.slice\(0, 10\)/.test(ai), 'yesterday is the Lagos day');
+    assert.ok(!/paid_at[^;\n]*\.slice\(0,\s*10\)/.test(codeOnly(readSrc('services/investorReportService.js'))));
+    const comm = codeOnly(readSrc('services/commissionService.js'));
+    assert.ok(!/setUTCDate\(1\)/.test(comm) && !/created_at[^;\n]*\.slice\(0,\s*10\)/.test(comm));
+    const route = readSrc('routes/payments.js');
+    assert.ok(/dateRangeBounds/.test(route) && !/setUTCDate\(nextDay\.getUTCDate\(\) \+ 1\)/.test(route));
+  });
+
+  // ── 6. Payments history on a phone ──────────────────────────────────────
+  section('Payments → History at 390px — Receipt and Void stay on screen');
+
+  test('the history rows carry the phone-layout hooks, and the table is wrapped so the rules cannot leak onto other tables', () => {
+    const screens = readFrontend('screens.js');
+    const history = screens.slice(screens.indexOf("if (tab === 'history')"), screens.indexOf("if (['all', 'overdue', 'due_week']"));
+    assert.ok(/<div class="pay-history-table">' \+ card\(null, table\(/.test(history), 'the card is wrapped');
+    for (const hook of ['pay-history-row', 'pay-date', 'pay-buyer', 'pay-amount', 'pay-amt', 'pay-actions']) assert.ok(history.includes(hook), hook);
+    assert.ok(/data-receipt/.test(history) && /data-void/.test(history), 'both actions are still rendered');
+  });
+
+  test('the card layout (grid rows, hidden header) lives inside the 640px block only; the one desktop rule just lets a void reason wrap', () => {
+    const css = readFrontend('realestate.css').replace(/\r\n/g, '\n');
+    const first = css.indexOf('tr.pay-history-row');
+    assert.ok(first > 0);
+    const mediaStart = css.lastIndexOf('@media (max-width: 640px) {', first);
+    assert.ok(mediaStart > 0, 'the first row rule is inside a 640px media block');
+    const mediaEnd = css.indexOf('\n}\n', mediaStart);
+    for (const needle of ['tr.pay-history-row', '.pay-history-table table.data']) {
+      const lastAt = css.lastIndexOf(needle);
+      assert.ok(css.indexOf(needle) > mediaStart && lastAt < mediaEnd, `${needle} rules are all inside the 640px block`);
+    }
+    assert.ok(/tr\.pay-history-row > td\.pay-actions \{[^}]*grid-column: 1 \/ -1/.test(css), 'actions get a full-width line of their own');
+    assert.ok(/\.pay-history-table table\.data thead \{ display: none; \}/.test(css));
+    assert.ok(/tr\.pay-history-row > td\.hide-mobile \{ display: none; \}/.test(css), 'the block rule must not un-hide the hide-mobile columns');
+    assert.ok(/td\.pay-actions \{[^}]*justify-content: flex-start/.test(css), 'actions sit left, clear of the fixed chat bubble');
+    // The desktop rule: a void reason is a sentence, so it wraps instead of widening the table past its card.
+    const desktop = css.indexOf('.pay-history-table td.pay-amount .cell-meta');
+    assert.ok(desktop > 0 && desktop < mediaStart, 'the wrap rule is outside the phone block');
+    assert.ok(/\.pay-history-table td\.pay-amount \.cell-meta \{[^}]*white-space: normal;[^}]*max-width: 280px/.test(css));
+  });
+
+  test('SHELL_CACHE moved with the CSS and JS change', () => {
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v14';/);
+  });
+}
+
 (async () => {
   // Each of these swaps supabaseAdmin.from for the duration of its own
   // suite and restores it afterward (see each function's own withFake*
@@ -8807,6 +9836,8 @@ async function runPaystackWebhookEndToEndTests() {
   await runPortalGapsBatchTwoTests();
   await runEscrowForecastTests();
   await runPaystackWebhookEndToEndTests();
+  await runSmallFixesBatchTests();
+  await runLagosMoneyFollowUpTests();
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

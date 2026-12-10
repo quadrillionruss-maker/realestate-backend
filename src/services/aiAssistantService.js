@@ -25,6 +25,7 @@
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosToday } = require('./overdueService');
+const { monthStartOfDate, lagosDayStartInstant, addDays } = require('../utils/lagosTime');
 const defaultRisk = require('./defaultRiskService');
 const projectHealth = require('./projectHealthService');
 const commissions = require('./commissionService');
@@ -123,12 +124,17 @@ function resolveRefsInText(text, nameByRef) {
 }
 
 // ── Base context — always included, every category ───────────────────────
-async function gatherBaseContext(orgId, tokenizer) {
-  const today = lagosToday();
-  const thisMonthStart = `${today.slice(0, 7)}-01`;
+async function gatherBaseContext(orgId, tokenizer, now = new Date()) {
+  const today = lagosToday(now);
+  const thisMonthStart = monthStartOfDate(today);
   const lastMonthDate = new Date(`${thisMonthStart}T00:00:00Z`);
   lastMonthDate.setUTCMonth(lastMonthDate.getUTCMonth() - 1);
   const lastMonthStart = lastMonthDate.toISOString().slice(0, 7) + '-01';
+  // paid_at is a timestamptz: a bare date in a filter is read as midnight UTC
+  // (01:00 Lagos), so the month's first hour would fall out of it. Filter on the
+  // instant the Lagos month actually begins (utils/lagosTime).
+  const thisMonthStartAt = lagosDayStartInstant(thisMonthStart);
+  const lastMonthStartAt = lagosDayStartInstant(lastMonthStart);
 
   const [
     { data: thisMonthPayments }, { data: lastMonthPayments },
@@ -136,9 +142,9 @@ async function gatherBaseContext(orgId, tokenizer) {
     { data: agentActions }, communicationEffectiveness, playbook,
   ] = await Promise.all([
     supabaseAdmin.from('re_payments').select('amount').eq('organization_id', orgId)
-      .gte('paid_at', thisMonthStart).is('voided_at', null),
+      .gte('paid_at', thisMonthStartAt).is('voided_at', null),
     supabaseAdmin.from('re_payments').select('amount').eq('organization_id', orgId)
-      .gte('paid_at', lastMonthStart).lt('paid_at', thisMonthStart).is('voided_at', null),
+      .gte('paid_at', lastMonthStartAt).lt('paid_at', thisMonthStartAt).is('voided_at', null),
     supabaseAdmin.from('re_installment_schedule')
       .select(`amount_due, due_date, re_installment_plans!inner(re_reservations!inner(
         id, re_customers(id, full_name)))`)
@@ -217,14 +223,14 @@ async function gatherBaseContext(orgId, tokenizer) {
 }
 
 // ── Category-specific context — added on top of the base above ───────────
-async function gatherCategoryContext(orgId, category, tokenizer) {
+async function gatherCategoryContext(orgId, category, tokenizer, now = new Date()) {
   if (category === 'collections') {
     const { data } = await supabaseAdmin
       .from('re_payments')
       .select('amount, re_installment_schedule!inner(re_installment_plans!inner(re_reservations!inner(re_units!inner(re_projects(name)))))')
       .eq('organization_id', orgId)
       .is('voided_at', null)
-      .gte('paid_at', `${lagosToday().slice(0, 7)}-01`);
+      .gte('paid_at', lagosDayStartInstant(monthStartOfDate(lagosToday(now))));
     const byProject = new Map();
     for (const row of data || []) {
       const name = row.re_installment_schedule?.re_installment_plans?.re_reservations?.re_units?.re_projects?.name || 'Unassigned';
@@ -632,20 +638,28 @@ const PROJECT_HEALTH_THRESHOLD = 60; // matches projectHealthService.CRITICAL_TH
 const NEW_OVERDUE_SURGE_THRESHOLD = 5;
 const HIGH_CREDIT_THRESHOLD = 80; // matches creditScoreService's "excellent" tier floor
 
-async function sameDayMonthOverMonthCollections(orgId) {
-  const today = lagosToday();
+async function sameDayMonthOverMonthCollections(orgId, now = new Date()) {
+  const today = lagosToday(now);
   const dayOfMonth = Number(today.slice(8, 10));
-  const thisMonthStart = `${today.slice(0, 7)}-01`;
+  const thisMonthStart = monthStartOfDate(today);
   const lastMonthDate = new Date(`${thisMonthStart}T00:00:00Z`);
   lastMonthDate.setUTCMonth(lastMonthDate.getUTCMonth() - 1);
   const lastMonthStart = lastMonthDate.toISOString().slice(0, 7) + '-01';
-  const lastMonthSameDay = new Date(Date.parse(lastMonthStart) + (dayOfMonth - 1) * 86_400_000).toISOString().slice(0, 10);
+  // The same day of last month, never later than last month's own last day:
+  // on 31 Dec "the 31st of November" is 1 Dec, which is this month.
+  const lastMonthLastDay = addDays(thisMonthStart, -1);
+  const candidate = addDays(lastMonthStart, dayOfMonth - 1);
+  const lastMonthSameDay = candidate > lastMonthLastDay ? lastMonthLastDay : candidate;
 
+  // Instants, not bare dates (a bare date is midnight UTC = 01:00 Lagos). Last
+  // month's window runs to the END of that Lagos day: before this, `lte` a bare
+  // date stopped at its midnight and left the whole of "the same day" out.
   const [{ data: thisMonth }, { data: lastMonth }] = await Promise.all([
     supabaseAdmin.from('re_payments').select('amount').eq('organization_id', orgId)
-      .gte('paid_at', thisMonthStart).is('voided_at', null),
+      .gte('paid_at', lagosDayStartInstant(thisMonthStart)).is('voided_at', null),
     supabaseAdmin.from('re_payments').select('amount').eq('organization_id', orgId)
-      .gte('paid_at', lastMonthStart).lte('paid_at', lastMonthSameDay).is('voided_at', null),
+      .gte('paid_at', lagosDayStartInstant(lastMonthStart))
+      .lt('paid_at', lagosDayStartInstant(addDays(lastMonthSameDay, 1))).is('voided_at', null),
   ]);
   return {
     this_month_to_date: round2((thisMonth || []).reduce((s, p) => s + Number(p.amount || 0), 0)),
@@ -653,8 +667,10 @@ async function sameDayMonthOverMonthCollections(orgId) {
   };
 }
 
-async function findNewHighScoreDefaulters(orgId) {
-  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+async function findNewHighScoreDefaulters(orgId, now = new Date()) {
+  // Yesterday on the Lagos calendar. `Date.now() - 24h` read as a UTC date is
+  // the wrong day for the hour between 00:00 and 01:00 Lagos.
+  const yesterday = addDays(lagosToday(now), -1);
   const { data } = await supabaseAdmin
     .from('re_installment_schedule')
     .select(`due_date, re_installment_plans!inner(re_reservations!inner(
@@ -675,11 +691,11 @@ async function findNewHighScoreDefaulters(orgId) {
 // (the common case — most days are quiet, and a quiet day files nothing).
 // alreadyFiledToday guards against calling this twice for the same org on
 // the same date (jobs/daily.js's own per-run dedup, checked by the caller).
-async function checkProactiveInsights(orgId, { newOverdueCount = 0 } = {}) {
+async function checkProactiveInsights(orgId, { newOverdueCount = 0, now = new Date() } = {}) {
   const [collectionsComparison, criticalProjects, newHighScoreDefaulters] = await Promise.all([
-    sameDayMonthOverMonthCollections(orgId),
+    sameDayMonthOverMonthCollections(orgId, now),
     projectHealth.criticalProjects(orgId),
-    findNewHighScoreDefaulters(orgId),
+    findNewHighScoreDefaulters(orgId, now),
   ]);
 
   let trigger = null;
@@ -741,4 +757,7 @@ module.exports = {
   summarizeFeedback,
   // Exported for logic.test.js — pure, no database, directly unit-testable.
   extractConfidenceBlock,
+  // Exported for logic.test.js — the two Lagos-boundary reads behind the proactive insight.
+  sameDayMonthOverMonthCollections,
+  findNewHighScoreDefaulters,
 };

@@ -3702,11 +3702,19 @@
                 ' installments · ' + naira(plan.total_amount) + ' · from ' + esc(fmtDate(plan.start_date)) + '</div>' +
                 '<div class="mt-1">' + openRows.map(scheduleRow).join('') + '</div>' +
                 (paidRows.length
-                  ? '<div class="sched-paid-summary">' +
-                      '<span class="page-sub">' + R.plural(paidRows.length, 'paid installment') + ' — ' + esc(naira(paidTotal)) + ' total</span>' +
-                      '<button class="btn-quiet" data-toggle-paid="' + esc(r.id) + '">Show</button>' +
-                    '</div>' +
-                    '<div class="hidden" data-paid-rows="' + esc(r.id) + '">' + paidRows.map(scheduleRow).join('') + '</div>'
+                  // A paid installment folds away — but a payment that needs
+                  // review must not be hidden behind that fold, so the group
+                  // opens by itself while any row in it is awaiting review.
+                  ? (function (needReview) {
+                      return '<div class="sched-paid-summary">' +
+                        '<span class="page-sub">' + R.plural(paidRows.length, 'paid installment') + ' — ' + esc(naira(paidTotal)) + ' total</span>' +
+                        (needReview ? '<span class="badge review-needed">' + needReview + ' need review</span>' : '') +
+                        '<button class="btn-quiet" data-toggle-paid="' + esc(r.id) + '">' + (needReview ? 'Hide' : 'Show') + '</button>' +
+                      '</div>' +
+                      '<div class="' + (needReview ? '' : 'hidden') + '" data-paid-rows="' + esc(r.id) + '">' + paidRows.map(scheduleRow).join('') + '</div>';
+                    })(paidRows.filter(function (s) {
+                      return asArray(s.flagged_payments).some(function (f) { return !f.reviewed_at; });
+                    }).length)
                   : '')
               : '<div class="page-sub mt-1">Outright purchase — no installment plan.</div>') +
             // SECTION 6 — plan history. Only shown once there IS a history:
@@ -3877,6 +3885,8 @@
         panel.close();
         recordPaymentModal(button.dataset.pay, button.dataset.outstanding, c.full_name, c.id);
       });
+
+      wireReviewFlags(panel.body, function () { openCustomer(id); });
 
       R.onClick(panel.body, '[data-waive]', async function (button) {
         await waiveModal(button.dataset.waive, button.dataset.installment, c.full_name);
@@ -4213,6 +4223,46 @@
     '</span>';
   }
 
+  // "Needs review" — a payment carrying a review_reason (migrations/104: today,
+  // a Paystack charge settled in a currency other than NGN). One badge per
+  // flagged payment: tap or hover shows the reason (a real <button>, so touch
+  // and keyboard work — `title` alone does nothing on a phone). An owner or
+  // sales director also gets "Mark reviewed"; everyone else only sees the flag.
+  // The flag is never removed: a reviewed payment reads "Reviewed" instead.
+  // items: [{ id, reason, reviewed_at }]
+  function reviewFlagHtml(items) {
+    return asArray(items).map(function (f) {
+      var done = Boolean(f.reviewed_at);
+      return '<span class="review-flag">' +
+        '<button type="button" class="badge ' + (done ? 'review-done' : 'review-needed') + '" data-review-toggle ' +
+          'aria-expanded="false" title="' + esc(f.reason || '') + '">' + (done ? 'Reviewed' : 'Needs review') + '</button>' +
+        (!done && R.can('payments.review')
+          ? '<button type="button" class="btn-quiet" data-review-mark="' + esc(f.id) + '">Mark reviewed</button>'
+          : '') +
+        '<span class="review-reason hidden">' + esc(f.reason || '') +
+          (done ? ' Reviewed ' + esc(fmtDate(f.reviewed_at)) + '.' : '') + '</span>' +
+      '</span>';
+    }).join('');
+  }
+
+  // after(paymentId, result) runs once a payment has been marked reviewed.
+  function wireReviewFlags(root, after) {
+    R.qsa('[data-review-toggle]', root).forEach(function (button) {
+      button.addEventListener('click', function () {
+        var reason = R.qs('.review-reason', button.parentNode);
+        if (!reason) return;
+        var nowHidden = reason.classList.toggle('hidden');
+        button.setAttribute('aria-expanded', nowHidden ? 'false' : 'true');
+      });
+    });
+    R.onClick(root, '[data-review-mark]', async function (button) {
+      var id = button.dataset.reviewMark;
+      var result = await api.post('/payments/' + id + '/review');
+      toast('Marked as reviewed.', 'ok');
+      if (after) after(id, result);
+    });
+  }
+
   function scheduleRow(s) {
     // Waiving only ever applies to money still owed — a paid row has nothing
     // left to write off, and an already-waived one has been through this once.
@@ -4237,6 +4287,7 @@
         (hasAmounts && paid > 0
           ? '<span class="page-sub" data-paid-line>Paid: ' + naira(paid) + ' of ' + naira(s.amount_due) + '</span>'
           : '') +
+        reviewFlagHtml(s.flagged_payments) +
       '</span>' +
       badge(fullyPaid ? 'paid' : s.status) +
       (recordable
@@ -5486,7 +5537,7 @@
               '<button class="btn" id="btn-export-payments">Export CSV</button>') +
             paymentTabs(tab) +
             projectFilterPills(allProjects) +
-            card(null, table(
+            '<div class="pay-history-table">' + card(null, table(
               [{ label: 'Date' }, { label: 'Buyer' }, { label: 'Unit', hideMobile: true },
                 { label: 'Method', hideMobile: true },
                 { label: 'Amount', num: true }, { label: '' }],
@@ -5496,15 +5547,24 @@
                 var reservation = (s.re_installment_plans && s.re_installment_plans.re_reservations) || {};
                 var unit = reservation.re_units || {};
                 var buyerName = (reservation.re_customers && reservation.re_customers.full_name) || '';
-                return '<tr' + (row.voided_at ? ' class="is-voided"' : '') + '>' +
-                  '<td class="muted">' + esc(fmtDate(row.paid_at)) + '</td>' +
-                  '<td class="cell-primary">' + esc(buyerName || '—') + '</td>' +
+                // pay-* classes are the phone layout's hooks (realestate.css,
+                // "Payments → History"): below 640px each payment restacks into a
+                // small card so Receipt and Void are on screen, not scrolled off.
+                return '<tr class="pay-history-row' + (row.voided_at ? ' is-voided' : '') + '">' +
+                  '<td class="muted pay-date">' + esc(fmtDate(row.paid_at)) + '</td>' +
+                  '<td class="cell-primary pay-buyer">' + esc(buyerName || '—') + '</td>' +
                   '<td class="muted hide-mobile">' + esc(unit.unit_number || '—') +
                     '<div class="cell-meta">' + esc((unit.re_projects && unit.re_projects.name) || '') + '</div></td>' +
                   '<td class="muted hide-mobile">' + esc(String(row.method).replace(/_/g, ' ')) + '</td>' +
-                  '<td class="num moss">' + naira(row.amount) +
-                    (row.voided_at ? '<div class="cell-meta">voided — ' + esc(row.void_reason || '') + '</div>' : '') + '</td>' +
-                  '<td class="right nowrap">' + (row.voided_at
+                  '<td class="num moss pay-amount"><span class="pay-amt">' + naira(row.amount) + '</span>' +
+                    (row.voided_at ? '<div class="cell-meta">voided — ' + esc(row.void_reason || '') + '</div>' : '') +
+                    // Absent until migration 104 is applied (no column, so no
+                    // flag to show) — the row renders exactly as before.
+                    (row.review_reason && !row.voided_at
+                      ? '<div class="cell-meta review-cell">' +
+                          reviewFlagHtml([{ id: row.id, reason: row.review_reason, reviewed_at: row.reviewed_at }]) + '</div>'
+                      : '') + '</td>' +
+                  '<td class="right nowrap pay-actions">' + (row.voided_at
                     ? '<span class="muted">Voided</span>'
                     : '<button class="btn-quiet" data-receipt="' + esc(row.id) + '">Receipt</button> ' +
                       (R.can('payments.void')
@@ -5518,7 +5578,7 @@
                 emptyHint: 'Record one against a due installment, or wait for the next Paystack payment to settle.',
                 emptyIcon: 'receipt',
               }
-            ), { flush: true }) +
+            ), { flush: true }) + '</div>' +
             paginationControls(p);
 
           R.onClick(view, '[data-receipt]', async function (button) {
@@ -5532,6 +5592,11 @@
               var voided = await voidPaymentModal(button.dataset.void, button.dataset.amount, button.dataset.name);
               if (voided) renderHistory();
             });
+          });
+
+          wireReviewFlags(view, function (id, result) {
+            payments.forEach(function (p) { if (p.id === id) { p.reviewed_at = result.reviewed_at; p.reviewed_by = result.reviewed_by; } });
+            renderHistory();
           });
 
           R.onClick(view, '#btn-export-payments', async function () {
@@ -5756,7 +5821,8 @@
       '<span class="sched-main"><span class="mono">' + naira(s.amount_due) + '</span>' +
         '<span class="page-sub">' + (s.status === 'overdue' ? 'overdue since ' : 'due ') +
           '<span class="nowrap">' + esc(fmtDate(s.due_date)) + '</span>' +
-          (s.paid_at ? ' · paid <span class="nowrap">' + esc(fmtDate(s.paid_at)) + '</span>' : '') + '</span></span>' +
+          (s.paid_at ? ' · paid <span class="nowrap">' + esc(fmtDate(s.paid_at)) + '</span>' : '') + '</span>' +
+        reviewFlagHtml(s.flagged_payments) + '</span>' +
       badge(s.status) +
       (recordable
         ? '<button class="btn-quiet" data-record="' + esc(s.id) + '" data-outstanding="' + esc(s.amount_outstanding) +
@@ -5782,6 +5848,8 @@
   // Record made from inside it refreshes that same drawer in place, on top
   // of the whole-screen R.reload() recordPaymentModal always does.
   function wireScheduleRowActions(root, onRecorded) {
+    wireReviewFlags(root, function () { if (onRecorded) onRecorded(); else R.reload(); });
+
     R.qsa('[data-record]', root).forEach(function (button) {
       button.addEventListener('click', function () {
         recordPaymentModal(button.dataset.record, button.dataset.outstanding, button.dataset.name, button.dataset.customer, onRecorded);

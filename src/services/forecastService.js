@@ -32,6 +32,7 @@ const { STAGES } = require('./escalationService');
 const { toKobo, toNaira } = require('../utils/money');
 const { fetchAllPages } = require('./simpleImportService');
 const escrow = require('./escrowService');
+const { lagosDateOf, lagosMonthOf, lagosDayStartInstant } = require('../utils/lagosTime');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
@@ -102,8 +103,8 @@ const FORECAST_SCHEMA = {
 };
 
 // ── State gathering ─────────────────────────────────────────────────────────
-async function gatherForecastState(orgId) {
-  const today = lagosToday();
+async function gatherForecastState(orgId, now = new Date()) {
+  const today = lagosToday(now);
   const twelveMonthsAgo = new Date(Date.parse(today) - 365 * 86_400_000).toISOString().slice(0, 10);
   const sixMonthsAgo = new Date(Date.parse(today) - 182 * 86_400_000).toISOString().slice(0, 10);
   const sixtyDaysAgo = new Date(Date.parse(today) - 60 * 86_400_000).toISOString().slice(0, 10);
@@ -125,7 +126,9 @@ async function gatherForecastState(orgId) {
     supabaseAdmin.from('re_payments')
       .select('amount, paid_at, schedule_id')
       .eq('organization_id', orgId)
-      .gte('paid_at', twelveMonthsAgo)
+      // The instant that Lagos day begins — a bare date would be read as
+      // midnight UTC (01:00 Lagos).
+      .gte('paid_at', lagosDayStartInstant(twelveMonthsAgo))
       .is('voided_at', null),
     supabaseAdmin.from('re_customers')
       .select('id, full_name, credit_score, escalation_stage:re_reservations(escalation_stage)')
@@ -192,12 +195,14 @@ async function gatherForecastState(orgId) {
 
   const monthlyOrgCollections = new Map(); // 'YYYY-MM' -> amount, last 12 months
   for (const payment of paymentsRes.data || []) {
-    const month = String(payment.paid_at || '').slice(0, 7);
+    // The Lagos month and day of the payment (see lagosDateOf above), not the
+    // leading characters of its UTC timestamp.
+    const month = lagosMonthOf(payment.paid_at) || '';
     monthlyOrgCollections.set(month, round2((monthlyOrgCollections.get(month) || 0) + Number(payment.amount || 0)));
 
     const projectId = scheduleToProject.get(payment.schedule_id);
     const stats = projectId ? projectStats.get(projectId) : null;
-    if (stats && String(payment.paid_at || '') >= sixMonthsAgo) {
+    if (stats && (lagosDateOf(payment.paid_at) || '') >= sixMonthsAgo) {
       stats.monthly.set(month, round2((stats.monthly.get(month) || 0) + Number(payment.amount || 0)));
     }
   }
@@ -644,12 +649,12 @@ const REVENUE_MODEL = {
 };
 
 // ── Dates (all Africa/Lagos calendar days, as YYYY-MM-DD strings) ───────────
-// One shared formatter: lagosToday() builds a new Intl formatter per call,
-// which is fine once per request and slow ten thousand times over payments.
-const LAGOS_DAY = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit',
-});
-const lagosDateOf = (value) => LAGOS_DAY.format(new Date(value));
+// lagosDateOf (imported above from utils/lagosTime) is the one definition of
+// "which Lagos day is this timestamp" — one shared formatter, because
+// lagosToday() builds a new Intl formatter per call, which is fine once per
+// request and slow ten thousand times over payments. A payment's day is NEVER
+// the first ten characters of its UTC timestamp: 00:30 Lagos on the 1st is
+// 23:30 UTC on the last day of the previous month.
 const pad2 = (n) => String(n).padStart(2, '0');
 const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const monthIdx = (dateStr) => Number(dateStr.slice(0, 4)) * 12 + Number(dateStr.slice(5, 7)) - 1;
@@ -815,7 +820,12 @@ function buildRevenueModel(input, { now = new Date() } = {}) {
   const reservations = input.reservations || [];
   const payments = input.payments || [];
   const dueDay = (row) => String(row.due_date).slice(0, 10);
-  const paidDay = (row) => String(row.paid_at || '').slice(0, 10);
+  // The Lagos day the installment was paid, compared against a due_date that is
+  // itself a Lagos calendar date. The UTC date (the first ten characters of the
+  // timestamp) is a day EARLIER for anything paid between 00:00 and 01:00 Lagos,
+  // which read a payment made just after midnight on the due date's next day as
+  // on time.
+  const paidDay = (row) => lagosDateOf(row.paid_at) || '';
   // Same reading creditScoreService.computeFromHistory takes, so the on-time
   // numbers below are the stored signal's, not a second definition.
   // The overdue definition is overdueService's (shared with the dashboard tile).
@@ -917,7 +927,7 @@ function buildRevenueModel(input, { now = new Date() } = {}) {
   const outcomeCutoff = addDays(today, -OUTCOME_LOOKBACK_DAYS);
   const outcomesByCustomer = new Map();
   for (const o of input.outcomes || []) {
-    const day = String(o.outcome_recorded_at || '').slice(0, 10);
+    const day = lagosDateOf(o.outcome_recorded_at) || '';
     if (!o.customer_id || !day || day < outcomeCutoff) continue;
     if (!outcomesByCustomer.has(o.customer_id)) outcomesByCustomer.set(o.customer_id, []);
     outcomesByCustomer.get(o.customer_id).push(o.outcome_type);
@@ -984,7 +994,9 @@ function buildRevenueModel(input, { now = new Date() } = {}) {
     if (p.reallocated_from_payment_id) continue;
     const owner = scheduleOwner.get(p.schedule_id);
     if (!owner) continue;
-    const o = monthOffset(lagosDateOf(p.paid_at), today);
+    const paidOn = lagosDateOf(p.paid_at);
+    if (!paidOn) continue;
+    const o = monthOffset(paidOn, today);
     if (o < -HIST_MONTHS || o > 0) continue;
     owner.actual[gi(o)] += toKobo(p.amount);
   }

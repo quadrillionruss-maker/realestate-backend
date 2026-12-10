@@ -28,6 +28,8 @@
 //    re-record — without a rep being paid twice for the same money.
 
 const { supabaseAdmin } = require('../middleware/orgContext');
+const { lagosToday } = require('./overdueService');
+const { lagosDateOf, monthStartOfDate, dateRangeBounds } = require('../utils/lagosTime');
 const { auditSystem } = require('./auditService');
 // AUDIT FIX (F7) — leaderboard's own "contracted" figure now reads contract
 // value the same way restructureService.js itself defines it, rather than a
@@ -162,7 +164,7 @@ async function summaryByRep(orgId, { from = null, to = null } = {}) {
 // A sales director's weekly-meeting screen: who is bringing in reservations,
 // whose portfolio is going bad. Everything here already existed in the data —
 // it had simply never been put on a page.
-async function repPerformance(orgId) {
+async function repPerformance(orgId, { now = new Date() } = {}) {
   const [reps, reservations, commissions] = await Promise.all([
     supabaseAdmin
       .from('re_sales_reps')
@@ -188,9 +190,10 @@ async function repPerformance(orgId) {
     if (result.error) throw result.error;
   }
 
-  const monthStart = new Date();
-  monthStart.setUTCDate(1);
-  const monthStartIso = monthStart.toISOString().slice(0, 10);
+  // "This month" is the Lagos month, and a reservation's created_at is a UTC
+  // timestamp: the day it belongs to is its LAGOS day (a deal logged at 00:30
+  // Lagos on the 1st arrives as 23:30 UTC on the last).
+  const monthStartIso = monthStartOfDate(lagosToday(now));
 
   const rows = (reps.data || []).map((rep) => {
     const mine = (reservations.data || []).filter((r) => r.sales_rep_id === rep.id);
@@ -239,7 +242,7 @@ async function repPerformance(orgId) {
       active: rep.active !== false,
       commission_rate: Number(rep.commission_rate || 0),
       reservations_total: mine.length,
-      reservations_this_month: mine.filter((r) => (r.created_at || '').slice(0, 10) >= monthStartIso).length,
+      reservations_this_month: mine.filter((r) => (lagosDateOf(r.created_at) || '') >= monthStartIso).length,
       reservations_completed: mine.filter((r) => r.status === 'completed').length,
       reservations_cancelled: mine.filter((r) => r.status === 'cancelled').length,
       portfolio_value: round2(portfolioValue),
@@ -282,8 +285,12 @@ async function leaderboard(orgId, { from = null, to = null, projectId = null } =
       )`)
     .eq('organization_id', orgId)
     .neq('status', 'cancelled');
-  if (from) reservationsQuery = reservationsQuery.gte('created_at', from);
-  if (to) reservationsQuery = reservationsQuery.lte('created_at', to);
+  // The period is typed as calendar days (the Reports presets send a bare
+  // 'YYYY-MM-01'); those are Lagos days, not midnight UTC.
+  const bounds = dateRangeBounds(from, to);
+  if (bounds.gte) reservationsQuery = reservationsQuery.gte('created_at', bounds.gte);
+  if (bounds.lt) reservationsQuery = reservationsQuery.lt('created_at', bounds.lt);
+  if (bounds.lte) reservationsQuery = reservationsQuery.lte('created_at', bounds.lte);
 
   const [reps, reservationsRes] = await Promise.all([
     supabaseAdmin
