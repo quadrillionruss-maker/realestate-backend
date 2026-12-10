@@ -2,6 +2,7 @@ const express = require('express');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission, isOwnRecordsOnly, salesRepIdsFor } = require('../middleware/rbac');
 const { audit } = require('../services/auditService');
+const paymentStress = require('../services/paymentStressService');
 const router = express.Router();
 
 const TASK_STATUSES = ['open', 'done', 'dismissed'];
@@ -173,6 +174,12 @@ router.patch('/:id/status', requirePermission('tasks.write'), async (req, res, n
       // status is with whatever this one action's "before" was.
       reversalData: { previous_status: existing?.status || 'open', resulting_status: status },
     });
+
+    // A payment-stress review task is a recommendation; completing or dismissing
+    // it is the human's decision, which the decision ledger records. Never throws.
+    if (data.source === 'ai' && (status === 'done' || status === 'dismissed') && paymentStress.isStressTask(data)) {
+      await paymentStress.recordTaskDecision(req.orgId, data, status);
+    }
 
     res.json(data);
   } catch (e) { next(e); }

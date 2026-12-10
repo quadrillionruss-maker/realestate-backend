@@ -3510,25 +3510,21 @@ test('assessDefaultRisk: below the override threshold, risk follows the credit t
   assert.strictEqual(assessDefaultRisk(0, 'at_risk'), 'high');
 });
 
-test('buildFallbackForecast: a buyer over the overdue-risk threshold reads HIGH DEFAULT RISK even with a stale, high credit score', () => {
+test('buildFallbackForecast no longer ranks buyers by default risk — the card is driven by the Payment Stress category instead', () => {
   const state = {
     today: '2026-01-01',
     overall: { total_overdue_amount: 500_000, default_rate_percent: 12, monthly_collections_last_12: [] },
     projects: [],
+    // Still gathered (assessDefaultRisk and the credit tier remain for other consumers) — but never shown.
     risk_candidates: [
-      // credit_score/tier deliberately still read "excellent" — exactly the
-      // stale-score state the bug produced — but risk_level was already
-      // computed (as gatherForecastState now does) as the override.
       { customer_ref: 'BUYER_1', credit_score: 100, tier: 'excellent', risk_level: 'high', overdue_installments: 16, overdue_amount: 500_000, escalation_stage: 'legal' },
     ],
   };
   const forecast = buildFallbackForecast(state);
-  const reason = forecast.default_risks[0].risk_reason;
-  assert.match(reason, /^HIGH DEFAULT RISK/, 'must lead with the risk flag, not a reassuring credit score');
-  assert.match(reason, /16 installment\(s\) currently overdue/);
-  // The raw score/tier still appears further in, for transparency — but not
-  // as the FIRST thing read, which is what made the old text misleading.
-  assert.match(reason, /credit score 100 \(excellent\)/i);
+  assert.strictEqual(forecast.default_risks, undefined, 'no default_risks list is produced');
+  const text = JSON.stringify(forecast);
+  assert.ok(!/default risk|likely to default|most likely to default|probab|credit score/i.test(text), 'no default-probability or credit-score language: ' + text.slice(0, 200));
+  assert.ok(forecast.recommended_actions.some((x) => /buyers needing attention/.test(x)), 'points at the new card');
 });
 
 test('tier() matches the product spec\'s four bands exactly at their boundaries', () => {
@@ -3661,37 +3657,26 @@ test('buildFallbackForecast leaves the completion date null when the project has
   assert.strictEqual(forecast.project_completions[0].projected_completion_date, null);
 });
 
-test('buildFallbackForecast ranks default risks in the order risk_candidates were given (worst-first is the caller\'s job)', () => {
-  const state = {
-    today: '2026-01-01',
-    overall: { total_overdue_amount: 500_000, default_rate_percent: 12, monthly_collections_last_12: [] },
-    projects: [],
-    risk_candidates: [
-      { customer_ref: 'BUYER_1', credit_score: 30, tier: 'at_risk', overdue_installments: 3, overdue_amount: 500_000, escalation_stage: 'legal' },
-      { customer_ref: 'BUYER_2', credit_score: 70, tier: 'good', overdue_installments: 0, overdue_amount: 0, escalation_stage: 'none' },
-    ],
-  };
-  const forecast = buildFallbackForecast(state);
-  assert.strictEqual(forecast.default_risks.length, 2);
-  assert.strictEqual(forecast.default_risks[0].customer_ref, 'BUYER_1');
-  assert.match(forecast.default_risks[0].risk_reason, /overdue/i);
-  assert.match(forecast.default_risks[1].risk_reason, /no installments currently overdue/i);
+test('the model is no longer asked for default_risks: not in the schema, not in the prompt, and a stray one is never kept', () => {
+  const source = require('fs').readFileSync(path.join(__dirname, '..', 'services', 'forecastService.js'), 'utf8')
+    .split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n'); // code, not the comments explaining the change
+  assert.ok(!/required: \[[^\]]*default_risks/.test(source), 'default_risks is not a required model output');
+  assert.ok(!/default_risks: \{/.test(source), 'and not a schema property');
+  assert.ok(!/most likely to default/.test(source), 'the prompt no longer asks which buyers are most likely to default');
+  assert.ok(/delete forecast\.default_risks/.test(source), 'a model that returns one anyway does not get it stored');
+  assert.ok(/forecast\.buyers_needing_attention = await paymentStress\.buyersNeedingAttention/.test(source), 'the list comes from the Payment Stress category');
 });
 
-test('resolveRefs swaps project_ref/customer_ref tokens for real names and never leaks the token itself', () => {
+test('resolveRefs swaps project_ref tokens for real names and never leaks the token itself', () => {
   const nameByProjectRef = new Map([['PROJECT_1', 'Lekki Gardens Phase 2']]);
-  const nameByCustomerRef = new Map([['BUYER_1', 'Mrs Adeyemi Okonkwo']]);
   const raw = {
     projected_collections_3mo: { month_1: 1, month_2: 1, month_3: 1, reasoning: 'x' },
     project_completions: [{ project_ref: 'PROJECT_1', projected_completion_date: null, reasoning: 'x' }],
-    default_risks: [{ customer_ref: 'BUYER_1', risk_reason: 'x' }],
     recommended_actions: [],
   };
-  const resolved = resolveForecastRefs(raw, nameByProjectRef, nameByCustomerRef);
+  const resolved = resolveForecastRefs(raw, nameByProjectRef, new Map());
   assert.strictEqual(resolved.project_completions[0].project_name, 'Lekki Gardens Phase 2');
-  assert.strictEqual(resolved.default_risks[0].customer_name, 'Mrs Adeyemi Okonkwo');
   assert.strictEqual(resolved.project_completions[0].project_ref, undefined);
-  assert.strictEqual(resolved.default_risks[0].customer_ref, undefined);
 });
 
 test('reports.forecast is owner-only, same tier as reports.investor', () => {
@@ -7436,7 +7421,7 @@ async function runPortalGapsTests() {
   test('the service worker was bumped for this frontend change', () => {
     // v12 was the statement-of-account batch; v13 is the payment-review badge
     // and the localhost-API change (config.js, realestate.js, screens.js, css).
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v14';/);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v16';/);
   });
 }
 
@@ -9808,7 +9793,1112 @@ async function runLagosMoneyFollowUpTests() {
   });
 
   test('SHELL_CACHE moved with the CSS and JS change', () => {
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v14';/);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v16';/);
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Payment Stress Intelligence — batch 1 (migrations/106). One category per buyer.
+// ─────────────────────────────────────────────────────────────────────────
+async function runPaymentStressTests() {
+  const express = require('express');
+  const nodeFs = require('fs');
+  const Module = require('module');
+  const lagos = require('../utils/lagosTime');
+  const perms = require('../services/permissions');
+  const stress = require('../services/paymentStressService');
+  const cfg = require('../config/paymentStress');
+  const overdueSvc = require('../services/overdueService');
+  const policy = require('../services/ndprPolicy');
+  const srcPath = (rel) => path.join(__dirname, '..', rel);
+  const readSrc = (rel) => nodeFs.readFileSync(srcPath(rel), 'utf8');
+  const readFrontend = (name) => nodeFs.readFileSync(path.join(__dirname, '..', '..', 'frontend', name), 'utf8');
+  const codeOnly = (text) => text.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+  const quiet = async (fn) => {
+    const warn = console.warn; console.warn = () => {};
+    try { return await fn(); } finally { console.warn = warn; }
+  };
+  function loadMutant(rel, replacements) {
+    const file = srcPath(rel);
+    let text = nodeFs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+    for (const [from, to] of replacements) {
+      assert.strictEqual(text.split(from).length - 1, 1, `mutation target must occur exactly once in ${rel}: ${from}`);
+      text = text.replace(from, () => to);
+    }
+    const m = new Module(file, module);
+    m.filename = file;
+    m.paths = Module._nodeModulePaths(path.dirname(file));
+    m._compile(text, file);
+    return m.exports;
+  }
+
+  const NOW = new Date('2026-12-10T10:00:00Z'); // 11:00 Lagos on 10 Dec — before the 18:00 cutoff
+  const TODAY = '2026-12-10';
+  const dayAgo = (n) => lagos.addDays(TODAY, -n);
+  const at = (day, hhmm = '09:00') => `${day}T${hhmm}:00.000Z`;          // 10:00 Lagos that day
+  const dueOf = (i) => lagos.addDays('2026-06-05', 30 * i);               // 5 Jun, 5 Jul … all in the past
+  const OPEN_DUE = '2026-12-20';
+
+  // ── fixtures ──────────────────────────────────────────────────────────
+  // spec: one entry per installment, oldest first.
+  //   a number          paid that many Lagos days after its due date (0 = on time)
+  //   { late, pieces }  paid in pieces (amounts), the last one that many days after due
+  //   { late, created } paid, but entered into the system on `created` (an imported or back-filled record)
+  //   'unpaid'          past due and unpaid (the sweep may or may not have marked it overdue)
+  // Always followed by one OPEN installment due 20 Dec, so the buyer has an open balance.
+  function mkBuyer(id, spec, { restructuredPlan = null, extraPlans = [] } = {}) {
+    const rows = []; const payments = [];
+    spec.forEach((s, i) => {
+      const due = dueOf(i); const rid = `${id}-r${i}`;
+      if (s === 'unpaid') { rows.push({ id: rid, due_date: due, amount_due: 100000, status: 'overdue' }); return; }
+      const late = typeof s === 'number' ? s : s.late;
+      const paidDay = lagos.addDays(due, late);
+      rows.push({ id: rid, due_date: due, amount_due: 100000, status: 'paid' });
+      const pieces = (s && s.pieces) || [100000];
+      pieces.forEach((amount, k) => {
+        const paidAt = at(k === pieces.length - 1 ? paidDay : due, k === pieces.length - 1 ? '09:00' : '08:00');
+        payments.push({ id: `${rid}-p${k}`, schedule_id: rid, amount, paid_at: paidAt, created_at: (s && s.created) || new Date(Date.parse(paidAt) + 3_600_000).toISOString() });
+      });
+    });
+    rows.push({ id: `${id}-open`, due_date: OPEN_DUE, amount_due: 100000, status: 'pending' });
+    const plans = [{ id: `${id}-plan`, status: 'active', restructured_at: null, schedule: rows }, ...extraPlans];
+    if (restructuredPlan) plans.push(restructuredPlan);
+    return { buyer: { id, name: `Buyer ${id}`, reservations: [{ id: `${id}-res`, status: 'confirmed', plans }] }, payments };
+  }
+  function mkState(items, extras) {
+    extras = extras || {};
+    const paymentsBySchedule = new Map();
+    for (const item of items) for (const p of item.payments) {
+      if (!paymentsBySchedule.has(p.schedule_id)) paymentsBySchedule.set(p.schedule_id, []);
+      paymentsBySchedule.get(p.schedule_id).push(p);
+    }
+    const by = (m) => new Map(Object.entries(m || {}));
+    return {
+      today: TODAY, buyers: items.map((i) => i.buyer), paymentsBySchedule,
+      promisesByCustomer: by(extras.promises), activitiesByCustomer: by(extras.activities),
+      messagesByCustomer: by(extras.messages), hardshipByCustomer: by(extras.hardship),
+    };
+  }
+  const assess = (id, spec, extras, options, now = NOW) => {
+    const item = mkBuyer(id, spec, options || {});
+    return stress.buildStressModel(mkState([item], extras), { now }).get(id);
+  };
+  const stateOf = (a, key) => a.evidence.signals[key].state;
+  const ELEVATED = [0, 0, 0, 2, 6, 10];   // delays present (1) + consistency strong (2) = 3
+  const brokenPromise = (daysAgo) => ({ status: 'broken', resolved_at: at(dayAgo(daysAgo)), promised_date: dayAgo(daysAgo + 2) });
+
+  section('Payment Stress — thresholds are in one untuned constants file');
+
+  test('every threshold lives in config/paymentStress.js, labelled untuned, and the service holds no number of its own', () => {
+    assert.strictEqual(cfg.UNTUNED, true);
+    const config = readSrc('config/paymentStress.js');
+    assert.ok(/UNTUNED/.test(config) && /not been fitted|untuned/i.test(config), 'the file says so in words');
+    const service = codeOnly(readSrc('services/paymentStressService.js'));
+    for (const literal of ['180', '365', '36', '14', '60', '30', '45']) {
+      assert.ok(!new RegExp(`(^|[^\\w.'])${literal}([^\\w'.]|$)`).test(service.replace(/'[^']*'/g, "''").replace(/`[^`]*`/g, '``')), `the service hard-codes ${literal}`);
+    }
+    assert.ok((service.match(/cfg\./g) || []).length >= 30, 'thresholds are read from the constants file');
+  });
+
+  test('the categories and points are exactly as agreed: 0 Stable, 1-2 Watch, 3-4 Elevated, 5+ Critical', () => {
+    const expected = [[0, 'stable'], [1, 'watch'], [2, 'watch'], [3, 'elevated'], [4, 'elevated'], [5, 'critical'], [12, 'critical']];
+    for (const [points, category] of expected) assert.strictEqual(stress.categoryFor(points), category, `${points} points`);
+    assert.deepStrictEqual(cfg.CATEGORIES, ['stable', 'watch', 'elevated', 'critical', 'insufficient_data']);
+    assert.strictEqual(cfg.MIN_TIMED_INSTALLMENTS, 3);
+    assert.strictEqual(cfg.MIN_KNOWN_SIGNALS, 3);
+    assert.strictEqual(cfg.MAX_RECORDING_LAG_HOURS, 36);
+  });
+
+  section('Payment Stress — the six signals');
+
+  test('Stable: six on-time installments and nothing else', () => {
+    const a = assess('b1', [0, 0, 0, 0, 0, 0]);
+    assert.strictEqual(a.category, 'stable');
+    assert.strictEqual(a.points, 0);
+    assert.strictEqual(a.evidence.timed_installments, 6);
+  });
+
+  test('delays: three rising in a row ending at least 3 days late is present, ending at least 14 is strong; flat or short runs are clear', () => {
+    assert.strictEqual(stateOf(assess('d1', [0, 0, 0, 2, 5]), 'delays'), 'present');
+    assert.strictEqual(stateOf(assess('d2', [0, 0, 0, 3, 15]), 'delays'), 'strong', '0,3,15: run of three, latest 15 days');
+    assert.strictEqual(stateOf(assess('d3', [0, 0, 2, 2, 5]), 'delays'), 'clear', '2,2 is not rising: run of two');
+    assert.strictEqual(stateOf(assess('d4', [0, 0, 0, 1, 2]), 'delays'), 'clear', 'rising for three but the latest is only 2 days');
+    assert.strictEqual(stateOf(assess('d5', [0, 0, 5, 3, 9]), 'delays'), 'clear', 'down then up: the run ending now is two');
+    assert.strictEqual(assess('d1', [0, 0, 0, 2, 5]).evidence.signals.delays.latest_days_late, 5);
+  });
+
+  test('partial payments: one installment paid in pieces is present, two in the last six is strong', () => {
+    const piece = { late: 0, pieces: [40000, 60000] };
+    assert.strictEqual(stateOf(assess('p0', [0, 0, 0, 0, 0, 0]), 'partial_payments'), 'clear');
+    assert.strictEqual(stateOf(assess('p1', [0, 0, 0, piece, 0, 0]), 'partial_payments'), 'present');
+    assert.strictEqual(stateOf(assess('p2', [0, piece, 0, piece, 0, 0]), 'partial_payments'), 'strong');
+    assert.strictEqual(assess('p2', [0, piece, 0, piece, 0, 0]).evidence.signals.partial_payments.partial_count, 2);
+    assert.strictEqual(stateOf(assess('p3', [piece, 0, 0, 0, 0, 0, 0, 0]), 'partial_payments'), 'clear', 'one outside the last six does not count');
+  });
+
+  test('partial payments: a past-due installment with a part-payment against it counts', () => {
+    const item = mkBuyer('pp', [0, 0, 0, 0]);
+    item.buyer.reservations[0].plans[0].schedule.push({ id: 'pp-late', due_date: dayAgo(20), amount_due: 100000, status: 'overdue' });
+    item.payments.push({ id: 'pp-x', schedule_id: 'pp-late', amount: 30000, paid_at: at(dayAgo(15)), created_at: at(dayAgo(15), '10:00') });
+    const a = stress.buildStressModel(mkState([item]), { now: NOW }).get('pp');
+    assert.strictEqual(a.evidence.signals.partial_payments.partial_count, 1);
+  });
+
+  test('consistency: the last three against the three before — a drop of 2 is present, 3 is strong, needs six timed installments', () => {
+    const row = (late) => ({ days_late: late, on_time: late === 0, timed: true, resolved: true });
+    const rows = (...lates) => lates.map(row);
+    assert.strictEqual(stress.signalConsistency(rows(0, 0, 0, 0, 5)).state, 'unknown', 'five is not enough');
+    assert.strictEqual(stress.signalConsistency(rows(0, 0, 0, 0, 0, 0)).state, 'clear');
+    assert.strictEqual(stress.signalConsistency(rows(0, 0, 0, 1, 1, 1)).state, 'strong', '3 on time then 0: drop 3');
+    assert.strictEqual(stress.signalConsistency(rows(0, 0, 0, 0, 1, 1)).state, 'present', '3 then 1: drop 2');
+    assert.strictEqual(stress.signalConsistency(rows(0, 0, 0, 0, 0, 1)).state, 'clear', '3 then 2: drop 1');
+    assert.deepStrictEqual(stress.signalConsistency(rows(0, 0, 0, 1, 1, 1)), { state: 'strong', on_time_last: 0, on_time_before: 3, group: 3 });
+  });
+
+  test('broken promises: kept only is clear, one broken in 180 days present, two strong; older ones, open ones and cancelled ones do not count', () => {
+    const sig = (promises) => stress.signalPromises(promises, TODAY).state;
+    assert.strictEqual(sig([]), 'unknown');
+    assert.strictEqual(sig([{ status: 'kept', resolved_at: at(dayAgo(5)) }]), 'clear');
+    assert.strictEqual(sig([brokenPromise(10)]), 'present');
+    assert.strictEqual(sig([brokenPromise(10), brokenPromise(40)]), 'strong');
+    assert.strictEqual(sig([brokenPromise(181), { status: 'kept', resolved_at: at(dayAgo(3)) }]), 'clear', 'a promise broken 181 days ago is outside the window');
+    assert.strictEqual(sig([brokenPromise(180)]), 'present', 'exactly 180 days ago is inside it');
+  });
+
+  test('a promise that is not yet due is never counted as broken — it is open', () => {
+    const tomorrow = lagos.addDays(TODAY, 1);
+    const open = { status: 'open', resolved_at: null, promised_date: tomorrow };
+    assert.strictEqual(stress.signalPromises([open], TODAY).state, 'unknown', 'open alone says nothing');
+    const mixed = stress.signalPromises([open, { status: 'kept', resolved_at: at(dayAgo(4)) }], TODAY);
+    assert.strictEqual(mixed.state, 'clear');
+    assert.strictEqual(mixed.broken_count, 0);
+    assert.strictEqual(stress.signalPromises([{ status: 'cancelled', resolved_at: at(dayAgo(4)), promised_date: dayAgo(6) }], TODAY).state, 'unknown', 'a withdrawn promise is not a broken one');
+    const a = assess('pr', [0, 0, 0, 0, 0, 0], { promises: { pr: [open] } });
+    assert.strictEqual(stateOf(a, 'broken_promises'), 'unknown');
+  });
+
+  test('communication gaps: unknown when nobody logged an attempt; two no-answers in 30 days present, four in 60 strong; any reply clears it', () => {
+    const noAnswer = (daysAgo) => ({ outcome: 'no_answer', created_at: at(dayAgo(daysAgo)) });
+    const sig = (acts, msgs = []) => stress.signalCommunication(acts, msgs, TODAY).state;
+    assert.strictEqual(sig([]), 'unknown', 'silence is not a finding');
+    assert.strictEqual(sig([{ outcome: null, created_at: at(dayAgo(2)) }]), 'unknown', 'a note with no outcome is not an attempt');
+    assert.strictEqual(sig([noAnswer(3), noAnswer(9)]), 'present');
+    assert.strictEqual(sig([noAnswer(3), noAnswer(9), noAnswer(33), noAnswer(50)]), 'strong');
+    assert.strictEqual(sig([noAnswer(3), noAnswer(9)], [{ created_at: at(dayAgo(1)) }]), 'clear', 'the buyer wrote in');
+    assert.strictEqual(sig([noAnswer(3), noAnswer(9), { outcome: 'promised_payment', created_at: at(dayAgo(5)) }]), 'clear', 'a logged reply');
+    assert.strictEqual(sig([noAnswer(40), noAnswer(45)]), 'clear', 'two no-answers, but not within 30 days, and not four in 60');
+  });
+
+  test('restructuring: a hardship request or a restructure in the last 12 months — one present, two strong; older is clear', () => {
+    const buyer = (restructured) => ({ reservations: [{ status: 'confirmed', plans: [{ status: restructured ? 'superseded' : 'active', restructured_at: restructured }] }] });
+    assert.strictEqual(stress.signalRestructuring(buyer(null), [], TODAY).signal.state, 'clear');
+    assert.strictEqual(stress.signalRestructuring(buyer(null), [{ created_at: at(dayAgo(100)) }], TODAY).signal.state, 'present');
+    const both = stress.signalRestructuring(buyer(at(dayAgo(60))), [{ created_at: at(dayAgo(100)) }], TODAY);
+    assert.strictEqual(both.signal.state, 'strong');
+    assert.strictEqual(both.restructuredOn, dayAgo(60));
+    assert.strictEqual(stress.signalRestructuring(buyer(at(dayAgo(400))), [{ created_at: at(dayAgo(500)) }], TODAY).signal.state, 'clear');
+    assert.strictEqual(stress.signalRestructuring(buyer(at(dayAgo(400))), [], TODAY).restructuredOn, null);
+  });
+
+  test('a denied hardship request still counts: asking is the signal', () => {
+    const state = mkState([mkBuyer('hd3', [0, 0, 0, 0, 0, 0])], { hardship: { hd3: [{ status: 'denied', created_at: at(dayAgo(30)) }] } });
+    const c = stress.buildStressModel(state, { now: NOW }).get('hd3');
+    assert.strictEqual(stateOf(c, 'restructuring'), 'present');
+    assert.strictEqual(c.category, 'watch', 'one point on an otherwise clean record');
+    assert.strictEqual(assess('hd2', [0, 0, 0, 0, 0, 0]).category, 'stable', 'the same record without the request');
+  });
+
+  section('Payment Stress — categories, minimum evidence, and what counts as evidence');
+
+  test('Elevated: delays present (1) and consistency strong (2) make 3 points', () => {
+    const a = assess('e1', ELEVATED);
+    assert.strictEqual(a.category, 'elevated');
+    assert.strictEqual(a.points, 3);
+  });
+
+  test('Critical: Elevated plus two broken promises (strong, 2) makes 5', () => {
+    const a = assess('c1', ELEVATED, { promises: { c1: [brokenPromise(10), brokenPromise(40)] } });
+    assert.strictEqual(a.category, 'critical');
+    assert.strictEqual(a.points, 5);
+  });
+
+  test('Insufficient Data: fewer than three installments whose timing counts, even with a broken promise on file', () => {
+    const a = assess('i1', [0, 4], { promises: { i1: [brokenPromise(10), brokenPromise(40)] } });
+    assert.strictEqual(a.category, 'insufficient_data');
+    assert.strictEqual(a.points, null, 'no points: the absence of a rating is not a score of 0');
+    assert.strictEqual(a.evidence.timed_installments, 2);
+  });
+
+  test('a buyer with nothing open is not assessed at all', () => {
+    const item = mkBuyer('done', [0, 0, 0, 0]);
+    item.buyer.reservations[0].plans[0].schedule.pop(); // the open installment
+    assert.strictEqual(stress.buildStressModel(mkState([item]), { now: NOW }).get('done'), undefined);
+  });
+
+  test('waived installments, cancelled reservations and superseded plans are not evidence', () => {
+    const item = mkBuyer('w', [0, 0, 0, 0, 0, 0]);
+    item.buyer.reservations[0].plans[0].schedule.push({ id: 'w-waived', due_date: dayAgo(40), amount_due: 100000, status: 'waived' });
+    item.buyer.reservations.push({ id: 'w-cancelled', status: 'cancelled', plans: [{ id: 'wc', status: 'active', schedule: [{ id: 'wc1', due_date: dayAgo(50), amount_due: 1, status: 'overdue' }] }] });
+    const a = stress.buildStressModel(mkState([item]), { now: NOW }).get('w');
+    assert.strictEqual(a.evidence.resolved_installments, 6, 'only the six paid installments');
+    assert.strictEqual(a.category, 'stable');
+  });
+
+  test('a restructure scores the NEW plan only: the abandoned plan\'s late rows are ignored, and the restructure date is carried as a note', () => {
+    const old = { id: 'old', status: 'superseded', restructured_at: at(dayAgo(45)), schedule: [
+      { id: 'o1', due_date: dayAgo(200), amount_due: 1, status: 'overdue' }, { id: 'o2', due_date: dayAgo(170), amount_due: 1, status: 'overdue' },
+      { id: 'o3', due_date: dayAgo(140), amount_due: 1, status: 'overdue' }, { id: 'o4', due_date: dayAgo(110), amount_due: 1, status: 'overdue' },
+    ] };
+    const a = assess('rs', [0], null, { restructuredPlan: old });
+    assert.strictEqual(a.evidence.resolved_installments, 1, 'only the new plan\'s one paid installment');
+    assert.strictEqual(a.category, 'insufficient_data', 'one installment on the new plan is not enough history to rate');
+    assert.strictEqual(a.evidence.restructured_on, dayAgo(45), 'the drawer says "restructured on <date>, limited history"');
+    assert.strictEqual(stateOf(a, 'restructuring'), 'present', 'but the restructure itself is still a signal, carried for 12 months');
+    const later = assess('rs2', [0, 0, 0, 0, 0, 0], null, { restructuredPlan: old });
+    assert.strictEqual(later.category, 'watch', 'six on-time installments on the new plan: the restructure (1 point) is all that is left');
+  });
+
+  section('Payment Stress — a payment\'s timing counts only if it was entered about when it happened (36 hours)');
+
+  test('the lag rule: entered within 36 hours counts, entered later does not', () => {
+    const paid = '2026-11-01T09:00:00.000Z';
+    const lag = (hours) => stress.isPromptlyRecorded({ paid_at: paid, created_at: new Date(Date.parse(paid) + hours * 3_600_000).toISOString() });
+    assert.strictEqual(lag(0), true);
+    assert.strictEqual(lag(36), true, 'exactly 36 hours is inside');
+    assert.strictEqual(lag(36.01), false);
+    assert.strictEqual(lag(24 * 40), false, 'a history import written weeks later');
+    assert.strictEqual(lag(-5), true, 'a future-dated paid_at is not a back-dated record');
+    assert.strictEqual(stress.isPromptlyRecorded({ paid_at: paid }), false, 'no created_at: not trusted');
+    assert.strictEqual(stress.isPromptlyRecorded(null), false);
+  });
+
+  test('imported history reads Insufficient Data, not a perfect record: six on-time payments all entered on the import day', () => {
+    const imported = { late: 0, created: '2026-12-01T00:00:00.000Z' };
+    const a = assess('imp', [imported, imported, imported, imported, imported, imported]);
+    assert.strictEqual(a.category, 'insufficient_data');
+    assert.strictEqual(a.evidence.timed_installments, 0);
+    assert.strictEqual(a.evidence.untimed_installments, 6, 'they are counted as resolved, just not as timing');
+    const promptly = assess('prompt', [0, 0, 0, 0, 0, 0]);
+    assert.strictEqual(promptly.category, 'stable', 'the same six, entered when they happened');
+  });
+
+  test('a mixed history: only the installments entered on time feed the signals', () => {
+    const imported = { late: 0, created: '2026-12-01T00:00:00.000Z' };
+    const a = assess('mix', [imported, imported, imported, 0, 0, 0]);
+    assert.strictEqual(a.evidence.timed_installments, 3);
+    assert.strictEqual(a.evidence.untimed_installments, 3);
+    assert.notStrictEqual(a.category, 'insufficient_data', 'three trustworthy installments is the floor');
+  });
+
+  test('days late are counted in Lagos days: 00:30 Lagos the day after the due date is one day late, 23:30 Lagos on the day is on time', () => {
+    const buyer = (paidAt, due) => {
+      const row = { id: 'x1', due_date: due, amount_due: 100000, status: 'paid' };
+      const b = { id: 'x', reservations: [{ id: 'xr', status: 'confirmed', plans: [{ status: 'active', schedule: [row] }] }] };
+      const pays = new Map([['x1', [{ amount: 100000, paid_at: paidAt, created_at: new Date(Date.parse(paidAt) + 600_000).toISOString() }]]]);
+      return stress.evaluateInstallments(b, pays, NOW, TODAY)[0];
+    };
+    assert.strictEqual(buyer('2026-11-30T22:30:00.000Z', '2026-11-30').days_late, 0, '23:30 Lagos on the due date');
+    assert.strictEqual(buyer('2026-11-30T23:30:00.000Z', '2026-11-30').days_late, 1, '00:30 Lagos the next day');
+  });
+
+  test('overdue is overdueService\'s answer: due 10 Dec is not past due at 17:59 Lagos and is at 18:05', () => {
+    const item = (rowStatus) => ({ id: 'ov', reservations: [{ id: 'ovr', status: 'confirmed', plans: [{ status: 'active', schedule: [{ id: 'ov1', due_date: '2026-12-10', amount_due: 1, status: rowStatus }] }] }] });
+    const before = stress.evaluateInstallments(item('pending'), new Map(), new Date('2026-12-10T16:59:00Z'), '2026-12-10')[0];
+    const after = stress.evaluateInstallments(item('pending'), new Map(), new Date('2026-12-10T17:05:00Z'), '2026-12-10')[0];
+    assert.strictEqual(before.resolved, false, '17:59 Lagos: still inside the working day');
+    assert.strictEqual(after.resolved, true, '18:05 Lagos: past the cutoff');
+    assert.strictEqual(after.days_late, 0);
+    assert.strictEqual(overdueSvc.isPastDue('2026-12-10', new Date('2026-12-10T16:59:00Z')), false);
+  });
+
+  await testAsync('MUTATION: a second definition of "past due" (date <= today) is caught by the cutoff test above', async () => {
+    const mutant = loadMutant('services/paymentStressService.js', [['} else if (isPastDue(row.due_date, now)) {', "} else if (String(row.due_date).slice(0, 10) <= today) {"]]);
+    const row = (status) => ({ id: 'ov', reservations: [{ id: 'ovr', status: 'confirmed', plans: [{ status: 'active', schedule: [{ id: 'ov1', due_date: '2026-12-10', amount_due: 1, status }] }] }] });
+    const wrong = mutant.evaluateInstallments(row('pending'), new Map(), new Date('2026-12-10T16:59:00Z'), '2026-12-10')[0];
+    assert.strictEqual(wrong.resolved, true, 'the mutant calls an installment due today overdue at 17:59 — the real assertion (false) fails on it');
+  });
+
+  test('static guard: no cutoff hour and no due-date comparison of its own in the service; it uses overdueService.isPastDue', () => {
+    const service = codeOnly(readSrc('services/paymentStressService.js'));
+    assert.ok(/isPastDue\s*\}\s*=\s*require\('\.\/overdueService'\)|\{[^}]*isPastDue[^}]*\}\s*=\s*require\('\.\/overdueService'\)/.test(service));
+    assert.ok(!/DUE_CUTOFF|getHours|getUTCHours|\bcutoff\b/i.test(service), 'no cutoff logic of its own');
+    assert.ok(!/due_date\)?[^;\n]*(<=|<|>=|>)\s*(today|TODAY)/.test(service), 'no due_date compared with today by hand');
+  });
+
+  await testAsync('MUTATION: dropping the 36-hour rule turns six imported payments into a perfect record — caught', async () => {
+    const mutant = loadMutant('services/paymentStressService.js', [['return lagHours <= cfg.MAX_RECORDING_LAG_HOURS;', 'return true;']]);
+    const imported = { late: 0, created: '2026-12-01T00:00:00.000Z' };
+    const item = mkBuyer('imp', [imported, imported, imported, imported, imported, imported]);
+    const a = mutant.buildStressModel(mkState([item]), { now: NOW }).get('imp');
+    assert.strictEqual(a.category, 'stable', 'the mutant rates imported history "Stable" — the real answer is Insufficient Data');
+  });
+
+  await testAsync('MUTATION: lowering the minimum evidence to one installment rates a two-installment buyer — caught', async () => {
+    const mutant = loadMutant('services/paymentStressService.js', [['timed.length >= cfg.MIN_TIMED_INSTALLMENTS && known >= cfg.MIN_KNOWN_SIGNALS', 'timed.length >= 1 && known >= 1']]);
+    const item = mkBuyer('thin', [0, 4]);
+    const a = mutant.buildStressModel(mkState([item]), { now: NOW }).get('thin');
+    assert.notStrictEqual(a.category, 'insufficient_data', 'the mutant rates a buyer on two installments — the real answer is Insufficient Data');
+  });
+
+  // ═══ gather + snapshots, against the in-memory store ═════════════════════
+  section('Payment Stress — gathering, snapshots, trend and tasks');
+
+  const ORG = 'org-stress';
+  const resRow = (org, id, customer, name, item, over = {}) => ({
+    id, organization_id: org, customer_id: customer, status: 'confirmed',
+    re_customers: { id: customer, full_name: name, erasure_partial_at: null, anonymised_at: null, ...(over.customer || {}) },
+    re_installment_plans: item.buyer.reservations[0].plans.map((p) => ({
+      id: p.id, status: p.status, restructured_at: p.restructured_at || null,
+      re_installment_schedule: p.schedule.map((s) => ({ ...s })),
+    })),
+    ...(over.res || {}),
+  });
+  const payRows = (org, item) => item.payments.map((p) => ({ ...p, organization_id: org, voided_at: null, reallocated_from_payment_id: null }));
+  const UNIQUES = { re_payment_stress_snapshots: [['organization_id', 'customer_id', 'generated_on']], re_tasks: [['organization_id', 'title']] };
+  const emptyDb = () => ({
+    re_reservations: [], re_payments: [], re_payment_promises: [], re_activities: [], re_messages: [], re_hardship_requests: [],
+    re_payment_stress_snapshots: [], re_tasks: [], re_decision_ledger: [], re_action_outcomes: [], re_audit_log: [], re_customers: [],
+    re_installment_schedule: [],
+  });
+  function dbWith(buyers) {
+    const db = emptyDb();
+    for (const b of buyers) {
+      const item = mkBuyer(b.id, b.spec);
+      db.re_reservations.push(resRow(b.org || ORG, `${b.id}-res`, b.id, b.name || `Buyer ${b.id}`, item, b.over));
+      db.re_payments.push(...payRows(b.org || ORG, item));
+      db.re_customers.push({ id: b.id, organization_id: b.org || ORG, full_name: b.name || `Buyer ${b.id}`, credit_score: 70 });
+      for (const p of b.promises || []) db.re_payment_promises.push({ id: `${b.id}-pr${db.re_payment_promises.length}`, organization_id: b.org || ORG, customer_id: b.id, ...p });
+    }
+    return db;
+  }
+  const run = (db, fn) => withFakeStore(db, () => quiet(fn), UNIQUES);
+
+  await testAsync('computeAndStoreForOrg: one snapshot per buyer with an open balance — not a settled buyer, an erased one, or a cancelled reservation', async () => {
+    const db = dbWith([{ id: 'a', spec: [0, 0, 0, 0, 0, 0] }, { id: 'b', spec: ELEVATED }, { id: 'c', spec: [0, 4] }]);
+    // a buyer whose every installment is paid (no open row)
+    const settled = mkBuyer('s', [0, 0, 0]); settled.buyer.reservations[0].plans[0].schedule.pop();
+    db.re_reservations.push(resRow(ORG, 's-res', 's', 'Buyer s', settled));
+    // an erased buyer with an open balance
+    db.re_reservations.push(resRow(ORG, 'x-res', 'x', 'Buyer x', mkBuyer('x', [0, 0, 0, 0]), { customer: { erasure_partial_at: '2026-11-01T00:00:00Z' } }));
+    // a cancelled reservation with an open balance
+    db.re_reservations.push(resRow(ORG, 'k-res', 'k', 'Buyer k', mkBuyer('k', [0, 0, 0, 0]), { res: { status: 'cancelled' } }));
+    const result = await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.strictEqual(result.inserted, 3);
+    const cats = Object.fromEntries(db.re_payment_stress_snapshots.map((r) => [r.customer_id, r.category]));
+    assert.deepStrictEqual(cats, { a: 'stable', b: 'elevated', c: 'insufficient_data' });
+    const insufficient = db.re_payment_stress_snapshots.find((r) => r.customer_id === 'c');
+    assert.strictEqual(insufficient.points, null);
+    assert.ok(db.re_payment_stress_snapshots.every((r) => r.generated_on === TODAY && r.organization_id === ORG));
+  });
+
+  await testAsync('the snapshot evidence is counts and days only: no name, no naira figure', async () => {
+    const db = dbWith([{ id: 'b', spec: ELEVATED, name: 'Chinedu Okafor' }]);
+    await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    const text = JSON.stringify(db.re_payment_stress_snapshots[0]);
+    assert.ok(!/Chinedu|Okafor|₦|naira|100000|amount/i.test(text), text);
+  });
+
+  await testAsync('a second run on the same Lagos day adds nothing; two runs at once leave one row per buyer and neither throws', async () => {
+    const db = dbWith([{ id: 'a', spec: [0, 0, 0, 0, 0, 0] }, { id: 'b', spec: ELEVATED }]);
+    await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    const again = await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.strictEqual(again.inserted, 0);
+    assert.strictEqual(db.re_payment_stress_snapshots.length, 2);
+    const raced = dbWith([{ id: 'a', spec: [0, 0, 0, 0, 0, 0] }, { id: 'b', spec: ELEVATED }]);
+    await run(raced, () => Promise.all([stress.computeAndStoreForOrg(ORG, { now: NOW }), stress.computeAndStoreForOrg(ORG, { now: NOW })]));
+    assert.strictEqual(raced.re_payment_stress_snapshots.length, 2);
+  });
+
+  await testAsync('the snapshot day is the Lagos day: a run at 00:30 Lagos on 10 Dec (23:30 UTC on the 9th) is dated 10 Dec', async () => {
+    const db = dbWith([{ id: 'a', spec: [0, 0, 0, 0, 0, 0] }]);
+    await run(db, () => stress.computeAndStoreForOrg(ORG, { now: new Date('2026-12-09T23:30:00Z') }));
+    assert.strictEqual(db.re_payment_stress_snapshots[0].generated_on, '2026-12-10');
+  });
+
+  await testAsync('voided payments and reallocation rows are not evidence: the same history with its payments voided loses its timing', async () => {
+    const db = dbWith([{ id: 'a', spec: [0, 0, 0, 0, 0, 0] }]);
+    for (const p of db.re_payments) p.voided_at = '2026-12-01T00:00:00Z';
+    await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.strictEqual(db.re_payment_stress_snapshots[0].category, 'insufficient_data');
+    const db2 = dbWith([{ id: 'a', spec: [0, 0, 0, 0, 0, 0] }]);
+    for (const p of db2.re_payments) p.reallocated_from_payment_id = 'src';
+    await run(db2, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.strictEqual(db2.re_payment_stress_snapshots[0].category, 'insufficient_data');
+  });
+
+  await testAsync('tenant isolation: one workspace\'s run never reads or writes another\'s, and reads for a foreign buyer id return nothing', async () => {
+    const db = dbWith([{ id: 'a', spec: ELEVATED, org: ORG }, { id: 'z', spec: ELEVATED, org: 'org-other' }]);
+    await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.deepStrictEqual(db.re_payment_stress_snapshots.map((r) => [r.organization_id, r.customer_id]), [[ORG, 'a']]);
+    await run(db, () => stress.computeAndStoreForOrg('org-other', { now: NOW }));
+    assert.strictEqual(db.re_payment_stress_snapshots.length, 2);
+    const foreign = await run(db, () => stress.getForCustomers(ORG, ['z'], { now: NOW }));
+    assert.strictEqual(foreign.size, 0, 'a buyer id from another workspace returns nothing');
+    const attention = await run(db, () => stress.buyersNeedingAttention(ORG, { now: NOW }));
+    assert.deepStrictEqual(attention.map((a) => a.customer_id), ['a']);
+  });
+
+  await testAsync('MUTATION: a read that forgets the workspace filter leaks another workspace\'s category — caught', async () => {
+    const mutant = loadMutant('services/paymentStressService.js', [[
+      ".select('customer_id, generated_on, category, points, evidence')\n      .eq('organization_id', orgId).in('customer_id', ids).gte('generated_on', lookback)",
+      ".select('customer_id, generated_on, category, points, evidence')\n      .in('customer_id', ids).gte('generated_on', lookback)",
+    ]]);
+    const db = dbWith([{ id: 'z', spec: ELEVATED, org: 'org-other' }]);
+    await run(db, () => stress.computeAndStoreForOrg('org-other', { now: NOW }));
+    const leaked = await run(db, () => mutant.getForCustomers(ORG, ['z'], { now: NOW }));
+    assert.strictEqual(leaked.size, 1, 'the mutant returns the other workspace\'s buyer — the real answer is nothing');
+  });
+
+  // ── trend, freshness, the overdue fact ────────────────────────────────
+  const snapRow = (customer, day, category, points, org = ORG) => ({ id: `${customer}-${day}`, organization_id: org, customer_id: customer, generated_on: day, category, points, evidence: { signals: {}, v: 1 } });
+
+  await testAsync('trend: none until a snapshot at least 7 days older exists; then worse, better or same; the first snapshot shows the current value with no trend', async () => {
+    const db = emptyDb();
+    db.re_payment_stress_snapshots.push(
+      snapRow('only', TODAY, 'watch', 1),
+      snapRow('recent', TODAY, 'elevated', 3), snapRow('recent', dayAgo(3), 'watch', 1),
+      snapRow('worse', TODAY, 'elevated', 3), snapRow('worse', dayAgo(8), 'watch', 1),
+      snapRow('better', TODAY, 'watch', 1), snapRow('better', dayAgo(9), 'critical', 6),
+      snapRow('same', TODAY, 'watch', 2), snapRow('same', dayAgo(7), 'watch', 1),
+      snapRow('thin', TODAY, 'elevated', 3), snapRow('thin', dayAgo(10), 'insufficient_data', null),
+    );
+    const got = await run(db, () => stress.getForCustomers(ORG, ['only', 'recent', 'worse', 'better', 'same', 'thin'], { now: NOW, withTrend: true }));
+    assert.strictEqual(got.get('only').trend, null);
+    assert.strictEqual(got.get('only').previous, null);
+    assert.strictEqual(got.get('only').category, 'watch', 'the current value is still shown');
+    assert.strictEqual(got.get('recent').trend, null, 'a snapshot only 3 days older is not a trend');
+    assert.strictEqual(got.get('worse').trend, 'worse');
+    assert.strictEqual(got.get('worse').previous.category, 'watch');
+    assert.strictEqual(got.get('better').trend, 'better');
+    assert.strictEqual(got.get('same').trend, 'same', 'exactly 7 days older is enough');
+    assert.strictEqual(got.get('thin').trend, null, 'Insufficient Data is not on the scale');
+    assert.strictEqual(got.get('thin').previous.category, 'insufficient_data');
+    const list = await run(db, () => stress.getForCustomers(ORG, ['worse'], { now: NOW }));
+    assert.strictEqual(list.get('worse').trend, null, 'the list read never loads history');
+  });
+
+  await testAsync('a stale snapshot (older than three Lagos days) is not shown — "not assessed", not an old rating', async () => {
+    const db = emptyDb();
+    db.re_payment_stress_snapshots.push(snapRow('old', dayAgo(4), 'critical', 7), snapRow('edge', dayAgo(3), 'critical', 7));
+    const got = await run(db, () => stress.getForCustomers(ORG, ['old', 'edge'], { now: NOW }));
+    assert.strictEqual(got.has('old'), false);
+    assert.strictEqual(got.has('edge'), true, 'exactly three days old is still fresh');
+  });
+
+  await testAsync('Insufficient Data always carries the days-overdue fact: the oldest overdue installment, in Lagos days, or 0', async () => {
+    const db = emptyDb();
+    db.re_payment_stress_snapshots.push(snapRow('late', TODAY, 'insufficient_data', null), snapRow('clean', TODAY, 'insufficient_data', null), snapRow('rated', TODAY, 'watch', 1));
+    const plan = (cust) => ({ status: 'active', re_reservations: { customer_id: cust, status: 'confirmed' } });
+    db.re_installment_schedule.push(
+      { id: 'l1', organization_id: ORG, due_date: dayAgo(20), status: 'overdue', re_installment_plans: plan('late') },
+      { id: 'l2', organization_id: ORG, due_date: dayAgo(5), status: 'overdue', re_installment_plans: plan('late') },
+      { id: 'l3', organization_id: ORG, due_date: dayAgo(90), status: 'overdue', re_installment_plans: { status: 'superseded', re_reservations: { customer_id: 'clean', status: 'confirmed' } } },
+      { id: 'l4', organization_id: ORG, due_date: dayAgo(40), status: 'overdue', re_installment_plans: plan('rated') },
+    );
+    const got = await run(db, () => stress.getForCustomers(ORG, ['late', 'clean', 'rated'], { now: NOW }));
+    assert.strictEqual(got.get('late').days_overdue, 20, 'the oldest, as At Risk counts it');
+    assert.strictEqual(got.get('clean').days_overdue, 0, 'a superseded plan\'s old row is not overdue');
+    assert.strictEqual(got.get('rated').days_overdue, undefined, 'only Insufficient Data carries it');
+  });
+
+  await testAsync('buyersNeedingAttention: Elevated and Critical only, worst first, fresh only, names resolved afterwards', async () => {
+    const db = emptyDb();
+    db.re_payment_stress_snapshots.push(
+      snapRow('e1', TODAY, 'elevated', 3), snapRow('c1', TODAY, 'critical', 5), snapRow('c2', TODAY, 'critical', 8),
+      snapRow('w1', TODAY, 'watch', 2), snapRow('s1', TODAY, 'stable', 0), snapRow('i1', TODAY, 'insufficient_data', null),
+      snapRow('old', dayAgo(5), 'critical', 9),
+    );
+    db.re_customers.push(...['e1', 'c1', 'c2', 'w1', 'old'].map((id) => ({ id, organization_id: ORG, full_name: `Name ${id}` })));
+    db.re_reservations.push({ id: 'rr', organization_id: ORG, customer_id: 'c2', status: 'confirmed', re_units: { unit_number: 'A7', re_projects: { name: 'Lekki' } } });
+    const list = await run(db, () => stress.buyersNeedingAttention(ORG, { limit: 5, now: NOW }));
+    assert.deepStrictEqual(list.map((l) => l.customer_id), ['c2', 'c1', 'e1']);
+    assert.strictEqual(list[0].customer_name, 'Name c2');
+    assert.strictEqual(list[0].unit_number, 'A7');
+    assert.strictEqual(list[0].category_label, 'Critical');
+    const limited = await run(db, () => stress.buyersNeedingAttention(ORG, { limit: 1, now: NOW }));
+    assert.strictEqual(limited.length, 1);
+  });
+
+  // ── tasks ─────────────────────────────────────────────────────────────
+  await testAsync('the first snapshot is a baseline: nobody is flagged on it, however stressed', async () => {
+    const db = dbWith([{ id: 'b', spec: ELEVATED }]);
+    const result = await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.strictEqual(result.tasks_filed, 0);
+    assert.strictEqual(db.re_tasks.length, 0);
+  });
+
+  await testAsync('a buyer who moves UP into Elevated gets exactly one review task: counts only, no naira, a name-free audit entry; a re-run files no second', async () => {
+    const db = dbWith([{ id: 'b', spec: ELEVATED, name: 'Amaka Eze' }]);
+    db.re_payment_stress_snapshots.push(snapRow('b', dayAgo(1), 'watch', 1));
+    const result = await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.strictEqual(result.tasks_filed, 1);
+    const task = db.re_tasks[0];
+    assert.strictEqual(task.source, 'ai');
+    assert.strictEqual(task.title, 'Review payment stress — Elevated: Amaka Eze');
+    assert.strictEqual(task.related_reservation_id, 'b-res');
+    assert.match(task.notes, /moved from Watch to Elevated/);
+    assert.ok(!/₦|naira|\d{5,}/.test(task.notes), 'no money in a task note: ' + task.notes);
+    assert.ok(!/predict|likely to default|probab/i.test(task.notes) || /not a prediction/.test(task.notes), 'it says it describes, not predicts');
+    await new Promise((r) => setTimeout(r, 30));
+    const audit = db.re_audit_log.find((a) => a.action === 'payment_stress.flagged');
+    assert.ok(audit && !/Amaka|Eze/.test(audit.summary) && /buyer #b/.test(audit.summary), audit && audit.summary);
+    const again = await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.strictEqual(again.tasks_filed, 0);
+    assert.strictEqual(db.re_tasks.length, 1);
+  });
+
+  await testAsync('no task for a buyer who stays put, moves down, or lands on Watch; and an already-open identical task is not doubled', async () => {
+    const stays = dbWith([{ id: 'b', spec: ELEVATED }]); stays.re_payment_stress_snapshots.push(snapRow('b', dayAgo(1), 'elevated', 3));
+    assert.strictEqual((await run(stays, () => stress.computeAndStoreForOrg(ORG, { now: NOW }))).tasks_filed, 0);
+    const down = dbWith([{ id: 'a', spec: [0, 0, 0, 0, 0, 0] }]); down.re_payment_stress_snapshots.push(snapRow('a', dayAgo(1), 'critical', 6));
+    assert.strictEqual((await run(down, () => stress.computeAndStoreForOrg(ORG, { now: NOW }))).tasks_filed, 0);
+    const toWatch = dbWith([{ id: 'w', spec: [0, 0, 0, 0, 0, 0] }]);
+    toWatch.re_payment_stress_snapshots.push(snapRow('w', dayAgo(1), 'stable', 0));
+    toWatch.re_hardship_requests.push({ id: 'h', organization_id: ORG, customer_id: 'w', status: 'pending', created_at: at(dayAgo(5)) });
+    assert.strictEqual((await run(toWatch, () => stress.computeAndStoreForOrg(ORG, { now: NOW }))).tasks_filed, 0, 'Watch is not worth a task');
+    const dup = dbWith([{ id: 'b', spec: ELEVATED, name: 'Amaka Eze' }]);
+    dup.re_payment_stress_snapshots.push(snapRow('b', dayAgo(1), 'watch', 1));
+    dup.re_tasks.push({ id: 't0', organization_id: ORG, title: 'Review payment stress — Elevated: Amaka Eze', source: 'ai', status: 'open', deleted_at: null });
+    const result = await run(dup, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.strictEqual(result.tasks_filed, 0);
+    assert.strictEqual(dup.re_tasks.length, 1);
+  });
+
+  await testAsync('at most the cap of tasks are filed in one run, worst first', async () => {
+    const ids = Array.from({ length: cfg.MAX_TASKS_PER_RUN + 6 }, (_, i) => `m${String(i).padStart(2, '0')}`);
+    const db = dbWith(ids.map((id) => ({ id, spec: ELEVATED })));
+    for (const id of ids) db.re_payment_stress_snapshots.push(snapRow(id, dayAgo(1), 'watch', 1));
+    const result = await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.strictEqual(result.tasks_filed, cfg.MAX_TASKS_PER_RUN);
+    assert.strictEqual(result.inserted, ids.length, 'every buyer still gets a snapshot');
+  });
+
+  // ── the decision ledger and outcomes ───────────────────────────────────
+  const stressTask = (over = {}) => ({ id: 't1', source: 'ai', title: 'Review payment stress — Critical: Amaka Eze', related_reservation_id: 'b-res', ...over });
+  const ledgerDb = () => ({ re_reservations: [{ id: 'b-res', organization_id: ORG, customer_id: 'b', escalation_stage: 'none' }], re_customers: [{ id: 'b', organization_id: ORG, credit_score: 60 }], re_decision_ledger: [], re_action_outcomes: [], re_installment_schedule: [] });
+
+  await testAsync('completing the review task is "followed": a stress_review ledger row and an outcome action; dismissing is "overrode" with no outcome action; an untouched task records nothing', async () => {
+    const done = ledgerDb();
+    await run(done, () => stress.recordTaskDecision(ORG, stressTask(), 'done'));
+    assert.strictEqual(done.re_decision_ledger.length, 1);
+    assert.strictEqual(done.re_decision_ledger[0].recommendation_type, 'stress_review');
+    assert.strictEqual(done.re_decision_ledger[0].was_override, false);
+    assert.strictEqual(done.re_decision_ledger[0].human_decision.action, 'reviewed_account');
+    assert.strictEqual(done.re_decision_ledger[0].archta_recommendation.category, 'critical');
+    assert.strictEqual(done.re_action_outcomes.length, 1);
+    assert.strictEqual(done.re_action_outcomes[0].action_type, 'stress_review');
+    const dismissed = ledgerDb();
+    await run(dismissed, () => stress.recordTaskDecision(ORG, stressTask(), 'dismissed'));
+    assert.strictEqual(dismissed.re_decision_ledger[0].was_override, true);
+    assert.strictEqual(dismissed.re_action_outcomes.length, 0);
+    const untouched = ledgerDb();
+    await run(untouched, () => stress.recordTaskDecision(ORG, stressTask(), 'open'));
+    assert.strictEqual(untouched.re_decision_ledger.length, 0);
+  });
+
+  await testAsync('only Archta\'s own stress tasks are recorded; another task, a manual one, or a missing reservation records nothing and never throws', async () => {
+    const db = ledgerDb();
+    await run(db, async () => {
+      await stress.recordTaskDecision(ORG, stressTask({ title: 'Renew tenancy for Ada' }), 'done');
+      await stress.recordTaskDecision(ORG, stressTask({ source: 'manual' }), 'done');
+      await stress.recordTaskDecision(ORG, stressTask({ related_reservation_id: null }), 'done');
+      await stress.recordTaskDecision(ORG, stressTask({ related_reservation_id: 'gone' }), 'done');
+      await stress.recordTaskDecision('another-org', stressTask(), 'done');
+      await stress.recordTaskDecision(ORG, null, 'done');
+    });
+    assert.strictEqual(db.re_decision_ledger.length, 0);
+    assert.ok(stress.isStressTask(stressTask()) && !stress.isStressTask(stressTask({ source: 'manual' })));
+  });
+
+  await testAsync('PATCH /tasks/:id/status records the decision for a stress task and ignores every other', async () => {
+    const tasksRouter = require('../routes/tasks');
+    async function patch(db, id, status) {
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.orgId = ORG; req.userId = 'u-1'; req.orgRole = 'owner'; req.orgBranchPermissions = null; req.user = { id: 'u-1', email: 'o@example.test' }; next(); });
+      app.use('/', tasksRouter);
+      app.use((err, _req, res, _next) => res.status(err.statusCode || 500).json({ error: err.message }));
+      const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+      try {
+        return await run(db, async () => {
+          const res = await fetch(`http://127.0.0.1:${server.address().port}/${id}/status`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status }) });
+          await new Promise((r) => setTimeout(r, 30));
+          return res.status;
+        });
+      } finally { server.close(); }
+    }
+    const db = { ...ledgerDb(), re_tasks: [
+      { id: 't1', organization_id: ORG, title: 'Review payment stress — Critical: Amaka Eze', source: 'ai', status: 'open', related_reservation_id: 'b-res' },
+      { id: 't2', organization_id: ORG, title: 'Call somebody', source: 'ai', status: 'open', related_reservation_id: 'b-res' },
+    ], re_audit_log: [] };
+    assert.strictEqual(await patch(db, 't2', 'done'), 200);
+    assert.strictEqual(db.re_decision_ledger.length, 0, 'an ordinary task is not a stress decision');
+    assert.strictEqual(await patch(db, 't1', 'done'), 200);
+    assert.strictEqual(db.re_decision_ledger.length, 1);
+    assert.strictEqual(db.re_decision_ledger[0].recommendation_type, 'stress_review');
+  });
+
+  // ═══ roles and visibility ═══════════════════════════════════════════════
+  section('Payment Stress — who sees what');
+
+  test('paymentStress.read is owner, sales director, sales executive and collections — never documentation; a branch manager holds it, in every toggle state', () => {
+    for (const role of ['owner', 'sales_director', 'sales_rep', 'collections']) assert.ok(perms.canAccess(role, 'paymentStress.read'), role);
+    assert.ok(!perms.canAccess('documentation', 'paymentStress.read'));
+    const everyToggleOff = Object.fromEntries(Object.keys(perms.BRANCH_MANAGER_TOGGLES).map((k) => [k, false]));
+    const everyToggleOn = Object.fromEntries(Object.keys(perms.BRANCH_MANAGER_TOGGLES).map((k) => [k, true]));
+    assert.ok(perms.canAccess('branch_manager', 'paymentStress.read', everyToggleOff), 'held through the base set');
+    assert.ok(perms.canAccess('branch_manager', 'paymentStress.read', everyToggleOn));
+    for (const toggle of Object.values(perms.BRANCH_MANAGER_TOGGLES)) assert.ok(!toggle.actions.includes('paymentStress.read'), 'not in any toggle');
+  });
+
+  test('the new action lines up with the credit score it replaces: exactly financial.view\'s roles', () => {
+    for (const role of ['owner', 'sales_director', 'sales_rep', 'collections', 'documentation', 'branch_manager']) {
+      assert.strictEqual(perms.canAccess(role, 'paymentStress.read'), perms.canAccess(role, 'financial.view'), role);
+    }
+    assert.ok(perms.actionsFor('owner').includes('paymentStress.read'), 'the browser is told, so it draws what the server enforces');
+    assert.ok(!perms.actionsFor('documentation').includes('paymentStress.read'));
+  });
+
+  const customersRouter = require('../routes/customers');
+  async function http(router, route, db, { role = 'owner', userId = 'u-owner', method = 'GET' } = {}) {
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.orgId = ORG; req.userId = userId; req.orgRole = role; req.orgBranchPermissions = null; req.user = { id: userId, email: 'x@example.test' }; next(); });
+    app.use('/', router);
+    app.use((err, _req, res, _next) => res.status(err.statusCode || 500).json({ error: err.message }));
+    const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    try {
+      return await run(db, async () => {
+        const res = await fetch(`http://127.0.0.1:${server.address().port}${route}`, { method });
+        return { status: res.status, body: await res.json().catch(() => null) };
+      });
+    } finally { server.close(); }
+  }
+  const listDb = () => {
+    const db = emptyDb();
+    db.re_customers.push(
+      { id: 'aaaaaaaa-0000-4000-8000-000000000001', organization_id: ORG, full_name: 'My Buyer', credit_score: 62, created_by_user_id: 'u-rep', created_at: '2026-01-01T00:00:00Z' },
+      { id: 'aaaaaaaa-0000-4000-8000-000000000002', organization_id: ORG, full_name: 'Their Buyer', credit_score: 41, created_by_user_id: 'u-other', created_at: '2026-01-02T00:00:00Z' },
+      { id: 'aaaaaaaa-0000-4000-8000-000000000003', organization_id: ORG, full_name: 'Thin Buyer', credit_score: null, created_by_user_id: 'u-rep', created_at: '2026-01-03T00:00:00Z' },
+    );
+    db.re_payment_stress_snapshots.push(snapRow('aaaaaaaa-0000-4000-8000-000000000001', TODAY, 'elevated', 3), snapRow('aaaaaaaa-0000-4000-8000-000000000002', TODAY, 'critical', 6), snapRow('aaaaaaaa-0000-4000-8000-000000000003', TODAY, 'insufficient_data', null));
+    db.re_installment_schedule.push({ id: 'o1', organization_id: ORG, due_date: dayAgo(12), status: 'overdue', re_installment_plans: { status: 'active', re_reservations: { customer_id: 'aaaaaaaa-0000-4000-8000-000000000003', status: 'confirmed' } } });
+    return db;
+  };
+
+  await testAsync('GET /customers: owner, director, collections and a branch manager see every buyer\'s category; the row carries no evidence', async () => {
+    for (const role of ['owner', 'sales_director', 'collections', 'branch_manager']) {
+      const res = await http(customersRouter, '/', listDb(), { role });
+      assert.strictEqual(res.status, 200, role);
+      const byId = Object.fromEntries(res.body.map((r) => [r.id, r.payment_stress]));
+      assert.strictEqual(byId['aaaa'+'aaaa-0000-4000-8000-000000000001'].category, 'elevated', role);
+      assert.strictEqual(byId['aaaa'+'aaaa-0000-4000-8000-000000000002'].category, 'critical', role);
+      assert.deepStrictEqual(Object.keys(byId['aaaa'+'aaaa-0000-4000-8000-000000000001']).sort(), ['as_of', 'category', 'label'], 'no evidence, no inputs, no points on a list row');
+    }
+  });
+
+  await testAsync('GET /customers: Insufficient Data always carries the days-overdue fact', async () => {
+    const res = await http(customersRouter, '/', listDb(), { role: 'owner' });
+    const thin = res.body.find((r) => r.id === 'aaaaaaaa-0000-4000-8000-000000000003').payment_stress;
+    assert.deepStrictEqual(thin, { category: 'insufficient_data', label: 'Insufficient data', as_of: TODAY, days_overdue: 12 });
+  });
+
+  await testAsync('GET /customers: a sales executive sees only the buyers they added, and the categories of only those', async () => {
+    const res = await http(customersRouter, '/', listDb(), { role: 'sales_rep', userId: 'u-rep' });
+    assert.deepStrictEqual(res.body.map((r) => r.id).sort(), ['aaaaaaaa-0000-4000-8000-000000000001', 'aaaaaaaa-0000-4000-8000-000000000003']);
+    assert.ok(res.body.every((r) => r.payment_stress), 'each carries its own');
+    assert.ok(!JSON.stringify(res.body).includes('Critical'), 'the other buyer\'s category never reaches this caller');
+    const other = await http(customersRouter, '/', listDb(), { role: 'sales_rep', userId: 'u-nobody' });
+    assert.deepStrictEqual(other.body, []);
+  });
+
+  await testAsync('GET /customers: documentation sees no category, no stress field at all, and no credit score either', async () => {
+    const res = await http(customersRouter, '/', listDb(), { role: 'documentation' });
+    assert.strictEqual(res.status, 200);
+    assert.ok(res.body.length === 3);
+    for (const row of res.body) {
+      assert.ok(!('payment_stress' in row), 'the key is absent, not null');
+      assert.strictEqual(row.credit_score, null);
+    }
+    assert.ok(!/elevated|critical|insufficient/i.test(JSON.stringify(res.body)));
+  });
+
+  await testAsync('GET /customers still answers when the snapshot read fails: the buyers screen is not blanked', async () => {
+    const db = listDb();
+    // The table cannot be read at all — what a database without migration 106 does.
+    Object.defineProperty(db, 're_payment_stress_snapshots', { get() { throw new Error('relation "re_payment_stress_snapshots" does not exist'); } });
+    const res = await http(customersRouter, '/', db, { role: 'owner' });
+    assert.strictEqual(res.status, 200, 'migration 106 not applied yet: the list still loads');
+    assert.ok(res.body.length === 3 && res.body.every((r) => r.payment_stress === null));
+  });
+
+  const drawerDb = () => {
+    const db = listDb();
+    db.re_customers.find((c) => c.id === 'aaaaaaaa-0000-4000-8000-000000000001').re_reservations = [];
+    db.re_customers.find((c) => c.id === 'aaaaaaaa-0000-4000-8000-000000000002').re_reservations = [];
+    db.re_payment_stress_snapshots.length = 0;
+    db.re_payment_stress_snapshots.push(
+      { ...snapRow('aaaaaaaa-0000-4000-8000-000000000001', TODAY, 'elevated', 3), evidence: {
+        v: 1, timed_installments: 6, untimed_installments: 2, restructured_on: dayAgo(40),
+        signals: { delays: { state: 'present', rising_run: 4, latest_days_late: 10 }, consistency: { state: 'strong', on_time_last: 0, on_time_before: 3, group: 3 },
+          broken_promises: { state: 'clear' }, partial_payments: { state: 'clear' }, communication_gaps: { state: 'unknown' }, restructuring: { state: 'present', events: 1, window_days: 365 } } } },
+      snapRow('aaaaaaaa-0000-4000-8000-000000000001', dayAgo(9), 'watch', 1),
+    );
+    db.re_reservations.push({ id: 'r1', organization_id: ORG, customer_id: 'aaaaaaaa-0000-4000-8000-000000000001', status: 'confirmed', default_risk_score: 74 }, { id: 'r2', organization_id: ORG, customer_id: 'aaaaaaaa-0000-4000-8000-000000000001', status: 'confirmed', default_risk_score: 31 });
+    return db;
+  };
+
+  await testAsync('GET /customers/:id: the drawer gets the category, its trend, the reasons in words, the restructure note, and the older scores as inputs under it', async () => {
+    const res = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', drawerDb(), { role: 'owner' });
+    assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+    const s = res.body.payment_stress;
+    assert.strictEqual(s.category, 'elevated');
+    assert.strictEqual(s.trend, 'worse');
+    assert.strictEqual(s.previous.category, 'watch');
+    assert.strictEqual(s.restructured_on, dayAgo(40));
+    assert.strictEqual(s.untimed_installments, 2);
+    assert.ok(s.reasons.some((r) => /paid later each time/.test(r)) && s.reasons.some((r) => /on time 0 of the last 3/.test(r)), JSON.stringify(s.reasons));
+    assert.strictEqual(s.inputs.credit_score, 62);
+    assert.strictEqual(s.inputs.default_risk_score, 74, 'the highest across the buyer\'s live reservations');
+    assert.ok(!/₦|naira/i.test(JSON.stringify(s)), 'no naira figure anywhere in the stress block');
+  });
+
+  await testAsync('GET /customers/:id: documentation gets no payment_stress key; a sales executive who did not add the buyer gets the same 404 as ever; a branch manager sees it', async () => {
+    const doc = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', drawerDb(), { role: 'documentation' });
+    assert.strictEqual(doc.status, 200);
+    assert.ok(!('payment_stress' in doc.body));
+    assert.strictEqual(doc.body.credit_score, null);
+    const stranger = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', drawerDb(), { role: 'sales_rep', userId: 'u-other' });
+    assert.strictEqual(stranger.status, 404);
+    const own = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', drawerDb(), { role: 'sales_rep', userId: 'u-rep' });
+    assert.strictEqual(own.body.payment_stress.category, 'elevated');
+    const bm = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', drawerDb(), { role: 'branch_manager' });
+    assert.strictEqual(bm.body.payment_stress.category, 'elevated');
+  });
+
+  await testAsync('GET /customers/:id: a buyer with no fresh snapshot reads null — the drawer says "not assessed yet"', async () => {
+    const db = drawerDb(); db.re_payment_stress_snapshots.length = 0;
+    const res = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', db, { role: 'owner' });
+    assert.strictEqual(res.body.payment_stress, null);
+  });
+
+  await testAsync('GET /dashboard/at-risk: each buyer carries the category beside the overdue facts; documentation is refused as ever; a failing read does not blank the list', async () => {
+    const dashboardRouter = require('../routes/dashboard');
+    const CUST = 'bbbbbbbb-0000-4000-8000-000000000001';
+    const mkDb = () => {
+      const db = emptyDb();
+      const resv = { id: 'rv1', escalation_stage: 'reminder', property_type: 'off_plan', default_risk_score: 91,
+        re_customers: { id: CUST, full_name: 'Risky Buyer', phone: '0803', email: 'r@example.test' }, re_units: { unit_number: 'B2', project_id: 'pj', re_projects: { id: 'pj', name: 'Lekki' } } };
+      for (const [id, daysAgo] of [['s1', 30], ['s2', 60], ['s3', 90]]) {
+        db.re_installment_schedule.push({ id, organization_id: ORG, amount_due: 100000, due_date: dayAgo(daysAgo), status: 'overdue', re_installment_plans: { re_reservations: resv } });
+      }
+      db.re_payment_stress_snapshots.push(snapRow(CUST, TODAY, 'critical', 6));
+      return db;
+    };
+    const owner = await http(dashboardRouter, '/at-risk', mkDb(), { role: 'owner' });
+    assert.strictEqual(owner.status, 200, JSON.stringify(owner.body));
+    assert.strictEqual(owner.body.length, 1);
+    assert.deepStrictEqual(owner.body[0].payment_stress, { category: 'critical', label: 'Critical', as_of: TODAY });
+    assert.ok(owner.body[0].days_late >= 90, 'the overdue fact is still there');
+    const coll = await http(dashboardRouter, '/at-risk', mkDb(), { role: 'collections' });
+    assert.strictEqual(coll.body[0].payment_stress.category, 'critical');
+    const doc = await http(dashboardRouter, '/at-risk', mkDb(), { role: 'documentation' });
+    assert.strictEqual(doc.status, 403);
+    const broken = mkDb();
+    Object.defineProperty(broken, 're_payment_stress_snapshots', { get() { throw new Error('relation does not exist'); } });
+    const still = await http(dashboardRouter, '/at-risk', broken, { role: 'owner' });
+    assert.strictEqual(still.status, 200);
+    assert.strictEqual(still.body[0].payment_stress, null, 'not assessed, and the list still loads');
+  });
+
+  test('the buyer portal never receives the category, the score behind it, or anything from this service', () => {
+    for (const file of ['services/portalService.js', 'routes/portal.js', 'routes/sign.js']) {
+      assert.ok(!/payment_stress|paymentStress|stressBadge/.test(codeOnly(readSrc(file))), `${file} must not touch Payment Stress`);
+    }
+    for (const name of ['portal.js', 'sign.js', 'portal.html']) assert.ok(!/payment_stress|stressBadge|Payment stress/i.test(readFrontend(name)), `${name}`);
+    assert.ok(/creditScoreValue: customer\.credit_score/.test(readSrc('services/portalService.js')), 'financing eligibility is still the credit score, untouched');
+  });
+
+  // ═══ the screens ═══════════════════════════════════════════════════════
+  section('Payment Stress — screens 1 to 4 and the forecast card');
+
+  test('the Buyers list shows the category, not the credit score: a "Payment stress" column and a category filter', () => {
+    const screens = readFrontend('screens.js');
+    const start = screens.indexOf('R.screens.customers = {');
+    const list = screens.slice(start, screens.indexOf('R.screens.', start + 10));
+    assert.ok(/label: 'Payment stress'/.test(list) && /stressBadge\(c\.payment_stress\)/.test(list));
+    assert.ok(/var showStress = R\.can\('paymentStress\.read'\)/.test(list) && /showStress \? \[\{ label: 'Payment stress'/.test(list) && /\(showStress \? '<td/.test(list), 'a role without the permission gets no column');
+    assert.ok(/stress-under-name/.test(list) && /hideMobile: true \}\] : \[\]/.test(list), 'on a phone the badge sits under the name, not in a column that scrolls off the edge');
+    assert.ok(/\.stress-under-name \{ display: none; \}/.test(readFrontend('realestate.css')) && /@media \(max-width: 640px\) \{ \.stress-under-name \{ display: block;/.test(readFrontend('realestate.css')));
+    assert.ok(/data-stress-filter/.test(list) && !/data-credit-filter|creditBadge|Credit score/.test(list));
+    assert.ok(!/creditBadge/.test(screens), 'the old badge is gone everywhere');
+  });
+
+  test('the buyer drawer has one stress block with the older scores inside it as inputs, and no rating of its own beside it', () => {
+    const screens = readFrontend('screens.js');
+    assert.ok(/R\.can\('paymentStress\.read'\) \? stressPanel\(c\)/.test(screens));
+    assert.ok(!/notice info mb-2">' \+ esc\(c\.behavioral_fingerprint_summary\)/.test(screens), 'the fingerprint is no longer a notice beside the category');
+    assert.ok(/Inputs and evidence/.test(screens) && /inputs\.pattern/.test(screens) && /inputs\.default_risk_score/.test(screens) && /inputs\.credit_score/.test(screens));
+    assert.ok(/Restructured on /.test(screens) && /limited history/.test(screens));
+  });
+
+  test('At Risk and the Command Center brief show the category; the old "default risk" tag and "likely to default" block are gone', () => {
+    const screens = codeOnly(readFrontend('screens.js'));
+    assert.ok(/if \(c\.payment_stress\) flags \+= stressBadge\(c\.payment_stress/.test(screens));
+    assert.ok(!/DEFAULT RISK HIGH|default_risk_score > 70|Likely to default|top_default_risks/.test(screens), 'no leftover default-risk language');
+    assert.ok(/Buyers needing attention/.test(screens) && /buyers_needing_attention/.test(screens));
+  });
+
+  test('no screen says "likely to default", shows a probability, or "default risk" as a rating', () => {
+    const screens = codeOnly(readFrontend('screens.js'));
+    assert.ok(!/likely to default|default within|default probab|probability of default/i.test(screens));
+  });
+
+  test('Insufficient Data always carries the overdue fact in the UI: "N days overdue" or "Not overdue"', () => {
+    const screens = readFrontend('screens.js');
+    assert.ok(/s\.category === 'insufficient_data' && !\(options && options\.noFact\)/.test(screens));
+    assert.ok(/days > 0 \? R\.plural\(days, 'day'\) \+ ' overdue' : 'Not overdue'/.test(screens));
+  });
+
+  test('the forecast card is "Buyers needing attention", driven by the category, and an old stored forecast never shows its old default list', () => {
+    const screens = readFrontend('screens.js');
+    assert.ok(/forecast\.payload\.buyers_needing_attention/.test(screens));
+    assert.ok(!/forecast\.payload\.default_risks/.test(screens));
+    assert.ok(/Regenerate the forecast to see buyers needing attention/.test(screens));
+  });
+
+  test('the five category badges are styled, Insufficient Data neutral, and the cache version moved with the change', () => {
+    const css = readFrontend('realestate.css');
+    for (const k of ['stress-stable', 'stress-watch', 'stress-critical', 'stress-elevated', 'stress-insufficient_data']) assert.ok(css.includes(k), k);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v16';/);
+  });
+
+  test('the brief and the daily job: the brief reads the category, and the job assesses before it, fenced', () => {
+    const brief = readSrc('services/aiBrief.js');
+    assert.ok(/paymentStress\.buyersNeedingAttention\(orgId/.test(brief) && !/top_default_risks|topDefaultRisks/.test(codeOnly(brief)));
+    const job = readSrc('jobs/daily.js');
+    const assessAt = job.indexOf('await assessPaymentStress(orgId)');
+    const briefAt = job.indexOf('await generateDailyBrief(orgId)');
+    assert.ok(assessAt > 0 && briefAt > assessAt, 'stress is assessed before the brief reads it');
+    assert.ok(/try \{\s*const stress = await assessPaymentStress/.test(job) && /payment stress assessment failed for org/.test(job), 'fenced per workspace');
+  });
+
+  test('the old scores still exist for everything else: financing, hardship, plans, campaigns and the AI assistant keep working', () => {
+    assert.ok(/credit_score/.test(readSrc('services/financingService.js')) || /credit_score/.test(readSrc('services/portalService.js')));
+    assert.ok(/credit_score/.test(readSrc('services/campaignService.js')), 'the campaign audience still reads the credit score (Campaigns and Reports stay on it for now)');
+    assert.ok(/credit_score/.test(readSrc('services/hardshipService.js')));
+    assert.ok(/credit_score/.test(readSrc('services/aiAssistantService.js')));
+    assert.ok(/credit_score|CUSTOM_REPORT_FIELDS/.test(readSrc('routes/reports.js')));
+  });
+
+  // ═══ NDPR ═══════════════════════════════════════════════════════════════
+  // ═══ "Assess now" ═══════════════════════════════════════════════════════
+  section('Payment Stress — "Assess now"');
+
+  const assessRouter = require('../routes/paymentStress');
+  async function assessCall(db, { role = 'owner', userId = 'u-owner', orgId = ORG, url = '/assess', body = null } = {}) {
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.orgId = orgId; req.userId = userId; req.orgRole = role; req.orgBranchPermissions = null; req.user = { id: userId, email: `${role}@example.test` }; next(); });
+    app.use('/', assessRouter);
+    app.use((err, _req, res, _next) => res.status(err.statusCode || 500).json({ error: err.message }));
+    const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    try {
+      return await run(db, async () => {
+        const res = await fetch(`http://127.0.0.1:${server.address().port}${url}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        return { status: res.status, retryAfter: res.headers.get('retry-after'), body: await res.json().catch(() => null) };
+      });
+    } finally { server.close(); }
+  }
+  // The fake store does not stamp created_at; the audit log's real default does.
+  const stampAudit = (db, iso) => db.re_audit_log.forEach((r) => { r.created_at = r.created_at || iso || new Date().toISOString(); });
+  const freshDb = () => { assessRouter._resetForTests(); return dbWith([{ id: 'b', spec: ELEVATED, name: 'Amaka Eze' }, { id: 'a', spec: [0, 0, 0, 0, 0, 0], name: 'Bola Adeyemi' }]); };
+
+  test('paymentStress.assess is owner and sales director only — never collections, a sales executive, documentation or a branch manager, whatever the toggles', () => {
+    for (const role of ['owner', 'sales_director']) assert.ok(perms.canAccess(role, 'paymentStress.assess'), role);
+    for (const role of ['collections', 'sales_rep', 'documentation']) assert.ok(!perms.canAccess(role, 'paymentStress.assess'), role);
+    const everyToggleOn = Object.fromEntries(Object.keys(perms.BRANCH_MANAGER_TOGGLES).map((k) => [k, true]));
+    assert.ok(!perms.canAccess('branch_manager', 'paymentStress.assess', everyToggleOn));
+    assert.ok(!perms.canAccess('branch_manager', 'paymentStress.assess', {}));
+    for (const toggle of Object.values(perms.BRANCH_MANAGER_TOGGLES)) assert.ok(!toggle.actions.includes('paymentStress.assess'));
+    assert.ok(perms.actionsFor('owner').includes('paymentStress.assess') && !perms.actionsFor('collections').includes('paymentStress.assess'));
+  });
+
+  await testAsync('POST /payment-stress/assess: owner and sales director run it; every other role is refused (403) and nothing is written', async () => {
+    for (const role of ['owner', 'sales_director']) {
+      const db = freshDb();
+      const res = await assessCall(db, { role });
+      assert.strictEqual(res.status, 200, role);
+      assert.strictEqual(res.body.assessed, 2);
+      assert.strictEqual(db.re_payment_stress_snapshots.length, 2);
+    }
+    for (const role of ['collections', 'sales_rep', 'documentation', 'branch_manager']) {
+      const db = freshDb();
+      const res = await assessCall(db, { role });
+      assert.strictEqual(res.status, 403, role);
+      assert.strictEqual(db.re_payment_stress_snapshots.length, 0, `${role} wrote nothing`);
+      assert.strictEqual(db.re_audit_log.length, 0);
+    }
+  });
+
+  await testAsync('it is the job\'s own path: same snapshots, and a buyer\'s FIRST snapshot is a baseline that files no task', async () => {
+    const db = freshDb();
+    const res = await assessCall(db);
+    assert.deepStrictEqual(res.body, { assessed: 2, inserted: 2, tasks_filed: 0, by_category: { elevated: 1, stable: 1 } });
+    assert.strictEqual(db.re_tasks.length, 0, 'switching this on files nothing about buyers who were already that way');
+    assert.ok(db.re_payment_stress_snapshots.every((r) => r.organization_id === ORG && r.generated_on));
+    // …and with an earlier snapshot to compare against, a move UP files its task exactly as the job does.
+    const moved = freshDb(); moved.re_payment_stress_snapshots.push(snapRow('b', dayAgo(1), 'watch', 1));
+    const second = await assessCall(moved);
+    assert.strictEqual(second.body.tasks_filed, 1);
+    assert.strictEqual(moved.re_tasks.length, 1);
+  });
+
+  await testAsync('the audit entry names the run and the caller, with counts, and never a buyer', async () => {
+    const db = freshDb();
+    await assessCall(db, { role: 'sales_director', userId: 'u-director' });
+    assert.strictEqual(db.re_audit_log.length, 1);
+    const entry = db.re_audit_log[0];
+    assert.strictEqual(entry.action, 'payment_stress.assessed');
+    assert.strictEqual(entry.actor_email, 'sales_director@example.test');
+    assert.match(entry.summary, /2 buyer\(s\) with an open balance, 2 new snapshot\(s\), 0 review task\(s\)/);
+    assert.deepStrictEqual(entry.metadata, { assessed: 2, inserted: 2, tasks_filed: 0, by_category: { elevated: 1, stable: 1 } });
+    assert.ok(!/Amaka|Eze|Bola|Adeyemi|Buyer b|Buyer a/.test(JSON.stringify(entry)), JSON.stringify(entry));
+  });
+
+  await testAsync('rate limit: a second run within 10 minutes is refused (429, Retry-After, a clear message) and adds nothing; the limit survives another process', async () => {
+    const db = freshDb();
+    const first = await assessCall(db);
+    assert.strictEqual(first.status, 200);
+    const again = await assessCall(db);
+    assert.strictEqual(again.status, 429);
+    assert.strictEqual(again.body.code, 'ASSESS_RATE_LIMITED');
+    assert.ok(Number(again.retryAfter) > 0 && Number(again.retryAfter) <= 600, `Retry-After ${again.retryAfter}`);
+    assert.strictEqual(again.body.retry_after_seconds, Number(again.retryAfter));
+    assert.match(again.body.error, /assessed a moment ago/);
+    assert.strictEqual(db.re_audit_log.length, 1, 'a refused run is not a run');
+    // Another API process has no memory of the first run; the audit log does.
+    stampAudit(db);
+    assessRouter._resetForTests();
+    const otherProcess = await assessCall(db);
+    assert.strictEqual(otherProcess.status, 429, 'read from the shared audit log, not just this process');
+    assert.ok(Number(otherProcess.retryAfter) > 0);
+  });
+
+  await testAsync('rate limit: after 10 minutes it runs again (and adds nothing the same day — the snapshots are idempotent)', async () => {
+    const db = freshDb();
+    await assessCall(db);
+    stampAudit(db, new Date(Date.now() - 11 * 60_000).toISOString());
+    assessRouter._resetForTests();
+    const later = await assessCall(db);
+    assert.strictEqual(later.status, 200);
+    assert.strictEqual(later.body.inserted, 0, 'one snapshot per buyer per Lagos day');
+    assert.strictEqual(db.re_payment_stress_snapshots.length, 2);
+  });
+
+  await testAsync('the limit is per workspace: another workspace is not held back by this one\'s run', async () => {
+    const db = dbWith([{ id: 'b', spec: ELEVATED, org: ORG }, { id: 'z', spec: ELEVATED, org: 'org-other' }]);
+    assessRouter._resetForTests();
+    assert.strictEqual((await assessCall(db, { orgId: ORG })).status, 200);
+    assert.strictEqual((await assessCall(db, { orgId: 'org-other' })).status, 200);
+    assert.strictEqual((await assessCall(db, { orgId: ORG })).status, 429);
+  });
+
+  await testAsync('a failed run does not start the clock: it answers 500 and can be retried at once', async () => {
+    const db = freshDb();
+    const good = db.re_reservations;
+    Object.defineProperty(db, 're_reservations', { configurable: true, get() { throw new Error('connection reset'); } });
+    const failed = await assessCall(db);
+    assert.strictEqual(failed.status, 500);
+    assert.strictEqual(db.re_audit_log.length, 0, 'no audit entry, so no 10-minute lock');
+    Object.defineProperty(db, 're_reservations', { configurable: true, writable: true, value: good });
+    const retried = await assessCall(db);
+    assert.strictEqual(retried.status, 200, 'retried straight away');
+  });
+
+  await testAsync('two requests at once: one runs, the other is refused — never two runs, never two snapshots per buyer', async () => {
+    const db = freshDb();
+    const app = express();
+    app.use((req, _res, next) => { req.orgId = ORG; req.userId = 'u-owner'; req.orgRole = 'owner'; req.orgBranchPermissions = null; req.user = { id: 'u-owner', email: 'o@example.test' }; next(); });
+    app.use('/', assessRouter);
+    const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    try {
+      const results = await run(db, () => Promise.all([1, 2, 3].map(() => fetch(`http://127.0.0.1:${server.address().port}/assess`, { method: 'POST' }).then((r) => r.status))));
+      assert.strictEqual(results.filter((s) => s === 200).length, 1, JSON.stringify(results));
+      assert.ok(results.filter((s) => s !== 200).every((s) => s === 409 || s === 429), JSON.stringify(results));
+      assert.strictEqual(db.re_payment_stress_snapshots.length, 2);
+    } finally { server.close(); }
+  });
+
+  await testAsync('it assesses THIS workspace only: an organisation id in the body or the query is ignored', async () => {
+    const db = dbWith([{ id: 'b', spec: ELEVATED, org: ORG }, { id: 'z', spec: ELEVATED, org: 'org-other' }]);
+    assessRouter._resetForTests();
+    const res = await assessCall(db, { url: '/assess?organization_id=org-other&orgId=org-other', body: { organization_id: 'org-other', orgId: 'org-other' } });
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(db.re_payment_stress_snapshots.map((r) => [r.organization_id, r.customer_id]), [[ORG, 'b']]);
+    const source = codeOnly(readSrc('routes/paymentStress.js'));
+    assert.ok(!/req\.(body|query|params)/.test(source), 'the route reads no identifier from the request');
+    assert.ok(/require\('\.\/paymentStress'\)/.test(readSrc('routes/index.js')) && /'\/payment-stress'/.test(readSrc('routes/index.js')), 'mounted behind authenticate and orgContext with the rest');
+  });
+
+  test('"Assess now" is where the category first appears empty — the Buyers list — and only offered to those who may run it', () => {
+    const screens = readFrontend('screens.js');
+    assert.ok(/showStress && !stressVisible && customers\.length/.test(screens), 'shown only while nothing is assessed');
+    assert.ok(/R\.can\('paymentStress\.assess'\)\s*\? ' <button class="btn" id="btn-assess-now"/.test(screens), 'the button needs paymentStress.assess; others just read the sentence');
+    assert.ok(/R\.onClick\(view, '#btn-assess-now'/.test(screens) && /api\.post\('\/payment-stress\/assess'\)/.test(screens));
+    assert.ok(/It is assessed every morning for buyers with an open balance/.test(screens));
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v16';/);
+  });
+
+  section('Append-only tables — the application never deletes from them (migrations/107)');
+
+  test('no application code calls .delete() on an append-only table, so revoking DELETE and TRUNCATE cannot break the app', () => {
+    const { APPEND_ONLY_TABLES, IMMUTABLE_TABLES } = require('../config/appendOnlyTables');
+    const protectedTables = new Set([...APPEND_ONLY_TABLES, ...IMMUTABLE_TABLES]);
+    const files = [];
+    const walk = (dir) => {
+      for (const entry of nodeFs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) { if (entry.name !== 'test') walk(full); } else if (entry.name.endsWith('.js')) files.push(full);
+      }
+    };
+    walk(srcPath('.'));
+    walk(path.join(__dirname, '..', '..', 'scripts'));
+    const offenders = [];
+    for (const file of files) {
+      const text = nodeFs.readFileSync(file, 'utf8');
+      for (const m of text.matchAll(/\.from\('([a-z_0-9]+)'\)\s*\.(delete|truncate)\(/g)) {
+        if (protectedTables.has(m[1])) offenders.push(`${path.relative(path.join(__dirname, '..', '..'), file)} deletes from ${m[1]}`);
+      }
+    }
+    assert.deepStrictEqual(offenders, [], 'these would start failing once migration 107 is applied');
+    assert.ok(files.length > 40, 'the scan really read the source tree');
+  });
+
+  test('the append-only list is the one the migration and the guard share, and it names exactly the five tables', () => {
+    const { APPEND_ONLY_TABLES, IMMUTABLE_TABLES } = require('../config/appendOnlyTables');
+    assert.deepStrictEqual([...APPEND_ONLY_TABLES].sort(), ['re_action_outcomes', 're_audit_log', 're_decision_ledger', 're_forecast_snapshots', 're_payments']);
+    assert.deepStrictEqual(IMMUTABLE_TABLES, ['re_payment_stress_snapshots']);
+    const sql = nodeFs.readFileSync(path.join(__dirname, '..', '..', 'migrations', '107_append_only_privileges.sql'), 'utf8');
+    assert.ok(/revoke delete, truncate on public\.%I from service_role, anon, authenticated, PUBLIC/.test(sql));
+    assert.ok(!/revoke[^;]*\bupdate\b[^;]*from service_role/i.test(sql.replace(/--[^\n]*/g, '').replace(/'UPDATE'/g, '')), 'UPDATE is never revoked on the five');
+  });
+
+  section('Payment Stress — erasure');
+
+  test('the erasure preview lists the buyer\'s payment-stress assessments among what goes now', () => {
+    const footprint = { financial: { payments: 3, documents: 0, escrow_holdings: 0, legal_cases: 0, last_record_at: '2025-03-15T10:00:00Z' }, related: { reservations: 1 } };
+    const p = policy.buildPreview({ footprint, scrub: { messages: 1, payment_stress_snapshots: 14 }, years: 6, today: new Date('2026-12-10T00:00:00Z') });
+    const row = p.erase_now.find((r) => r.key === 'payment_stress_snapshots');
+    assert.ok(row && row.count === 14 && /Payment-stress assessments/.test(row.label), JSON.stringify(p.erase_now));
+    const none = policy.buildPreview({ footprint, scrub: { messages: 1, payment_stress_snapshots: 0 }, years: 6, today: new Date('2026-12-10T00:00:00Z') });
+    assert.ok(!none.erase_now.some((r) => r.key === 'payment_stress_snapshots'), 'a zero count is not listed');
+  });
+
+  await testAsync('an erased buyer is never assessed again: the job skips anyone with erasure_partial_at or anonymised_at set', async () => {
+    const db = dbWith([{ id: 'p', spec: ELEVATED, over: { customer: { erasure_partial_at: '2026-11-01T00:00:00Z' } } }, { id: 'q', spec: ELEVATED, over: { customer: { anonymised_at: '2026-11-01T00:00:00Z' } } }, { id: 'ok', spec: ELEVATED }]);
+    await run(db, () => stress.computeAndStoreForOrg(ORG, { now: NOW }));
+    assert.deepStrictEqual(db.re_payment_stress_snapshots.map((r) => r.customer_id), ['ok']);
   });
 }
 
@@ -9838,6 +10928,7 @@ async function runLagosMoneyFollowUpTests() {
   await runPaystackWebhookEndToEndTests();
   await runSmallFixesBatchTests();
   await runLagosMoneyFollowUpTests();
+  await runPaymentStressTests();
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

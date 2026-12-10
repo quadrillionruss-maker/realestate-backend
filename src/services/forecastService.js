@@ -32,6 +32,7 @@ const { STAGES } = require('./escalationService');
 const { toKobo, toNaira } = require('../utils/money');
 const { fetchAllPages } = require('./simpleImportService');
 const escrow = require('./escrowService');
+const paymentStress = require('./paymentStressService');
 const { lagosDateOf, lagosMonthOf, lagosDayStartInstant } = require('../utils/lagosTime');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
@@ -54,7 +55,7 @@ const FORECAST_SCHEMA = {
   schema: {
     type: 'object',
     additionalProperties: false,
-    required: ['projected_collections_3mo', 'project_completions', 'default_risks', 'recommended_actions'],
+    required: ['projected_collections_3mo', 'project_completions', 'recommended_actions'],
     properties: {
       projected_collections_3mo: {
         type: 'object',
@@ -77,19 +78,6 @@ const FORECAST_SCHEMA = {
             project_ref: { type: 'string', description: 'The exact project_ref token from the data, e.g. PROJECT_2.' },
             projected_completion_date: { type: ['string', 'null'], description: 'YYYY-MM-DD, or null if collection rate is 0 and a date cannot be projected' },
             reasoning: { type: 'string' },
-          },
-        },
-      },
-      default_risks: {
-        type: 'array',
-        description: 'Up to 5, ranked worst first',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['customer_ref', 'risk_reason'],
-          properties: {
-            customer_ref: { type: 'string', description: 'The exact customer_ref token from the data, e.g. BUYER_3.' },
-            risk_reason: { type: 'string' },
           },
         },
       },
@@ -356,27 +344,9 @@ function buildFallbackForecast(state) {
         ? `At the last 6 months' average of ₦${p.avg_monthly_collection_last_6mo.toLocaleString('en-NG')}/month against a ₦${p.remaining_balance.toLocaleString('en-NG')} remaining balance.`
         : 'No collections in the last 6 months to project a rate from.',
     })),
-    default_risks: state.risk_candidates.slice(0, 5).map((c) => {
-      // THE BUG — this text used to read the stored credit_score/tier
-      // uncritically, so a buyer with a dozen-plus overdue installments but
-      // a score that had not yet been recomputed (see overdueService's own
-      // fix) could come out "credit score 100 (Excellent)" right next to a
-      // list of the very installments they missed. risk_level is the
-      // override: it is HIGH the moment overdue_installments crosses
-      // OVERDUE_RISK_OVERRIDE_THRESHOLD, independent of what the score says
-      // — see creditScoreService.assessDefaultRisk.
-      const riskLevel = c.risk_level || assessDefaultRisk(c.overdue_installments, c.tier);
-      const prefix = riskLevel === 'high' ? 'HIGH DEFAULT RISK — ' : '';
-      return {
-        customer_ref: c.customer_ref,
-        risk_reason: c.overdue_installments > 0
-          ? `${prefix}${c.overdue_installments} installment(s) currently overdue totalling ₦${c.overdue_amount.toLocaleString('en-NG')}; credit score ${c.credit_score} (${c.tier}).`
-          : `Credit score ${c.credit_score} (${c.tier}), no installments currently overdue.`,
-      };
-    }),
     recommended_actions: [
       state.overall.total_overdue_amount > 0
-        ? `₦${state.overall.total_overdue_amount.toLocaleString('en-NG')} is currently overdue across the workspace — prioritize collections calls on the buyers above this week.`
+        ? `₦${state.overall.total_overdue_amount.toLocaleString('en-NG')} is currently overdue across the workspace — prioritize collections calls on the buyers needing attention this week.`
         : 'No installments are currently overdue.',
       state.overall.default_rate_percent > 10
         ? `The overdue rate (${state.overall.default_rate_percent}%) is elevated — consider reviewing payment plan structures for new reservations.`
@@ -391,7 +361,6 @@ function sanitizeStateForModel(state) {
     today: state.today,
     projects: state.projects,
     overall: state.overall,
-    risk_candidates: state.risk_candidates,
   };
 }
 
@@ -400,10 +369,6 @@ function resolveRefs(forecast, nameByProjectRef, nameByCustomerRef) {
     ...forecast,
     project_completions: (forecast.project_completions || []).map(({ project_ref, ...rest }) => ({
       project_name: nameByProjectRef.get(project_ref) || project_ref,
-      ...rest,
-    })),
-    default_risks: (forecast.default_risks || []).map(({ customer_ref, ...rest }) => ({
-      customer_name: nameByCustomerRef.get(customer_ref) || 'this buyer',
       ...rest,
     })),
   };
@@ -425,8 +390,9 @@ async function requestForecastFromModel(state) {
             'You are a financial analyst for a Nigerian real estate developer, producing a sales and collections ' +
             'forecast. Currency is Naira (₦). Base every figure strictly on the data given — never invent a ' +
             'project, buyer, amount or date not present in it.\n\n' +
-            'Projects are identified by project_ref (e.g. "PROJECT_2") and buyers by customer_ref (e.g. "BUYER_5") ' +
-            '— you are not given real names. Use these tokens exactly as given in your output.\n\n' +
+            'Projects are identified by project_ref (e.g. "PROJECT_2") — you are not given real names. Use these ' +
+            'tokens exactly as given in your output. You are given no information about individual buyers and must ' +
+            'not predict whether any buyer will default.\n\n' +
             'projected_collections_3mo: extrapolate from monthly_collections_last_12, accounting for any trend ' +
             '(accelerating, flat, or declining) and typical Nigerian seasonal patterns (December/festive-period ' +
             'and January school-fees pressure tend to soften collections; look for that shape in the data rather ' +
@@ -434,14 +400,6 @@ async function requestForecastFromModel(state) {
             'project_completions: for each project, project when its remaining_balance would be fully collected ' +
             'at its own avg_monthly_collection_last_6mo. If that rate is 0, return null for the date and say why ' +
             'in reasoning.\n\n' +
-            'default_risks: choose up to 5 of the given risk_candidates most likely to default in the next 60 ' +
-            'days, ranked worst first, using credit_score, overdue_installments/overdue_amount and ' +
-            'escalation_stage together — never pick a buyer not present in risk_candidates. Each candidate ' +
-            'carries risk_level ("high"/"medium"/"low"), already computed to override a stale credit_score: a ' +
-            'buyer can show a high numeric score while several installments sit overdue underneath it, because ' +
-            'that score has not been recomputed since. Treat risk_level "high" as a real default risk and say so ' +
-            'plainly in risk_reason — never describe a risk_level "high" buyer as low-risk or "excellent" on the ' +
-            'strength of credit_score alone.\n\n' +
             'recommended_actions: concrete, prioritized steps a Nigerian sales/collections team could act on this ' +
             'week to accelerate collections, grounded in the actual numbers given.',
         },
@@ -495,6 +453,18 @@ async function generateForecast(orgId) {
       generatedBy = 'fallback';
     }
   }
+
+  // "Buyers needing attention": the Payment Stress category (Elevated and
+  // Critical), read from the snapshots — never written by the model, and with
+  // no default-probability language. The card used to list the buyers "most
+  // likely to default within 60 days" from a model reading credit scores.
+  try {
+    forecast.buyers_needing_attention = await paymentStress.buyersNeedingAttention(orgId, { limit: 5 });
+  } catch (err) {
+    console.warn('[forecast] could not load buyers needing attention:', err.message);
+    forecast.buyers_needing_attention = [];
+  }
+  delete forecast.default_risks; // a model that still returns the old field does not get to show it
 
   const { data, error } = await supabaseAdmin
     .from('re_forecasts')

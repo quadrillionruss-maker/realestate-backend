@@ -40,6 +40,9 @@ const NO_RESPONSE_WINDOW_DAYS = 30;
 // recording as silence.
 const AWAITING_PAYMENT_ACTION_TYPES = [
   'whatsapp_sent', 'email_sent', 'call_logged', 'agent_followup', 'campaign_sent',
+  // A completed payment-stress review (paymentStressService.recordTaskDecision):
+  // did money follow it?
+  'stress_review',
 ];
 
 const PAID_BUCKETS = [

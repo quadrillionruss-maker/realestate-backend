@@ -41,6 +41,7 @@ const financeAgent = require('../services/financeAgent');
 const marketIntelAgent = require('../services/marketIntelAgent');
 const { takeSnapshotsForOrg: takeForecastSnapshots } = require('../services/forecastService');
 const { runScheduledForOrg: reconcileOrg } = require('../services/reconciliationService');
+const { computeAndStoreForOrg: assessPaymentStress } = require('../services/paymentStressService');
 const { anonymiseDue } = require('../services/erasureService');
 
 const SCHEDULE = env.cron.schedule;
@@ -255,6 +256,8 @@ async function runDailyJob() {
   let healthComputed = 0;
   let warningTasksFiled = 0;
   let reconciliationTasksFiled = 0;
+  let stressAssessed = 0;
+  let stressTasksFiled = 0;
 
   await mapWithConcurrency(orgIds, ORG_CONCURRENCY, async (orgId) => {
     // Alerts first: a rep should hear that their buyer missed a payment even
@@ -289,6 +292,18 @@ async function runDailyJob() {
       warningTasksFiled += health.warningTasksFiled;
     } catch (err) {
       console.error(`[re-daily] project health sweep failed for org ${orgId}:`, err.message);
+    }
+
+    // Payment Stress — one category per buyer with an open balance, snapshotted
+    // once a day. Before the brief, so the brief's "Buyers needing attention"
+    // reads today's categories, and after the overdue sweeps at the top of this
+    // job so it reads the settled picture. Fenced: a failure costs only this step.
+    try {
+      const stress = await assessPaymentStress(orgId);
+      stressAssessed += stress.inserted;
+      stressTasksFiled += stress.tasks_filed;
+    } catch (err) {
+      console.error(`[re-daily] payment stress assessment failed for org ${orgId}:`, err.message);
     }
 
     // Predictive revenue intelligence — the monthly snapshot. The 1st only
@@ -354,7 +369,8 @@ async function runDailyJob() {
 
   console.log(`[re-daily] briefed ${succeeded}/${orgIds.length} org(s), ${alerted} alert(s), ${reminded} reminder(s), `
     + `${renewals.filed} renewal flag(s), health computed for ${healthComputed} project(s) `
-    + `(${warningTasksFiled} new warning task(s) filed), ${reconciliationTasksFiled} reconciliation task(s) filed`);
+    + `(${warningTasksFiled} new warning task(s) filed), ${reconciliationTasksFiled} reconciliation task(s) filed, `
+    + `${stressAssessed} payment-stress snapshot(s) taken (${stressTasksFiled} review task(s) filed)`);
 
   // SECTION 9 — deliberately AFTER every org's brief above, not alongside
   // the other platform-wide sweeps near the top of this function: an
@@ -386,7 +402,7 @@ async function runDailyJob() {
 
   return {
     flipped, promises, escalations, renewals, expiry, orgs: orgIds.length, succeeded, alerted, reminded,
-    healthComputed, warningTasksFiled, reconciliationTasksFiled, anonymised,
+    healthComputed, warningTasksFiled, reconciliationTasksFiled, stressAssessed, stressTasksFiled, anonymised,
   };
 }
 

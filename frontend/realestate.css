@@ -1401,7 +1401,8 @@ table.data td.num, table.data th.num {
    confirmed. */
 .badge.available, .badge.paid, .badge.active, .badge.kept,
 .badge.completed, .badge.confirmed, .badge.sold, .badge.approved,
-.badge.credit-excellent, .badge.credit-good, .badge.matched, .badge.clean {
+.badge.credit-excellent, .badge.credit-good, .badge.matched, .badge.clean,
+.badge.stress-stable {
   background: var(--moss-soft); color: var(--moss); border-color: rgba(5, 150, 105, 0.28);
 }
 
@@ -1410,6 +1411,7 @@ table.data td.num, table.data th.num {
    settle cleanly — the same "needs a human" red as overdue or failed. */
 .badge.overdue, .badge.broken, .badge.cancelled, .badge.failed,
 .badge.legal, .badge.final_notice, .badge.removed, .badge.credit-at_risk,
+.badge.stress-critical,
 .badge.blacklisted, .badge.expired, .badge.mismatched, .badge.unmatched, .badge.discrepancies,
 .badge.denied {
   background: var(--danger-soft); color: var(--danger); border-color: rgba(239, 68, 68, 0.28);
@@ -1420,7 +1422,8 @@ table.data td.num, table.data th.num {
    escalation still short of "legal", an unaccepted invite) read the same
    "not wrong yet, but worth a look" way. */
 .badge.reserved, .badge.open, .badge.accrued,
-.badge.formal_notice, .badge.reminder, .badge.invited, .badge.credit-fair {
+.badge.formal_notice, .badge.reminder, .badge.invited, .badge.credit-fair,
+.badge.stress-watch {
   background: var(--warn-soft); color: var(--warn); border-color: #FDE68A;
 }
 
@@ -1440,7 +1443,7 @@ table.data td.num, table.data th.num {
    longer live. */
 .badge.none, .badge.pending, .badge.planning, .badge.dismissed, .badge.archived,
 .badge.void, .badge.sold_out, .badge.waived, .badge.skipped, .badge.superseded,
-.badge.draft {
+.badge.draft, .badge.stress-insufficient_data {
   background: var(--panel-3); color: var(--text-faint); border-color: var(--line-strong);
 }
 /* AUDIT FIX (FE1) — .badge.draft above beats the unrelated, unscoped
@@ -1451,6 +1454,22 @@ table.data td.num, table.data th.num {
    border won by default, rendering an oversized, bordered block instead of
    the small status tag every other badge gets. */
 .badge.waived { opacity: 0.7; }
+
+/* ── Payment stress (paymentStressService.js) ─────────────────────────────
+   One category per buyer. Moss = Stable, amber = Watch, a firmer amber =
+   Elevated, red = Critical, neutral = Insufficient data (the absence of a
+   rating, never styled as "fine" or as "bad"). The label always carries the
+   meaning; colour never does it alone. Watch/Stable/Critical/Insufficient join
+   the shared badge groups above. */
+.badge.stress-elevated { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); font-weight: 700; }
+.stress-fact { margin-left: 4px; white-space: nowrap; }
+/* The Buyers list shows the category in its own column from 641px up; on a phone
+   that column is hidden and the same badge sits under the buyer's name instead. */
+.stress-under-name { display: none; }
+@media (max-width: 640px) { .stress-under-name { display: block; margin-top: 4px; } }
+.stress-panel { padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius, 4px); background: var(--panel); }
+.stress-reasons { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.5; color: var(--text-dim); }
+.stress-inputs summary { cursor: pointer; }
 
 /* ── Risk severity, shared by risk-chip and any future severity badge ──── */
 /* "Needs review" on a payment (re_payments.review_reason). A real <button>

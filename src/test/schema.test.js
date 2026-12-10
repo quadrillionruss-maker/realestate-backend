@@ -47,7 +47,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -95,7 +95,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -114,13 +114,21 @@ function check(name, cond, detail) {
     're_handover_checklists', 're_snagging_items', 're_contractors', 're_contractor_payments',
     're_community_posts', 're_community_replies', 're_project_health', 're_cron_runs'];
 
+  // The append-only tables (migrations/107, src/config/appendOnlyTables.js) keep select,
+  // insert and UPDATE but are refused DELETE and TRUNCATE.
+  const appendOnly = require('../config/appendOnlyTables').APPEND_ONLY_TABLES;
   for (const t of granted) {
     const [{ ok }] = await q(
       `select has_table_privilege('service_role', $1, 'select')
           and has_table_privilege('service_role', $1, 'insert')
           and has_table_privilege('service_role', $1, 'update')
           and has_table_privilege('service_role', $1, 'delete') as ok`, [`public.${t}`]);
-    check(`service_role can read and write ${t}`, ok);
+    if (appendOnly.includes(t)) {
+      const [{ del }] = await q(`select has_table_privilege('service_role', $1, 'delete') as del`, [`public.${t}`]);
+      check(`service_role can read and update ${t}, but not delete it (append-only)`, !del);
+    } else {
+      check(`service_role can read and write ${t}`, ok);
+    }
   }
 
   const leaked = [];
@@ -4261,6 +4269,309 @@ function check(name, cond, detail) {
     const heldBack = payColsNow.filter((c) => !listed.includes(c) && !reviewCols.includes(c)).sort();
     check('payments list: the only columns not returned are the four kept back on purpose (organization_id, idempotency_key, deleted_at, deleted_by) — a new column must be decided, not leaked',
       JSON.stringify(heldBack) === JSON.stringify(['deleted_at', 'deleted_by', 'idempotency_key', 'organization_id']), heldBack.join(', '));
+  }
+
+  // ── 106: Payment Stress snapshots, the new ledger/outcome type, erasure ─────
+  {
+    const org106 = '88888888-8888-4888-8888-888888888806';
+    const other106 = '88888888-8888-4888-8888-888888888807';
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const mkBuyer = async (org, name) => (await q(
+      `insert into re_customers (organization_id, full_name, email, phone) values ($1,$2,$3,'08030000000') returning id`,
+      [org, name, `${name.replace(/\s/g, '').toLowerCase()}@example.com`]))[0].id;
+    const snap = (org, cust, day, category = 'watch', points = 1) => q(
+      `insert into re_payment_stress_snapshots (organization_id, customer_id, generated_on, category, points, evidence)
+       values ($1,$2,$3,$4,$5,'{"v":1}'::jsonb)`, [org, cust, day, category, points]);
+
+    const cols106 = await colsOf('re_payment_stress_snapshots');
+    check('106: re_payment_stress_snapshots has the columns the service reads and writes',
+      ['organization_id', 'customer_id', 'generated_on', 'category', 'points', 'evidence'].every((c) => cols106.includes(c)), cols106.join(', '));
+    check('106: no deleted_at — a snapshot is derived, never restored', !cols106.includes('deleted_at'));
+
+    const buyerA = await mkBuyer(org106, 'Ada Stress');
+    const buyerB = await mkBuyer(org106, 'Bayo Control');
+    const buyerC = await mkBuyer(org106, 'Chidi Hard');
+    const buyerX = await mkBuyer(other106, 'Xavier Other');
+
+    await snap(org106, buyerA, '2026-12-01');
+    const sameDay = await errorOf(() => snap(org106, buyerA, '2026-12-01', 'elevated', 3));
+    check('106: a second snapshot for the same buyer on the same Lagos day is refused by the database (23505)', sameDay && sameDay.code === '23505', sameDay && sameDay.message);
+    const nextDay = await errorOf(() => snap(org106, buyerA, '2026-12-02', 'elevated', 3));
+    check('106: …but the next day is fine, and another buyer the same day is fine', !nextDay && !(await errorOf(() => snap(org106, buyerB, '2026-12-01', 'stable', 0))));
+    await snap(org106, buyerA, '2026-12-03', 'critical', 6);
+
+    const badCategory = await errorOf(() => snap(org106, buyerB, '2026-12-02', 'high_risk', 1));
+    check('106: only the five categories are accepted (23514)', badCategory && badCategory.code === '23514', badCategory && badCategory.message);
+    const insufficientWithPoints = await errorOf(() => snap(org106, buyerB, '2026-12-03', 'insufficient_data', 2));
+    const ratedWithoutPoints = await errorOf(() => snap(org106, buyerB, '2026-12-04', 'stable', null));
+    check('106: Insufficient Data carries no points, and a rated category must carry them (23514 both ways)',
+      insufficientWithPoints && insufficientWithPoints.code === '23514' && ratedWithoutPoints && ratedWithoutPoints.code === '23514');
+    check('106: Insufficient Data with null points is accepted', !(await errorOf(() => snap(org106, buyerB, '2026-12-05', 'insufficient_data', null))));
+
+    const [grants106] = await q(
+      `select has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'select')
+          and has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'insert') as ok,
+        not has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'update') as "noUpdate",
+        not has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'delete') as "noDelete",
+        not has_table_privilege('anon', 'public.re_payment_stress_snapshots', 'select') as "anonBlind"`);
+    check('106: service_role can select and insert, but not update or delete; anon can read nothing',
+      grants106.ok && grants106.noUpdate && grants106.noDelete && grants106.anonBlind, JSON.stringify(grants106));
+    // Supabase's default privileges hand service_role EVERYTHING on a new public
+    // table, and a GRANT only adds. Simulate that, re-apply the migration, and the
+    // explicit revoke must take the update and delete back (found on staging: a
+    // service-role delete succeeded against the first version of this migration).
+    await db.exec('grant all on public.re_payment_stress_snapshots to service_role');
+    const [{ before: privBefore }] = await q(`select has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'update') and has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'delete') as before`);
+    await db.exec(fs.readFileSync(`${M}/106_payment_stress.sql`, 'utf8'));
+    const [privAfter] = await q(
+      `select has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'select')
+          and has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'insert') as keeps,
+        not has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'update') as "noUpdate",
+        not has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'delete') as "noDelete",
+        not has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'truncate') as "noTruncate"`);
+    check('106: with the platform\'s default privileges simulated, re-applying the migration takes update, delete and truncate back and keeps select and insert',
+      privBefore === true && privAfter.keeps && privAfter.noUpdate && privAfter.noDelete && privAfter.noTruncate, JSON.stringify({ privBefore, privAfter }));
+    const [{ rls106 }] = await q(`select relrowsecurity as rls106 from pg_class where relname = 're_payment_stress_snapshots'`);
+    check('106: row-level security is on (deny by default)', rls106 === true);
+
+    // The ledger and outcome types.
+    const ledgerOk = await errorOf(() => q(
+      `insert into re_decision_ledger (organization_id, customer_id, recommendation_type, archta_recommendation, human_decision, was_override)
+       values ($1,$2,'stress_review','{"action":"review_account"}'::jsonb,'{"action":"reviewed_account"}'::jsonb,false)`, [org106, buyerA]));
+    const ledgerBad = await errorOf(() => q(
+      `insert into re_decision_ledger (organization_id, customer_id, recommendation_type, archta_recommendation, human_decision, was_override)
+       values ($1,$2,'made_up_type','{}'::jsonb,'{}'::jsonb,false)`, [org106, buyerA]));
+    check('106: the decision ledger accepts stress_review and still refuses an unknown type',
+      !ledgerOk && ledgerBad && ledgerBad.code === '23514', (ledgerOk && ledgerOk.message) || (ledgerBad && ledgerBad.message));
+    check('106: the six earlier ledger types are still in the constraint',
+      (await q(`select pg_get_constraintdef(oid) as d from pg_constraint where conname = 're_decision_ledger_recommendation_type_check'`))
+        .every((r) => ['collections_timing', 'channel_choice', 'escalation', 'restructure', 'hardship', 'document_action', 'stress_review'].every((t) => r.d.includes(`'${t}'`))));
+    const outcomeOk = await errorOf(() => q(
+      `insert into re_action_outcomes (organization_id, customer_id, action_type) values ($1,$2,'stress_review')`, [org106, buyerA]));
+    const outcomeBad = await errorOf(() => q(
+      `insert into re_action_outcomes (organization_id, customer_id, action_type) values ($1,$2,'made_up_action')`, [org106, buyerA]));
+    check('106: the action-outcome table accepts stress_review and still refuses an unknown type',
+      !outcomeOk && outcomeBad && outcomeBad.code === '23514', (outcomeOk && outcomeOk.message) || (outcomeBad && outcomeBad.message));
+    const [{ n: ledgerConstraints }] = await q(`select count(*)::int as n from pg_constraint where conname = 're_decision_ledger_recommendation_type_check'`);
+    check('106: applied repeatedly, the ledger constraint exists once, not once per application', ledgerConstraints === 1, String(ledgerConstraints));
+
+    // Erasure: the preview counts, partial erasure deletes, only that buyer's.
+    await snap(org106, buyerC, '2026-12-03', 'watch', 1);
+    await snap(org106, buyerX, '2026-12-03', 'critical', 7);
+    const countFor = async (cust) => (await q(`select count(*)::int as n from re_payment_stress_snapshots where customer_id = $1`, [cust]))[0].n;
+    const aBefore = await countFor(buyerA);
+    const [{ r: preview106 }] = await asService(() => q(`select re_buyer_scrub_preview($1,$2) as r`, [org106, buyerA]));
+    check('106: the erasure preview counts the buyer\'s payment-stress snapshots', preview106.payment_stress_snapshots === aBefore && aBefore === 3, JSON.stringify(preview106));
+    check('106: …and the preview is a dry run — they are all still there', (await countFor(buyerA)) === aBefore);
+
+    const [{ r: partial106 }] = await asService(() => q(`select re_erase_buyer_partial($1,$2,'2031-06-30') as r`, [org106, buyerA]));
+    check('106: partial erasure deletes that buyer\'s snapshots and reports the same number the preview showed',
+      (await countFor(buyerA)) === 0 && partial106.scrubbed.payment_stress_snapshots === preview106.payment_stress_snapshots, JSON.stringify(partial106));
+    check('106: …and no other buyer\'s snapshots — same workspace or another — were touched',
+      (await countFor(buyerB)) === 2 && (await countFor(buyerC)) === 1 && (await countFor(buyerX)) === 1);
+    const [{ r: partialAgain }] = await asService(() => q(`select re_erase_buyer_partial($1,$2,'2031-06-30') as r`, [org106, buyerA]));
+    check('106: erasing again is harmless (nothing left to delete)', partialAgain.scrubbed.payment_stress_snapshots === 0);
+
+    await asService(() => q(`select re_hard_delete_buyer($1,$2)`, [org106, buyerC]));
+    check('106: a hard delete removes the buyer\'s snapshots through the foreign key', (await countFor(buyerC)) === 0);
+
+    // The workspace wipe.
+    const [{ src }] = await q(`select prosrc as src from pg_proc where proname = 'admin_wipe_organization'`);
+    check('106: admin_wipe_organization names the table (the CLAUDE.md rule for a new org-scoped table)', src.includes("'re_payment_stress_snapshots'"));
+    check('106: …and still names the tables migrations/100 added', ['re_decision_ledger', 're_action_outcomes', 're_approval_requests', 're_sessions'].every((t) => src.includes(`'${t}'`)));
+    await q(`select admin_wipe_organization($1)`, [other106]);
+    check('106: wiping a workspace leaves none of its snapshots', (await countFor(buyerX)) === 0);
+    check('106: …and another workspace\'s are untouched', (await countFor(buyerB)) === 2);
+
+    const [{ n: ledger106 }] = await q(`select count(*)::int as n from schema_migrations where filename = '106_payment_stress.sql'`);
+    check('106: applied repeatedly, it is registered in the migrations ledger exactly once', ledger106 === 1, String(ledger106));
+  }
+
+  // ── 107: append-only tables — DELETE and TRUNCATE taken from the API's roles ──
+  {
+    const { APPEND_ONLY_TABLES, IMMUTABLE_TABLES } = require('../config/appendOnlyTables');
+    const sql107 = fs.readFileSync(`${M}/107_append_only_privileges.sql`, 'utf8');
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const privs = async (role, table) => (await q(
+      `select has_table_privilege($1, $2, 'select') as sel, has_table_privilege($1, $2, 'insert') as ins,
+              has_table_privilege($1, $2, 'update') as upd, has_table_privilege($1, $2, 'delete') as del,
+              has_table_privilege($1, $2, 'truncate') as trn`, [role, `public.${table}`]))[0];
+
+    // The list in the migration is the list in the config.
+    const migrationList = [...(/append_only text\[\] := array\[([^\]]*)\]/.exec(sql107) || [, ''])[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
+    check('107: the migration\'s list of append-only tables is exactly src/config/appendOnlyTables.js\'s',
+      JSON.stringify([...migrationList].sort()) === JSON.stringify([...APPEND_ONLY_TABLES].sort()) && migrationList.length === 5, migrationList.join(', '));
+
+    // As the migrations left them (no platform defaults in PGlite): select, insert and update stay; delete and truncate are gone.
+    for (const t of APPEND_ONLY_TABLES) {
+      const p = await privs('service_role', t);
+      check(`107: service_role keeps select, insert and UPDATE on ${t} and has no delete or truncate`, p.sel && p.ins && p.upd && !p.del && !p.trn, JSON.stringify(p));
+    }
+
+    // The platform's defaults: everything granted to everybody. Then re-apply.
+    for (const t of APPEND_ONLY_TABLES) {
+      await db.exec(`grant all on public.${t} to service_role, anon, authenticated, public`);
+    }
+    const defaultsHeld = await privs('service_role', 're_payments');
+    check('107: (simulating Supabase) the platform defaults really do give service_role delete and truncate', defaultsHeld.del && defaultsHeld.trn, JSON.stringify(defaultsHeld));
+    const reapply = await errorOf(() => db.exec(sql107));
+    check('107: re-applying with the defaults in place succeeds', !reapply, reapply && reapply.message);
+    for (const t of APPEND_ONLY_TABLES) {
+      const bad = [];
+      for (const role of ['service_role', 'anon', 'authenticated']) {
+        const p = await privs(role, t);
+        if (p.del || p.trn) bad.push(`${role}:${p.del ? 'delete' : ''}${p.trn ? ' truncate' : ''}`);
+      }
+      const svc = await privs('service_role', t);
+      check(`107: after the defaults, ${t} refuses delete and truncate to service_role, anon and authenticated — and UPDATE is untouched`,
+        bad.length === 0 && svc.upd && svc.sel && svc.ins, bad.join(', ') + ' ' + JSON.stringify(svc));
+    }
+    // The self-check: a privilege that survives the revoke makes the migration FAIL, loudly, and change nothing.
+    await db.exec(`create role inherits_delete nologin;`);
+    await db.exec(`grant delete on public.re_payments to inherits_delete; grant inherits_delete to service_role;`);
+    const leaked = await errorOf(() => db.exec(sql107));
+    check('107: a delete privilege inherited through a role membership is NOT silently ignored — the migration raises and names the role, the privilege and the table',
+      leaked && /service_role still holds DELETE on public\.re_payments/.test(leaked.message), leaked && leaked.message);
+    await db.exec(`revoke inherits_delete from service_role; revoke delete on public.re_payments from inherits_delete; drop role inherits_delete;`);
+    const afterCleanup = await errorOf(() => db.exec(sql107));
+    check('107: with the membership gone it applies again', !afterCleanup, afterCleanup && afterCleanup.message);
+
+    // Snapshots: if 106's revoke had not held, 107 would say so.
+    await db.exec('grant update, delete on public.re_payment_stress_snapshots to service_role');
+    const snapLeak = await errorOf(() => db.exec(sql107));
+    check('107: if migration 106\'s revoke had not taken effect, 107 refuses and says so',
+      snapLeak && /service_role still holds (UPDATE|DELETE) on public\.re_payment_stress_snapshots/.test(snapLeak.message), snapLeak && snapLeak.message);
+    await db.exec('revoke update, delete, truncate on public.re_payment_stress_snapshots from service_role');
+    await db.exec(sql107);
+
+    // ── Everything that legitimately removes these rows still works, as service_role ──
+    const org = '99999999-9999-4999-8999-999999999107';
+    const mk = async () => {
+      const [{ id: proj }] = await q(`insert into re_projects (organization_id, name) values ($1,'Append Estate') returning id`, [org]);
+      const [{ id: unit }] = await q(`insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,'AO-1',1000000,'reserved') returning id`, [org, proj]);
+      const [{ id: cust }] = await q(`insert into re_customers (organization_id, full_name, email, phone) values ($1,'Append Buyer','ao@example.com','08030000107') returning id`, [org]);
+      const [{ id: res }] = await q(`insert into re_reservations (organization_id, unit_id, customer_id) values ($1,$2,$3) returning id`, [org, unit, cust]);
+      const [{ id: plan }] = await q(`insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date) values ($1,$2,1000000,1,'2026-01-01') returning id`, [org, res]);
+      const [{ id: sched }] = await q(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due) values ($1,$2,1,'2026-02-01',1000000) returning id`, [org, plan]);
+      await q(`insert into re_payments (organization_id, schedule_id, amount, method) values ($1,$2,500000,'bank_transfer')`, [org, sched]);
+      await q(`insert into re_audit_log (organization_id, actor_kind, action, entity_type, summary) values ($1,'system','test.append','re_payments','append-only test')`, [org]);
+      await q(`insert into re_decision_ledger (organization_id, customer_id, recommendation_type, archta_recommendation, human_decision, was_override) values ($1,$2,'stress_review','{}'::jsonb,'{}'::jsonb,false)`, [org, cust]);
+      await q(`insert into re_action_outcomes (organization_id, customer_id, action_type) values ($1,$2,'stress_review')`, [org, cust]);
+      await q(`insert into re_forecast_snapshots (organization_id, project_id, generated_on, period_start, period_end, methodology_version, data_sufficient) values ($1,$2,'2026-12-01','2026-12-01','2026-12-31','rules-v1',false)`, [org, proj]);
+      await q(`insert into re_payment_stress_snapshots (organization_id, customer_id, generated_on, category, points) values ($1,$2,'2026-12-01','watch',1)`, [org, cust]);
+      return { proj, unit, cust, res, sched };
+    };
+    const countIn = async (t, where, params) => (await q(`select count(*)::int as n from ${t} where ${where}`, params))[0].n;
+    // Supabase's service_role bypasses row-level security; PGlite's role does not unless told. Without
+    // this a service_role DELETE on a table with RLS and no policy matches no row and proves nothing.
+    await db.exec('alter role service_role bypassrls');
+    const refused = await errorOf(() => asService(() => q(`delete from re_payments where organization_id = $1`, [org])));
+    check('107: a direct DELETE from service_role is refused with "permission denied" (42501) on every append-only table',
+      refused && refused.code === '42501', refused && refused.message);
+    for (const t of APPEND_ONLY_TABLES) {
+      const e = await errorOf(() => asService(() => q(`delete from ${t} where organization_id = $1`, [org])));
+      const tr = await errorOf(() => asService(() => q(`truncate ${t}`)));
+      check(`107: ${t}: DELETE and TRUNCATE as service_role are both refused (42501)`, e && e.code === '42501' && tr && tr.code === '42501', `${e && e.code} ${tr && tr.code}`);
+    }
+    const updateStillWorks = await errorOf(() => asService(() => q(`update re_payments set method = 'cash' where organization_id = $1`, [org])));
+    check('107: …and UPDATE as service_role still works (voiding, review and in-place closing depend on it)', !updateStillWorks, updateStillWorks && updateStillWorks.message);
+
+    const a = await mk();
+    // 1. A cascade through the owner: deleting the reservation as service_role removes its payments although service_role cannot delete them directly.
+    await asService(() => q(`delete from re_reservations where id = $1`, [a.res]));
+    check('107: ON DELETE CASCADE still removes the payments when a reservation is deleted as service_role (referential actions run as the table owner)',
+      (await countIn('re_payments', 'organization_id = $1', [org])) === 0);
+    // 2. Hard delete (a buyer without payments now).
+    const hardId = (await q(`insert into re_customers (organization_id, full_name, email, phone) values ($1,'Hard Gone','hg@example.com','08030001070') returning id`, [org]))[0].id;
+    await q(`insert into re_decision_ledger (organization_id, customer_id, recommendation_type, archta_recommendation, human_decision, was_override) values ($1,$2,'stress_review','{}'::jsonb,'{}'::jsonb,false)`, [org, hardId]);
+    await q(`insert into re_action_outcomes (organization_id, customer_id, action_type) values ($1,$2,'stress_review')`, [org, hardId]);
+    const hard = await errorOf(() => asService(() => q(`select re_hard_delete_buyer($1,$2)`, [org, hardId])));
+    check('107: re_hard_delete_buyer (SECURITY DEFINER) still runs as service_role and removes the buyer\'s ledger and outcome rows',
+      !hard && (await countIn('re_decision_ledger', 'customer_id = $1', [hardId])) === 0 && (await countIn('re_action_outcomes', 'customer_id = $1', [hardId])) === 0 && (await countIn('re_customers', 'id = $1', [hardId])) === 0, hard && hard.message);
+    // 3. Partial erasure and anonymisation on a buyer who has money.
+    const b = await mk();
+    const partial = await errorOf(() => asService(() => q(`select re_erase_buyer_partial($1,$2,'2031-06-30')`, [org, b.cust])));
+    check('107: re_erase_buyer_partial still runs as service_role (it deletes the buyer\'s payment-stress snapshots, and scrubs the audit log in place)', !partial, partial && partial.message);
+    check('107: …the buyer\'s payments and audit entries are RETAINED (partial erasure never deleted them)',
+      (await countIn('re_payments', 'schedule_id = $1', [b.sched])) === 1 && (await countIn('re_audit_log', 'organization_id = $1', [org])) >= 1);
+    await q(`update re_customers set erasure_anonymise_after = current_date - 1 where id = $1`, [b.cust]);
+    const anon = await errorOf(() => asService(() => q(`select re_anonymise_buyer($1,$2)`, [org, b.cust])));
+    check('107: re_anonymise_buyer still runs as service_role', !anon, anon && anon.message);
+    // 4. The admin wipe, then deleting the users — as the admin path does.
+    const c = await mk();
+    const wipe = await errorOf(() => asService(() => q(`select admin_wipe_organization($1)`, [org])));
+    check('107: admin_wipe_organization still runs as service_role and clears all five append-only tables and the snapshots for the workspace',
+      !wipe && (await Promise.all([...APPEND_ONLY_TABLES, ...IMMUTABLE_TABLES].map((t) => countIn(t, 'organization_id = $1', [org])))).every((n) => n === 0), wipe && wipe.message);
+    void c;
+    // 5. Deleting a user (adminService.deleteUser) cascades through team membership without needing delete on the append-only tables.
+    const [{ id: uid }] = await q(`insert into users (email) values ('append-owner@example.com') returning id`).catch(async () => [{ id: null }]);
+    if (uid) {
+      const userDelete = await errorOf(() => asService(() => q(`delete from users where id = $1`, [uid])));
+      check('107: deleting a user as service_role (the admin path) is unaffected', !userDelete, userDelete && userDelete.message);
+    }
+    const ledger107 = (await q(`select count(*)::int as n from schema_migrations where filename = '107_append_only_privileges.sql'`))[0].n;
+    check('107: applied repeatedly, it is registered in the migrations ledger exactly once', ledger107 === 1, String(ledger107));
+  }
+
+  // ── The guard: every table in public is chosen, not inherited ───────────────
+  // A new table gets the platform's default (everything, to service_role) unless
+  // somebody decides otherwise. So every table must be named in exactly one list:
+  // APPEND_ONLY / IMMUTABLE (src/config/appendOnlyTables.js, refused delete and
+  // truncate by the database) or DELETABLE (below, rows may legitimately go).
+  {
+    const { APPEND_ONLY_TABLES, IMMUTABLE_TABLES } = require('../config/appendOnlyTables');
+    const DELETABLE = [
+      // Rows here may legitimately be removed: the application deletes some of them itself (a
+      // failed import's reservation, a rolled-back plan, a replaced template, a push subscription,
+      // a team, a user), and the rest have simply never been chosen as append-only.
+      // CANDIDATES for a later round (the application never deletes from any of them):
+      // re_notifications (CLAUDE.md: "evidence"), re_commissions, re_escrow_releases,
+      // re_escrow_holdings, re_escrow_documents, re_payment_promises, re_documents, re_messages,
+      // re_activities, re_portal_notifications, re_agent_actions. Moving one is a deliberate
+      // edit here, in src/config/appendOnlyTables.js and in a migration.
+      'parent_organizations', 're_activities', 're_admin_actions', 're_agent_actions',
+      're_ai_briefs', 're_ai_conversations', 're_ai_feedback', 're_ai_proactive_insights',
+      're_approval_requests', 're_attendance', 're_branch_access_grants', 're_campaign_deliveries',
+      're_campaigns', 're_client_errors', 're_commissions', 're_community_posts',
+      're_community_replies', 're_construction_milestones', 're_contractor_payments',
+      're_contractors', 're_cron_runs', 're_customer_referrals', 're_customers', 're_developer_dna',
+      're_document_templates', 're_documents', 're_email_templates', 're_escrow_documents',
+      're_escrow_holdings', 're_escrow_releases', 're_feature_events', 're_financing_requests',
+      're_forecasts', 're_handover_checklists', 're_hardship_requests', 're_installment_plans',
+      're_installment_schedule', 're_joint_sale_parties', 're_joint_sales', 're_legal_cases',
+      're_log_entries', 're_market_intel_reports', 're_messages', 're_notifications',
+      're_org_settings', 're_payment_promises', 're_plan_recommendations', 're_portal_notifications',
+      're_processed_whatsapp_messages', 're_project_events', 're_project_health',
+      're_project_summaries', 're_projects', 're_push_notifications', 're_push_subscriptions',
+      're_receipt_templates', 're_reconciliation_items', 're_reconciliation_runs',
+      're_recovery_playbook', 're_reservations', 're_sales_reps', 're_satisfaction_surveys',
+      're_scheduled_messages', 're_sentiment_cache', 're_sessions', 're_snagging_items',
+      're_subscriptions', 're_tasks', 're_units', 'schema_migrations', 'team_members', 'teams',
+      'users',
+    ];
+    const all = (await q(`select table_name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by 1`)).map((r) => r.table_name);
+    const chosen = new Set([...APPEND_ONLY_TABLES, ...IMMUTABLE_TABLES, ...DELETABLE]);
+    const unchosen = all.filter((t) => !chosen.has(t));
+    check('107 guard: every table in public is classified — a new table must be added to APPEND_ONLY / IMMUTABLE (src/config/appendOnlyTables.js) or to DELETABLE (here), deliberately',
+      unchosen.length === 0, `not classified: ${unchosen.join(', ')}`);
+    const gone = [...chosen].filter((t) => !all.includes(t));
+    check('107 guard: every classified table exists (a renamed or dropped table is removed from the lists)', gone.length === 0, gone.join(', '));
+    const overlap = DELETABLE.filter((t) => APPEND_ONLY_TABLES.includes(t) || IMMUTABLE_TABLES.includes(t));
+    check('107 guard: no table is both append-only and deletable', overlap.length === 0, overlap.join(', '));
+    check('107 guard: the append-only list names the five tables 107 revokes and the immutable list names the snapshots',
+      APPEND_ONLY_TABLES.length === 5 && IMMUTABLE_TABLES.join() === 're_payment_stress_snapshots');
+    for (const t of IMMUTABLE_TABLES) {
+      const r = (await q(`select has_table_privilege('service_role', $1, 'update') or has_table_privilege('service_role', $1, 'delete') or has_table_privilege('service_role', $1, 'truncate') as any`, [`public.${t}`]))[0];
+      check(`107 guard: ${t} (immutable) refuses update, delete and truncate`, r.any === false);
+    }
   }
 
   // ── Embed hints that name a constraint ──────────────────────────────────

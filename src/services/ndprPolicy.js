@@ -74,6 +74,7 @@ const SCRUB_LABELS = [
   ['tasks', 'Tasks that name the buyer'],
   ['agent_actions', 'AI-agent action logs that name the buyer'],
   ['decision_ledger', 'Decision-ledger entries about the buyer'],
+  ['payment_stress_snapshots', 'Payment-stress assessments (the category and the counts behind it)'],
   ['audit_entries', 'Audit-log entries (the entry stays; the name becomes "buyer #<id>")'],
 ];
 

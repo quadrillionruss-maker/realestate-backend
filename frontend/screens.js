@@ -867,26 +867,25 @@
                   '</div>'
                 : '') +
 
-              // FEATURE — buyer default prediction. Deterministically
-              // computed (aiBrief.js's own comment: a ranking by a stored
-              // number, not something worth asking the model for), so it
-              // is present whether today's brief was written by AI or the
-              // rule-based fallback — same convention as every other
-              // notice block above.
-              (brief && brief.payload && (brief.payload.top_default_risks || []).length
+              // Buyers needing attention — the Payment Stress category (Elevated
+              // and Critical), deterministic and attached to the payload by
+              // aiBrief.js, so it is present whether today's brief was written
+              // by AI or the rule-based fallback. A brief generated before this
+              // existed carries no such key and simply shows no block.
+              (brief && brief.payload && (brief.payload.buyers_needing_attention || []).length
                 ? '<div class="notice mt-1 mb-0">' +
-                    '<b>Likely to default this month</b><br>' +
-                    brief.payload.top_default_risks.map(function (r) {
+                    '<b>Buyers needing attention</b><br>' +
+                    brief.payload.buyers_needing_attention.map(function (r) {
                       return esc(r.customer_name) +
                         (r.unit_number ? ' — Unit ' + esc(r.unit_number) : '') +
                         (r.project ? ' (' + esc(r.project) + ')' : '') +
-                        ' — risk score ' + r.default_risk_score + '/100';
+                        ' — ' + stressBadge({ category: r.category }, { noFact: true });
                     }).join('<br>') +
                   '</div>'
                 : '') +
 
               // FEATURE — buyer sentiment analysis. Same deterministic,
-              // code-computed treatment as top_default_risks just above —
+              // code-computed treatment as the block just above —
               // present regardless of whether the model or the fallback
               // wrote today's brief.
               (brief && brief.payload && (brief.payload.at_risk_sentiment || []).length
@@ -1183,13 +1182,11 @@
       flags += '<span class="' + lateClass + '">' + R.plural(c.days_late, 'day') + ' late</span>';
     }
     if (c.escalation && c.escalation.stage !== 'none') flags += badge(c.escalation.stage);
-    // FEATURE — buyer default prediction. Above 70 specifically (the
-    // product spec's own threshold) — the score already drives the sort
-    // order server-side isn't relevant here, so this is purely "does this
-    // one number cross the line worth a rep's attention".
-    if (c.default_risk_score != null && c.default_risk_score > 70) {
-      flags += '<span class="late-tag danger">DEFAULT RISK HIGH</span>';
-    }
+    // The one Payment Stress category (it replaced a "DEFAULT RISK HIGH" tag
+    // driven by a score). Shown only when the server sent one: no permission or
+    // not assessed yet reads as nothing. The "N days late" tag above is the
+    // overdue fact an Insufficient Data buyer always carries.
+    if (c.payment_stress) flags += stressBadge(c.payment_stress, { noFact: true });
     if (c.promise) {
       flags += '<span class="promise-tag' + (c.promise.status === 'broken' ? ' broken' : '') + '">' +
         (c.promise.status === 'broken' ? 'Broke promise of ' : 'Promised ') + esc(fmtDate(c.promise.promised_date)) +
@@ -2967,10 +2964,74 @@
     return { key: 'at_risk', label: 'At risk' };
   }
 
-  function creditBadge(score) {
-    var t = creditTier(score);
-    if (!t) return '<span class="page-sub">—</span>';
-    return '<span class="badge credit-' + t.key + '">' + score + ' · ' + esc(t.label) + '</span>';
+  // ── PAYMENT STRESS ─────────────────────────────────────────────────────
+  // ONE category per buyer, from paymentStressService.js: Stable, Watch, Elevated,
+  // Critical, or Insufficient data. It DESCRIBES payment behaviour on record and
+  // predicts nothing, so nothing on screen says "likely to default" or shows a
+  // probability. The credit score and the other stored numbers are INPUTS shown
+  // under it in the buyer drawer, never a second rating beside it. Absent for a
+  // role without paymentStress.read (Documentation), and never in the buyer portal.
+  var STRESS_LABELS = {
+    stable: 'Stable', watch: 'Watch', elevated: 'Elevated', critical: 'Critical', insufficient_data: 'Insufficient data',
+  };
+  var STRESS_ORDER = ['critical', 'elevated', 'watch', 'stable', 'insufficient_data'];
+
+  // Insufficient Data never stands alone: it always carries the overdue fact, so
+  // "we cannot rate this buyer" is never read as "this buyer is fine".
+  function stressOverdueFact(days) {
+    return days > 0 ? R.plural(days, 'day') + ' overdue' : 'Not overdue';
+  }
+
+  function stressBadge(s, options) {
+    if (!s || !STRESS_LABELS[s.category]) return '<span class="page-sub">Not assessed</span>';
+    var out = '<span class="badge stress-' + esc(s.category) + '">' + esc(STRESS_LABELS[s.category]) + '</span>';
+    if (s.category === 'insufficient_data' && !(options && options.noFact)) {
+      out += ' <span class="page-sub stress-fact">' + esc(stressOverdueFact(s.days_overdue)) + '</span>';
+    }
+    return out;
+  }
+
+  var STRESS_TREND = { worse: 'Worse than', better: 'Better than', same: 'Same as' };
+
+  // The drawer block: the category, its trend (only once there is an earlier
+  // snapshot a week or more older), why in plain counts, any restructure note, and
+  // the older scores as inputs.
+  function stressPanel(c) {
+    var s = c.payment_stress;
+    if (!s) {
+      return '<div class="stress-panel mb-2"><div class="page-sub label-caps mb-1">Payment stress</div>' +
+        '<span class="page-sub">Not assessed yet. Buyers with an open balance are assessed each morning.</span></div>';
+    }
+    var inputs = s.inputs || {};
+    var inputLines = [];
+    if (inputs.credit_score != null) {
+      var tier = creditTier(inputs.credit_score);
+      inputLines.push('Credit score ' + esc(inputs.credit_score) + (tier ? ' (' + esc(tier.label) + ')' : ''));
+    }
+    if (inputs.default_risk_score != null) inputLines.push('Default-risk score ' + esc(inputs.default_risk_score) + '/100');
+    var trend = s.trend && s.previous
+      ? ' <span class="page-sub">' + esc(STRESS_TREND[s.trend]) + ' ' + esc(fmtDate(s.previous.as_of)) +
+          ' (' + esc(STRESS_LABELS[s.previous.category]) + ')</span>'
+      : '';
+    var why = (s.reasons || []).length
+      ? '<ul class="stress-reasons mb-1">' + s.reasons.map(function (r) { return '<li>' + esc(r) + '</li>'; }).join('') + '</ul>'
+      : (s.category === 'insufficient_data'
+          ? '<p class="page-sub mb-1">Not enough payment history on record to rate this buyer yet' +
+              (s.untimed_installments ? ' (' + R.plural(s.untimed_installments, 'installment') + ' were entered after the fact, so their timing is not counted)' : '') + '.</p>'
+          : '<p class="page-sub mb-1">No payment-behaviour signals on record.</p>');
+    var restructured = s.restructured_on
+      ? '<p class="page-sub mb-1">Restructured on ' + esc(fmtDate(s.restructured_on)) + ', limited history: the delay, part-payment and consistency signals read the new plan only.</p>'
+      : '';
+    return '<div class="stress-panel mb-2">' +
+      '<div class="page-sub label-caps mb-1">Payment stress</div>' +
+      '<div class="mb-1">' + stressBadge(s) + trend + '</div>' +
+      why + restructured +
+      '<details class="stress-inputs"><summary class="page-sub">Inputs and evidence</summary>' +
+        '<p class="page-sub mb-1">As of ' + esc(fmtDate(s.as_of)) + '. Stored scores feed other screens; they are shown here as inputs, not as a rating.</p>' +
+        (inputLines.length ? '<ul class="stress-reasons mb-1">' + inputLines.map(function (l) { return '<li>' + l + '</li>'; }).join('') + '</ul>' : '') +
+        (inputs.pattern ? '<p class="page-sub mb-0">' + esc(inputs.pattern) + '</p>' : '') +
+      '</details>' +
+    '</div>';
   }
 
   // FEATURE — buyer sentiment analysis. A colored dot plus the label, per
@@ -3022,8 +3083,15 @@
       var buyerProjects = customerResults[1];
       // null for Documentation (server-side stripped, same as any amount) —
       // the filter row only draws once there is a real score to filter by.
-      var scoresVisible = customers.some(function (c) { return c.credit_score != null; });
-      var creditFilter = query.credit || '';
+      // Payment Stress replaced the credit-score column and its tier filter here.
+      // The filter row only draws once somebody has a category (a role without
+      // paymentStress.read gets none, and nothing is assessed before the first
+      // morning job).
+      var stressVisible = customers.some(function (c) { return c.payment_stress; });
+      // A role without paymentStress.read (Documentation) gets no such column at all,
+      // rather than a column of "Not assessed" it has no business seeing.
+      var showStress = R.can('paymentStress.read');
+      var stressFilter = query.stress || '';
       var blacklistFilter = false;
       var page = 1;
       // SECTION 4 — bulk actions. id -> true, so re-rendering (a filter
@@ -3044,9 +3112,8 @@
 
       function renderPage() {
         var filtered = customers.filter(function (c) {
-          if (creditFilter) {
-            var t = creditTier(c.credit_score);
-            if (!t || t.key !== creditFilter) return false;
+          if (stressFilter) {
+            if (!c.payment_stress || c.payment_stress.category !== stressFilter) return false;
           }
           if (blacklistFilter && !c.blacklisted) return false;
           return true;
@@ -3069,16 +3136,29 @@
 
           projectFilterPills(buyerProjects) +
 
+          // Where the category first appears empty: nothing is assessed until a
+          // morning job has run, so a new pilot workspace would otherwise look at a
+          // blank column. The button (owner and sales director) runs the same
+          // assessment now; everyone else just reads when it happens.
+          (showStress && !stressVisible && customers.length
+            ? '<div class="notice info mb-2" id="stress-empty"><b>Payment stress has not been assessed yet.</b> ' +
+                'It is assessed every morning for buyers with an open balance.' +
+                (R.can('paymentStress.assess')
+                  ? ' <button class="btn" id="btn-assess-now" type="button">Assess now</button>'
+                  : '') +
+              '</div>'
+            : '') +
+
           '<div class="filter-row">' +
-            (scoresVisible
-              ? [['', 'All'], ['excellent', 'Excellent'], ['good', 'Good'], ['fair', 'Fair'], ['at_risk', 'At risk']]
+            (stressVisible
+              ? [['', 'All']].concat(STRESS_ORDER.map(function (k) { return [k, STRESS_LABELS[k]]; }))
                   .map(function (t) {
-                    return '<button class="pill' + (creditFilter === t[0] ? ' is-on' : '') + '" data-credit-filter="' + t[0] + '">' + t[1] + '</button>';
+                    return '<button class="pill' + (stressFilter === t[0] ? ' is-on' : '') + '" data-stress-filter="' + t[0] + '">' + t[1] + '</button>';
                   }).join('')
               : '') +
-            // SECTION 7 — a plain toggle pill, not a fifth credit tier: a
-            // buyer can be blacklisted at any credit score, so this filters
-            // independently of, not alongside, the tier pills above.
+            // SECTION 7 — a plain toggle pill, not another category: a buyer
+            // can be blacklisted at any stress level, so this filters
+            // independently of, not alongside, the category pills above.
             '<button class="pill' + (blacklistFilter ? ' is-on' : '') + '" data-blacklist-filter>Blacklisted</button>' +
           '</div>' +
 
@@ -3102,20 +3182,23 @@
           card(null, table(
             [{ label: '<input type="checkbox" id="select-all-buyers"' + (allOnPageSelected ? ' checked' : '') + '>', raw: true },
               { label: 'Name' }, { label: 'Phone' }, { label: 'Email', hideMobile: true },
-              { label: 'Source', hideMobile: true }, { label: 'Added', hideMobile: true },
-              { label: 'Credit score', hideMobile: true }, { label: '' }],
+              { label: 'Source', hideMobile: true }, { label: 'Added', hideMobile: true }]
+              .concat(showStress ? [{ label: 'Payment stress', hideMobile: true }] : [], [{ label: '' }]),
             p.slice,
             function (c) {
               return '<tr class="is-clickable" data-open="' + esc(c.id) + '">' +
                 '<td data-stop><input type="checkbox" class="row-select" data-select="' + esc(c.id) + '"' +
                   (selected[c.id] ? ' checked' : '') + '></td>' +
                 '<td class="cell-primary">' + esc(c.full_name) +
-                  (c.blacklisted ? ' ' + badge('blacklisted') : '') + '</td>' +
+                  (c.blacklisted ? ' ' + badge('blacklisted') : '') +
+                  // On a phone the column below is hidden (it pushed the badge off
+                  // the edge of a scrolling table); the category rides under the name.
+                  (showStress ? '<div class="cell-meta stress-under-name">' + stressBadge(c.payment_stress) + '</div>' : '') + '</td>' +
                 '<td class="mono muted">' + esc(c.phone || '—') + '</td>' +
                 '<td class="muted hide-mobile">' + esc(c.email || '—') + '</td>' +
                 '<td class="muted hide-mobile">' + esc(c.source || '—') + '</td>' +
                 '<td class="muted hide-mobile">' + esc(fmtDate(c.created_at)) + '</td>' +
-                '<td class="hide-mobile">' + creditBadge(c.credit_score) + '</td>' +
+                (showStress ? '<td class="hide-mobile">' + stressBadge(c.payment_stress) + '</td>' : '') +
                 // data-stop keeps the row's own click handler from firing and
                 // opening the drawer behind the confirmation/checkbox.
                 '<td class="right">' + (R.can('recycle.delete')
@@ -3125,14 +3208,14 @@
               '</tr>';
             },
             {
-              emptyTitle: search ? 'Nobody matched that' : creditFilter ? 'Nobody in this tier' : blacklistFilter ? 'No blacklisted buyers' : 'No buyers yet.',
+              emptyTitle: search ? 'Nobody matched that' : stressFilter ? 'Nobody in this category' : blacklistFilter ? 'No blacklisted buyers' : 'No buyers yet.',
               emptyHint: search ? 'Try a phone number or part of a surname.' : 'Add them one at a time, or import the list you already have.',
               // Only the genuinely-empty-account case gets the icon and CTA —
               // "no buyers yet" and "no buyers matched this search" are
               // different problems, and "Import buyers" is not the answer
               // to the second one.
-              emptyIcon: (!search && !creditFilter && !blacklistFilter) ? 'person' : undefined,
-              emptyAction: (!search && !creditFilter && !blacklistFilter)
+              emptyIcon: (!search && !stressFilter && !blacklistFilter) ? 'person' : undefined,
+              emptyAction: (!search && !stressFilter && !blacklistFilter)
                 ? '<button class="btn primary" id="btn-empty-import-buyers">Import buyers</button>' : undefined,
             }
           ), { flush: true }) +
@@ -3149,11 +3232,19 @@
           await deleteModal('customers', button.dataset.deleteCustomer, button.dataset.label);
         });
 
-        R.qsa('[data-credit-filter]', view).forEach(function (btn) {
+        R.onClick(view, '#btn-assess-now', async function () {
+          var result = await api.post('/payment-stress/assess');
+          toast(result.assessed
+            ? 'Assessed ' + R.plural(result.assessed, 'buyer') + ' with an open balance.'
+            : 'No buyer has an open balance to assess yet.', result.assessed ? 'ok' : 'info');
+          R.reload();
+        });
+
+        R.qsa('[data-stress-filter]', view).forEach(function (btn) {
           btn.addEventListener('click', function () {
-            creditFilter = btn.dataset.creditFilter;
-            // The credit tiers and blacklist toggle are independent controls,
-            // but selecting an explicit credit tier (especially All) should
+            stressFilter = btn.dataset.stressFilter;
+            // The categories and blacklist toggle are independent controls,
+            // but selecting an explicit category (especially All) should
             // return the operator to the complete buyer list rather than
             // leaving the previous blacklist-only constraint in place.
             blacklistFilter = false;
@@ -3536,11 +3627,11 @@
       var credit = c.unallocated_credit;
 
       panel.body.innerHTML =
-        // SECTION 3 — null for Documentation (server-side stripped, same as
-        // any amount on this drawer) rather than a fourth "no data" state.
-        (c.credit_score != null
-          ? '<div class="mb-2">' + creditBadge(c.credit_score) + '</div>'
-          : '') +
+        // Payment Stress: ONE category, absent for a role without
+        // paymentStress.read (Documentation). The credit score and the
+        // behavioural fingerprint that used to sit here as ratings of their own
+        // are now inputs inside this block.
+        (R.can('paymentStress.read') ? stressPanel(c) : '') +
 
         // FEATURE — buyer sentiment analysis. Null until this buyer has
         // sent at least one portal message or WhatsApp reply — nothing
@@ -3553,16 +3644,6 @@
         // rather than a "no pattern yet" placeholder nobody asked for.
         (optimalContactHint(c)
           ? '<p class="page-sub mb-2">Best time to reach — ' + esc(optimalContactHint(c)) + '</p>'
-          : '') +
-
-        // SECTION 2 (feature expansion) — behavioral fingerprint. Null
-        // (and this renders nothing) until at least 3 observations back
-        // every sentence it would otherwise show — same "no pattern yet
-        // reads as nothing, not a placeholder" convention as the contact-
-        // timing hint just above. Server-formatted (routes/customers.js's
-        // behavioral_fingerprint_summary) rather than re-derived here.
-        (c.behavioral_fingerprint_summary
-          ? '<div class="notice info mb-2">' + esc(c.behavioral_fingerprint_summary) + '</div>'
           : '') +
 
         // SECTION 7 — the badge on the Buyers row is a glance; this is the
@@ -8606,12 +8687,18 @@
                 : '') +
 
               '<div class="card-section">' +
-                '<div class="page-sub label-caps mb-1">Buyers most likely to default within 60 days</div>' +
-                (forecast.payload.default_risks.length
-                  ? forecast.payload.default_risks.map(function (r) {
-                      return '<div class="mb-1"><b>' + esc(r.customer_name) + '</b><div class="page-sub">' + esc(r.risk_reason) + '</div></div>';
-                    }).join('')
-                  : '<p class="page-sub mb-0">No buyers currently flagged as at risk.</p>') +
+                // Driven by the Payment Stress category (Elevated and Critical),
+                // not by the model, and it predicts nothing. A forecast stored before
+                // this change has no such list (and its old one is never shown).
+                '<div class="page-sub label-caps mb-1">Buyers needing attention</div>' +
+                (forecast.payload.buyers_needing_attention
+                  ? (forecast.payload.buyers_needing_attention.length
+                      ? forecast.payload.buyers_needing_attention.map(function (r) {
+                          return '<div class="mb-1"><b>' + esc(r.customer_name) + '</b> ' + stressBadge({ category: r.category }, { noFact: true }) +
+                            ((r.reasons || []).length ? '<div class="page-sub">' + esc(r.reasons.join('; ')) + '</div>' : '') + '</div>';
+                        }).join('')
+                      : '<p class="page-sub mb-0">No buyers currently need attention.</p>')
+                  : '<p class="page-sub mb-0">Regenerate the forecast to see buyers needing attention.</p>') +
               '</div>' +
 
               (forecast.payload.recommended_actions.length

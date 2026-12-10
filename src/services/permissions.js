@@ -505,6 +505,19 @@ const PERMISSIONS = {
   // strips it when this is false. It is the one rule that has to hold on a
   // screen the role is otherwise allowed to open.
   'financial.view': ['owner', 'sales_director', 'sales_rep', 'collections'],
+  // Payment Stress (paymentStressService.js): ONE category per buyer, derived from
+  // payment behaviour — the same category of fact as credit_score, so exactly
+  // financial.view's roles, and Documentation sees none of it. Like financial.view
+  // it is a content gate, not a route: each handler that returns a buyer attaches
+  // the category only when this is true, and the row-level scoping those handlers
+  // already apply (a Sales Executive's own buyers; a branch manager's branch) is
+  // what narrows it. The buyer portal never receives it. Not in any branch-manager
+  // toggle: a manager holds it through BRANCH_MANAGER_BASE, for their own branch.
+  'paymentStress.read': ['owner', 'sales_director', 'sales_rep', 'collections'],
+  // "Assess now": run the assessment for the whole workspace on demand (routes/
+  // paymentStress.js). Workspace-wide, so owner and sales director only — never a
+  // branch manager (BRANCH_MANAGER_NEVER) and never a toggle.
+  'paymentStress.assess': DIRECTORS,
 };
 
 // Maximum workspaces one person may belong to. A product limit, not a
@@ -528,7 +541,7 @@ const BRANCH_MANAGER_BASE = [
   'customers.read', 'customers.readAll', 'reservations.read',
   'payments.read', 'payments.schedule', 'promises.read', 'atRisk.read',
   'documents.read', 'tasks.read', 'tasks.write', 'logs.read', 'logs.write',
-  'activities.write', 'salesReps.read', 'escrow.read', 'financial.view',
+  'activities.write', 'salesReps.read', 'escrow.read', 'financial.view', 'paymentStress.read',
   'team.read', 'team.workload', 'team.invite', 'team.manageMembers',
 ];
 
@@ -609,6 +622,8 @@ const BRANCH_MANAGER_NEVER = new Set([
   // directors must not open it to a branch manager.
   'analytics.decisionLedger', 'ai.feedbackSummary',
   'contacts.review',
+  // Assesses every buyer in the workspace: workspace-wide, like the reads above.
+  'paymentStress.assess',
 ]);
 
 (function assertBranchManagerWhitelist() {

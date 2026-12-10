@@ -15,7 +15,7 @@ const { lagosToday } = require('./overdueService');
 const { openAndBrokenForBrief } = require('./promiseService');
 const { describeStage } = require('./escalationService');
 const projectHealth = require('./projectHealthService');
-const defaultRisk = require('./defaultRiskService');
+const paymentStress = require('./paymentStressService');
 const sentimentService = require('./sentimentService');
 const pushService = require('./pushService');
 const featureUsage = require('./featureUsageService');
@@ -784,22 +784,23 @@ async function generateDailyBrief(orgId) {
   const nothingToReport =
     !state.overdue.length && !state.upcomingWeek.length && !state.pendingDocuments.length;
 
-  // FEATURE — buyer default prediction. Deterministic and numeric (a
-  // ranking by a stored score), so it is computed here directly rather than
-  // asked of the model — an LLM ranking dozens of buyers by a number in a
-  // text prompt is exactly the kind of thing this file's own architecture
-  // (see the module header) keeps out of the model's hands. Attached to the
-  // payload the same way project_health_summary is below: present whether
-  // the brief itself was written by the model or the fallback.
-  let topDefaultRisks = [];
+  // Buyers needing attention — the Payment Stress category (Elevated and
+  // Critical), worst first. Deterministic, read from today's snapshots (the job
+  // takes them just before the brief), so it is computed here directly rather
+  // than asked of the model, and attached to the payload the same way
+  // project_health_summary is below: present whether the brief itself was
+  // written by the model or the fallback. It describes payment behaviour on
+  // record and predicts nothing — this block used to be a "likely to default"
+  // ranking by a stored score.
+  let buyersNeedingAttention = [];
   try {
-    topDefaultRisks = await defaultRisk.topDefaultRisks(orgId, 3);
+    buyersNeedingAttention = await paymentStress.buyersNeedingAttention(orgId, { limit: 3 });
   } catch (err) {
-    console.warn('[re-brief] could not load top default risks:', err.message);
+    console.warn('[re-brief] could not load buyers needing attention:', err.message);
   }
 
   // FEATURE — buyer sentiment analysis. Same deterministic, code-computed
-  // treatment as top_default_risks just above.
+  // treatment as buyers_needing_attention just above.
   let atRiskSentiment = [];
   try {
     atRiskSentiment = await sentimentService.atRiskSentimentBuyers(orgId, 5);
@@ -829,7 +830,7 @@ async function generateDailyBrief(orgId) {
       follow_ups: [],
       recommendations: [],
       project_health_summary: projectHealthSummary,
-      top_default_risks: topDefaultRisks,
+      buyers_needing_attention: buyersNeedingAttention,
       at_risk_sentiment: atRiskSentiment,
     };
     await storeBrief(orgId, quiet, 'fallback');
@@ -884,7 +885,7 @@ async function generateDailyBrief(orgId) {
   }
 
   brief.project_health_summary = projectHealthSummary;
-  brief.top_default_risks = topDefaultRisks;
+  brief.buyers_needing_attention = buyersNeedingAttention;
   brief.at_risk_sentiment = atRiskSentiment;
 
   await storeBrief(orgId, brief, generatedBy);

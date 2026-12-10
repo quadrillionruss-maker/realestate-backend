@@ -4,6 +4,7 @@ const { can, requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHIN
 const { lagosToday, overdueThroughDate, isOpenPastDue, isLiveReceivable, summarizeOverdue, summarizeOverdueBy } = require('../services/overdueService');
 const { describeStage, isAtRisk } = require('../services/escalationService');
 const projectHealth = require('../services/projectHealthService');
+const paymentStress = require('../services/paymentStressService');
 const onboarding = require('../services/onboardingService');
 const escrowService = require('../services/escrowService');
 const simpleImport = require('../services/simpleImportService');
@@ -389,12 +390,25 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
       for (const promise of promises || []) promiseBySchedule.set(promise.schedule_id, promise);
     }
 
+    // The one Payment Stress category per buyer (it replaced the "default risk
+    // high" tag). Never fails the list: an absent category reads "not assessed".
+    let stressByCustomer = new Map();
+    if (can(req, 'paymentStress.read')) {
+      try {
+        stressByCustomer = await paymentStress.getForCustomers(req.orgId, atRisk.map((c) => c.customer.id));
+      } catch (err) {
+        console.warn('[payment-stress] could not attach categories to At Risk:', err.message);
+      }
+    }
+
     res.json(atRisk
       .map((c) => {
         const promise = c.schedule_ids.map((id) => promiseBySchedule.get(id)).find(Boolean) || null;
         const stage = describeStage(c.escalation_stage);
+        const stress = stressByCustomer.get(c.customer.id);
         return {
           ...c,
+          payment_stress: stress ? { category: stress.category, label: stress.label, as_of: stress.as_of } : null,
           days_late: Math.max(0, Math.round((Date.parse(today) - Date.parse(c.oldest_due)) / 86_400_000)),
           promise,
           escalation: { stage: stage.key, label: stage.label, tone: stage.tone },

@@ -15,6 +15,7 @@ const behavioralFingerprint = require('../services/behavioralFingerprintService'
 const decisionLedger = require('../services/decisionLedgerService');
 const { lagosToday } = require('../services/overdueService');
 const { loadReviewFlags } = require('../services/paystackService');
+const paymentStress = require('../services/paymentStressService');
 const { toKobo, toNaira } = require('../utils/money');
 const rateLimit = require('express-rate-limit');
 const simpleImport = require('../services/simpleImportService');
@@ -139,6 +140,10 @@ router.get('/', requirePermission('customers.read'), async (req, res, next) => {
       ? data
       : (data || []).map((c) => ({ ...c, credit_score: null }));
 
+    // The one Payment Stress category per buyer, for the rows this caller was
+    // already allowed to see (the own-buyers filter above has run).
+    if (can(req, 'paymentStress.read')) await attachStressToList(req.orgId, rows);
+
     res.json(rows);
   } catch (e) { next(e); }
 });
@@ -260,6 +265,9 @@ router.get('/:id', requirePermission('customers.read'), async (req, res, next) =
     // which has no payments.read, gets no payment annotations whatsoever.
     if (can(req, 'payments.read')) await attachReviewFlags(req.orgId, data);
 
+    // Payment Stress: the category, why, and the older scores as evidence under it.
+    if (can(req, 'paymentStress.read')) await attachStressToDetail(req.orgId, data);
+
     // FEATURE — hardship request count on the buyer drawer, owner/director
     // only (the same tier that reviews these requests — permissions.js's
     // hardship.review — since a count with no way to act on it is just a
@@ -315,6 +323,62 @@ router.get('/:id/decisions', requirePermission('customers.read'), async (req, re
 // permissions.js's financial.view. Mutates in place; called only on the
 // single-customer response, never the list (re_customers itself carries no
 // amount of its own).
+// ── Payment Stress ──────────────────────────────────────────────────────────
+// What a LIST row carries: the category and, for Insufficient Data, the overdue
+// fact that always travels with it. Never the evidence. Never throws: a failure
+// here must not blank the buyers screen.
+const slimStress = (entry) => (entry ? {
+  category: entry.category, label: entry.label, as_of: entry.as_of,
+  ...(entry.category === 'insufficient_data' ? { days_overdue: entry.days_overdue || 0 } : {}),
+} : null);
+
+async function attachStressToList(orgId, rows) {
+  try {
+    const found = await paymentStress.getForCustomers(orgId, (rows || []).map((r) => r.id));
+    for (const row of rows || []) row.payment_stress = slimStress(found.get(row.id));
+  } catch (err) {
+    console.warn('[payment-stress] could not attach categories to the buyer list:', err.message);
+    for (const row of rows || []) row.payment_stress = null;
+  }
+}
+
+// The drawer: the same category with its trend, the counts behind it in words, and
+// the existing scores as INPUTS under it (the Buyers list no longer shows them as
+// a rating of their own).
+async function attachStressToDetail(orgId, customer) {
+  try {
+    const found = await paymentStress.getForCustomers(orgId, [customer.id], { withTrend: true });
+    const entry = found.get(customer.id);
+    if (!entry) { customer.payment_stress = null; return; }
+    const { data: reservations } = await supabaseAdmin
+      .from('re_reservations').select('default_risk_score')
+      .eq('organization_id', orgId).eq('customer_id', customer.id)
+      .in('status', ['reserved', 'confirmed']);
+    const risks = (reservations || []).map((r) => r.default_risk_score).filter((n) => n != null);
+    const evidence = entry.evidence || {};
+    customer.payment_stress = {
+      ...slimStress(entry),
+      days_overdue: entry.days_overdue,
+      points: entry.points,
+      trend: entry.trend,
+      previous: entry.previous,
+      reasons: paymentStress.describeEvidence(evidence),
+      signals: evidence.signals || {},
+      timed_installments: evidence.timed_installments ?? null,
+      untimed_installments: evidence.untimed_installments ?? null,
+      restructured_on: evidence.restructured_on || null,
+      inputs: {
+        credit_score: customer.credit_score == null ? null : customer.credit_score,
+        default_risk_score: risks.length ? Math.max(...risks) : null,
+        pattern: customer.behavioral_fingerprint_summary || null,
+      },
+    };
+  } catch (err) {
+    console.warn('[payment-stress] could not attach the category to the buyer:', err.message);
+    customer.payment_stress = null;
+  }
+}
+
 function stripFinancials(customer) {
   // SECTION 3 — same boundary as every amount on this object.
   customer.credit_score = null;
