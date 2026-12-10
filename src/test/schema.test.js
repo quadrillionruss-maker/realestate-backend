@@ -14,6 +14,7 @@
 // is one the application SELECTs by name, and a missing one is not a blank
 // field but a failed query and a 500.
 const fs = require('fs');
+const crypto = require('crypto');
 const { PGlite } = require('@electric-sql/pglite');
 
 const M = require('path').join(__dirname, '../../migrations');
@@ -47,7 +48,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -95,7 +96,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -2881,7 +2882,7 @@ function check(name, cond, detail) {
         and has_table_privilege('service_role', 'public.re_ai_conversations', 'insert') as ok,
       not has_table_privilege('service_role', 'public.re_ai_conversations', 'update') as "noUpdate"`);
   check('service_role can select/insert re_ai_conversations', conversationGrant);
-  check('re_ai_conversations is append-only — the transcript is never edited after the fact', conversationNoUpdate);
+  check('re_ai_conversations: as MIGRATED (no Supabase default privileges in PGlite) service_role has no UPDATE. NOT a statement about Supabase, where the defaults grant it until the UPDATE refusal is built; DELETE is handled and tested by 112', conversationNoUpdate);
 
   const insightCols = await colsOf('re_ai_proactive_insights');
   check('re_ai_proactive_insights has the columns the assistant selects/inserts',
@@ -2935,7 +2936,7 @@ function check(name, cond, detail) {
         and has_table_privilege('service_role', 'public.re_ai_feedback', 'insert') as ok,
       not has_table_privilege('service_role', 'public.re_ai_feedback', 'update') as "noUpdate"`);
   check('service_role can select/insert re_ai_feedback', aiFeedbackGrant);
-  check('re_ai_feedback is append-only — a vote is never edited after the fact', aiFeedbackNoUpdate);
+  check('re_ai_feedback: as MIGRATED (no Supabase default privileges in PGlite) service_role has no UPDATE. NOT a statement about Supabase, where the defaults grant it until the UPDATE refusal is built; DELETE is handled and tested by 112', aiFeedbackNoUpdate);
 
   // ── 091: Financial Reconciliation ─────────────────────────────────────────
   const reconRunCols = await colsOf('re_reconciliation_runs');
@@ -2998,7 +2999,7 @@ function check(name, cond, detail) {
         and has_table_privilege('service_role', 'public.re_reconciliation_items', 'insert') as ok,
       not has_table_privilege('service_role', 'public.re_reconciliation_runs', 'update') as "noUpdate"`);
   check('service_role can select/insert both reconciliation tables', reconGrant);
-  check('re_reconciliation_runs is append-only — a run is never edited after the fact', reconNoUpdate);
+  check('re_reconciliation_runs: as MIGRATED (no Supabase default privileges in PGlite) service_role has no UPDATE. NOT a statement about Supabase, where the defaults grant it until the UPDATE refusal is built; DELETE is handled and tested by 112', reconNoUpdate);
 
   // ── 092: Unified Approval/Workflow Engine ──────────────────────────────────
   const approvalCols = await colsOf('re_approval_requests');
@@ -3600,7 +3601,7 @@ function check(name, cond, detail) {
 
   const [{ noUpdate }] = await q(
     `select not has_table_privilege('service_role', 'public.re_admin_actions', 'update') as "noUpdate"`);
-  check('re_admin_actions is append-only — even service_role cannot update a row once written', noUpdate);
+  check('re_admin_actions: as MIGRATED (no Supabase default privileges in PGlite) service_role has no UPDATE. NOT a statement about Supabase, where the defaults grant it until the UPDATE refusal is built; DELETE is handled and tested by 112', noUpdate);
 
   // ── re_org_settings.registration_number (migrations/081) ────────────────
   const orgSettingsCols081 = await colsOf('re_org_settings');
@@ -4393,7 +4394,8 @@ function check(name, cond, detail) {
 
   // ── 107: append-only tables — DELETE and TRUNCATE taken from the API's roles ──
   {
-    const { APPEND_ONLY_TABLES, IMMUTABLE_TABLES } = require('../config/appendOnlyTables');
+    const { APPEND_ONLY_BY_MIGRATION, IMMUTABLE_TABLES } = require('../config/appendOnlyTables');
+    const APPEND_ONLY_TABLES = APPEND_ONLY_BY_MIGRATION['107_append_only_privileges.sql'];   // 112 has its own block below
     const sql107 = fs.readFileSync(`${M}/107_append_only_privileges.sql`, 'utf8');
     const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
     const asService = async (fn) => {
@@ -4749,6 +4751,344 @@ function check(name, cond, detail) {
     await q(`select admin_wipe_organization($1)`, [org]);
   }
 
+  // ── 111: converting a solo workspace to a team moves EVERY row, or none ─────
+  {
+    const { seedEveryOrgTable, orgTables } = require('./seedWorkspace');
+    const sql111 = fs.readFileSync(`${M}/111_workspace_move.sql`, 'utf8');
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const fnPriv = async (role, sig) => (await q(`select has_function_privilege($1, $2, 'EXECUTE') as ok`, [role, sig]))[0].ok;
+    const MOVE = 'public.re_move_workspace(uuid, uuid)';
+    const CONVERT = 'public.re_convert_solo_to_team(uuid, text, text)';
+
+    // Who may run what, with Supabase's defaults (EXECUTE to everybody) simulated, then re-applied.
+    await db.exec(`grant execute on function re_move_workspace(uuid, uuid) to public, anon, authenticated, service_role;
+                   grant execute on function re_convert_solo_to_team(uuid, text, text) to public, anon, authenticated, service_role;`);
+    check('111: (simulating Supabase) the platform defaults really do let service_role and PUBLIC run the mover',
+      (await fnPriv('service_role', MOVE)) && (await fnPriv('public', MOVE)));
+    const reapply111 = await errorOf(() => db.exec(sql111));
+    check('111: re-applying with the defaults in place succeeds', !reapply111, reapply111 && reapply111.message);
+    check('111: after it, nobody but the owner can run re_move_workspace (not service_role, anon, authenticated or PUBLIC)',
+      !(await fnPriv('service_role', MOVE)) && !(await fnPriv('anon', MOVE)) && !(await fnPriv('authenticated', MOVE)) && !(await fnPriv('public', MOVE)));
+    check('111: …and only service_role can run re_convert_solo_to_team',
+      (await fnPriv('service_role', CONVERT)) && !(await fnPriv('anon', CONVERT)) && !(await fnPriv('authenticated', CONVERT)) && !(await fnPriv('public', CONVERT)));
+    // The self-check: a privilege that reaches service_role through a role membership survives the REVOKE, and the migration says so.
+    await db.exec(`create role mover_inherits nologin; grant execute on function re_move_workspace(uuid, uuid) to mover_inherits; grant mover_inherits to service_role;`);
+    const leaked111 = await errorOf(() => db.exec(sql111));
+    check('111: a mover privilege inherited through a role membership is NOT silently ignored — the migration raises and names the role',
+      leaked111 && /service_role can still execute re_move_workspace/.test(leaked111.message), leaked111 && leaked111.message);
+    await db.exec(`revoke mover_inherits from service_role; revoke execute on function re_move_workspace(uuid, uuid) from mover_inherits; drop role mover_inherits;`);
+    await db.exec(sql111);
+    const mover = await errorOf(() => asService(() => q(`select re_move_workspace($1,$2)`, [crypto.randomUUID(), crypto.randomUUID()])));
+    check('111: service_role cannot call the mover directly (it could point any workspace at any id)', mover && mover.code === '42501', mover && mover.message);
+
+    // The tables: every one with organization_id is covered; the rest are named and justified.
+    const orgT = await orgTables(q);
+    check('111 guard: the catalogue finds the organization_id tables (sanity)', orgT.length > 60, String(orgT.length));
+    const notOrg = (await q(`select table_name from information_schema.tables t where table_schema = 'public' and table_type = 'BASE TABLE'
+        and not exists (select 1 from information_schema.columns c where c.table_schema = 'public' and c.table_name = t.table_name and c.column_name = 'organization_id') order by 1`)).map((r) => r.table_name);
+    const EXPECTED_NOT_MOVED = ['parent_organizations', 're_admin_actions', 're_branch_access_grants', 're_campaign_deliveries', 're_cron_runs',
+      're_joint_sale_parties', 're_processed_whatsapp_messages', 're_sentiment_cache', 'schema_migrations', 'team_members', 'teams', 'users'];
+    check('111 guard: the tables that carry no organization_id are exactly the ones migration 111 documents as not moved — a new table must be classified here',
+      JSON.stringify(notOrg) === JSON.stringify(EXPECTED_NOT_MOVED), notOrg.join(', '));
+
+    // A solo workspace with a real row in every one of those tables.
+    const mkUser = async (tag) => (await q(`insert into users (email) values ($1) returning id`, [`move-${tag}-${Date.now()}@example.com`]))[0].id;
+    const user1 = await mkUser('a');
+    const otherTeam = (await q(`insert into teams (name, owner_id) values ('Unrelated', $1) returning id`, [user1]))[0].id;
+    const seed = await seedEveryOrgTable(q, user1, { user: user1, team: otherTeam });
+    check(`111: a row was seeded in every one of the ${orgT.length} organization_id tables`,
+      Object.keys(seed.seeded).length === orgT.length, JSON.stringify(seed.errors));
+    // A soft-deleted row moves too, and so does a row with a NULL organization_id's neighbour: a second workspace is left alone.
+    await q(`insert into re_projects (organization_id, name, deleted_at) values ($1, 'Binned Estate', now())`, [user1]);
+    const neighbour = crypto.randomUUID();
+    await q(`insert into re_projects (organization_id, name) values ($1, 'Neighbour Estate')`, [neighbour]);
+
+    const before = {};
+    for (const t of orgT) before[t] = (await q(`select count(*)::int as n from public.${t} where organization_id = $1`, [user1]))[0].n;
+    const totalBefore = Object.values(before).reduce((a, b) => a + b, 0);
+
+    // Convert as service_role, the way the API does.
+    const conv = await errorOf(() => asService(async () => { check.result = (await q(`select re_convert_solo_to_team($1,'Move Team',null) as r`, [user1]))[0].r; }));
+    check('111: re_convert_solo_to_team runs as service_role and succeeds on a workspace with a row in every table', !conv, conv && conv.message);
+    const result = check.result || {};
+    const team1 = result.team_id;
+    check('111: it reports the team, the rows moved and the number of tables it checked (all of them)',
+      !!team1 && result.rows === totalBefore && result.tables_checked === orgT.length, JSON.stringify({ rows: result.rows, totalBefore, checked: result.tables_checked }));
+
+    const stranded = [];
+    const missing = [];
+    for (const t of orgT) {
+      const [{ old }] = await q(`select count(*)::int as old from public.${t} where organization_id = $1`, [user1]);
+      const [{ now }] = await q(`select count(*)::int as now from public.${t} where organization_id = $1`, [team1]);
+      if (old !== 0) stranded.push(`${t}:${old}`);
+      if (now !== before[t]) missing.push(`${t}:${now}/${before[t]}`);
+    }
+    check('111: nothing is left under the old id in ANY table', stranded.length === 0, stranded.join(', '));
+    check('111: every table holds exactly the rows it held, under the team id (soft-deleted ones included)', missing.length === 0, missing.join(', '));
+    check('111: the response counts name exactly the tables that held rows',
+      JSON.stringify(Object.keys(result.moved || {}).sort()) === JSON.stringify(orgT.filter((t) => before[t] > 0).sort()));
+    check('111: a different workspace is not touched',
+      (await q(`select count(*)::int as n from re_projects where organization_id = $1`, [neighbour]))[0].n === 1);
+
+    // Everything that points at something still agrees with it about whose it is — what a screen's joins rely on.
+    const edges = await q(`select k.conrelid::regclass::text as child, a.attname as col, k.confrelid::regclass::text as parent, pa.attname as pcol
+        from pg_constraint k join pg_attribute a on a.attrelid = k.conrelid and a.attnum = k.conkey[1]
+        join pg_attribute pa on pa.attrelid = k.confrelid and pa.attnum = k.confkey[1]
+       where k.contype = 'f' and array_length(k.conkey, 1) = 1 and k.conrelid <> k.confrelid`);
+    const split = [];
+    for (const e of edges) {
+      if (!orgT.includes(e.child) || !orgT.includes(e.parent)) continue;
+      const [{ n }] = await q(`select count(*)::int as n from public.${e.child} c join public.${e.parent} p on p.${e.pcol} = c.${e.col} where c.organization_id is distinct from p.organization_id`);
+      if (n) split.push(`${e.child}.${e.col}→${e.parent}:${n}`);
+    }
+    check('111: no row sits in a different workspace from the row it references (a join across the move would otherwise come back empty)', split.length === 0, split.join(', '));
+
+    const settings = await q(`select organization_id, company_name from re_org_settings where organization_id in ($1,$2)`, [user1, team1]);
+    check('111: the settings row moved with the workspace and carries the company name; none is left under the old id',
+      settings.length === 1 && settings[0].organization_id === team1 && settings[0].company_name === 'Move Team', JSON.stringify(settings));
+    const member = await q(`select role, status from team_members where team_id = $1 and user_id = $2`, [team1, user1]);
+    check('111: the owner is an active member of the new team', member.length === 1 && member[0].role === 'owner' && member[0].status === 'active', JSON.stringify(member));
+
+    // An escrow release's organization_id is still immutable to everything but the mover.
+    const rel = await errorOf(() => q(`update re_escrow_releases set organization_id = $1 where organization_id = $2`, [crypto.randomUUID(), team1]));
+    check('111: outside a workspace move an escrow release\'s organization_id is still immutable (ESCROW_RELEASE_IMMUTABLE)', rel && /ESCROW_RELEASE_IMMUTABLE/.test(rel.message), rel && rel.message);
+    const flagLeft = (await q(`select coalesce(current_setting('archta.workspace_move', true), '') as v`))[0].v;
+    check('111: the move switches its escrow exception off again', flagLeft !== 'on', flagLeft);
+
+    // Refusals.
+    const again = await errorOf(() => asService(() => q(`select re_convert_solo_to_team($1,'Twice',null)`, [user1])));
+    check('111: a user who already has a team cannot convert again (TEAM_ALREADY_EXISTS)', again && /TEAM_ALREADY_EXISTS/.test(again.message), again && again.message);
+    const blankUser = await mkUser('n');
+    const noName = await errorOf(() => asService(() => q(`select re_convert_solo_to_team($1,'   ',null)`, [blankUser])));
+    check('111: a blank team name is refused', noName && /TEAM_CONVERT_BAD_INPUT/.test(noName.message), noName && noName.message);
+    const noUser = await errorOf(() => asService(() => q(`select re_convert_solo_to_team($1,'X',null)`, [crypto.randomUUID()])));
+    check('111: an unknown user is refused', noUser && /TEAM_CONVERT_NO_SUCH_USER/.test(noUser.message), noUser && noUser.message);
+
+    // All or nothing: one table refuses the update halfway through, and NOTHING has moved.
+    const user2 = await mkUser('b');
+    const team2Other = (await q(`insert into teams (name, owner_id) values ('Unrelated 2', $1) returning id`, [user2]))[0].id;
+    const seed2 = await seedEveryOrgTable(q, user2, { user: user2, team: team2Other });
+    const before2 = {};
+    for (const t of orgT) before2[t] = (await q(`select count(*)::int as n from public.${t} where organization_id = $1`, [user2]))[0].n;
+    await db.exec(`create or replace function poison_move() returns trigger language plpgsql as $f$ begin raise exception 'POISON'; end $f$;
+                   create trigger poison_move before update on re_units for each row execute function poison_move();`);
+    const poisoned = await errorOf(() => asService(() => q(`select re_convert_solo_to_team($1,'Poisoned',null)`, [user2])));
+    const teamsAfter = (await q(`select count(*)::int as n from teams where name = 'Poisoned'`))[0].n;
+    const membersAfter = (await q(`select count(*)::int as n from team_members where user_id = $1`, [user2]))[0].n;
+    const moved2 = [];
+    for (const t of orgT) {
+      const [{ n }] = await q(`select count(*)::int as n from public.${t} where organization_id = $1`, [user2]);
+      if (n !== before2[t]) moved2.push(`${t}:${n}/${before2[t]}`);
+    }
+    check('111: when one table fails the conversion raises (it is not swallowed)', poisoned && /POISON/.test(poisoned.message), poisoned && poisoned.message);
+    check('111: …and nothing was moved in ANY table, no team was created and no membership was left',
+      moved2.length === 0 && teamsAfter === 0 && membersAfter === 0, `${moved2.join(', ')} teams:${teamsAfter} members:${membersAfter}`);
+    await db.exec(`drop trigger poison_move on re_units; drop function poison_move();`);
+
+    // Never a merge.
+    const merge = await errorOf(() => q(`select re_move_workspace($1,$2)`, [user2, team1]));
+    check('111: the mover refuses a target that already holds rows (two workspaces are never merged)',
+      merge && /WORKSPACE_MOVE_TARGET_NOT_EMPTY/.test(merge.message), merge && merge.message);
+    const same = await errorOf(() => q(`select re_move_workspace($1,$1)`, [user2]));
+    check('111: the mover refuses to move a workspace onto itself', same && /WORKSPACE_MOVE_SAME/.test(same.message), same && same.message);
+    const stillThere = (await q(`select count(*)::int as n from re_projects where organization_id = $1`, [user2]))[0].n;
+    check('111: …and a refused move changed nothing', stillThere === before2.re_projects, String(stillThere));
+
+    // The failed attempt left it retryable.
+    const retry = await errorOf(() => asService(async () => { check.result2 = (await q(`select re_convert_solo_to_team($1,'Retried',null) as r`, [user2]))[0].r; }));
+    check('111: with the fault gone the same workspace converts cleanly', !retry && check.result2 && check.result2.rows === Object.values(before2).reduce((a, b) => a + b, 0), retry && retry.message);
+    check('111: the second workspace was seeded in every table too', Object.keys(seed2.errors).length === 0 && Object.keys(seed2.seeded).length === orgT.length, JSON.stringify(seed2.errors));
+
+    // A workspace with nothing in it still converts, and gets its settings row.
+    const user3 = await mkUser('c');
+    const empty = await errorOf(() => asService(async () => { check.result3 = (await q(`select re_convert_solo_to_team($1,'Empty Co','https://example.test/logo.png') as r`, [user3]))[0].r; }));
+    check('111: a workspace with no rows converts, creating its settings row with the company name',
+      !empty && check.result3.rows === 0 && (await q(`select company_name from re_org_settings where organization_id = $1`, [check.result3.team_id]))[0]?.company_name === 'Empty Co', empty && empty.message);
+    check('111: the team carries the logo it was given', (await q(`select logo_url from teams where id = $1`, [check.result3.team_id]))[0].logo_url === 'https://example.test/logo.png');
+
+    const ledger111 = (await q(`select count(*)::int as n from schema_migrations where filename = '111_workspace_move.sql'`))[0].n;
+    check('111: applied repeatedly, it is registered in the migrations ledger exactly once', ledger111 === 1, String(ledger111));
+    for (const o of [team1, team2Other, otherTeam, neighbour]) void o;
+  }
+
+  // ── 112: the extended append-only set — DELETE and TRUNCATE taken from the API's roles ──
+  {
+    const { APPEND_ONLY_BY_MIGRATION } = require('../config/appendOnlyTables');
+    const { seedEveryOrgTable } = require('./seedWorkspace');
+    const FILE112 = '112_append_only_extended.sql';
+    const LIST = APPEND_ONLY_BY_MIGRATION[FILE112];
+    const sql112 = fs.readFileSync(`${M}/${FILE112}`, 'utf8');
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const privs = async (role, table) => (await q(
+      `select has_table_privilege($1, $2, 'select') as sel, has_table_privilege($1, $2, 'insert') as ins,
+              has_table_privilege($1, $2, 'update') as upd, has_table_privilege($1, $2, 'delete') as del,
+              has_table_privilege($1, $2, 'truncate') as trn`, [role, `public.${table}`]))[0];
+
+    const migrationList = [...(/append_only text\[\] := array\[([^\]]*)\]/.exec(sql112) || [, ''])[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
+    check('112: the migration\'s list is exactly the one in src/config/appendOnlyTables.js, and names fifteen tables',
+      JSON.stringify([...migrationList].sort()) === JSON.stringify([...LIST].sort()) && migrationList.length === 15, migrationList.join(', '));
+    check('112: none of the fifteen is also in 107\'s list',
+      !LIST.some((t) => APPEND_ONLY_BY_MIGRATION['107_append_only_privileges.sql'].includes(t)));
+
+    // Supabase's platform defaults: everything granted to everybody. This is what made the older
+    // "select, insert only" claims (078, 090, 040, 091) vacuous — PGlite never had these.
+    for (const t of [...LIST, 're_portal_notifications']) {
+      await db.exec(`grant all on public.${t} to service_role, anon, authenticated, public`);
+    }
+    for (const t of LIST) {
+      const p = await privs('service_role', t);
+      check(`112: (simulating Supabase) the platform defaults really do give service_role delete and truncate on ${t}`, p.del && p.trn, JSON.stringify(p));
+    }
+    const apply = await errorOf(() => db.exec(sql112));
+    check('112: applying it with the defaults in place succeeds', !apply, apply && apply.message);
+    for (const t of LIST) {
+      const bad = [];
+      for (const role of ['service_role', 'anon', 'authenticated', 'public']) {
+        const p = await privs(role, t);
+        if (p.del || p.trn) bad.push(`${role}:${p.del ? 'delete' : ''}${p.trn ? ' truncate' : ''}`);
+      }
+      const svc = await privs('service_role', t);
+      check(`112: ${t} refuses delete and truncate to service_role, anon, authenticated and PUBLIC — select, insert and UPDATE untouched for service_role`,
+        bad.length === 0 && svc.sel && svc.ins && svc.upd, bad.join(', ') + ' ' + JSON.stringify(svc));
+    }
+    const portal = await privs('service_role', 're_portal_notifications');
+    check('112: re_portal_notifications is left deletable, as decided', portal.del === true, JSON.stringify(portal));
+
+    // Self-checks.
+    await db.exec(`create role inherits_delete12 nologin; grant delete on public.re_documents to inherits_delete12; grant inherits_delete12 to service_role;`);
+    const leaked = await errorOf(() => db.exec(sql112));
+    check('112: a delete privilege inherited through a role membership is NOT silently ignored — it raises and names the role, the privilege and the table',
+      leaked && /service_role still holds DELETE on public\.re_documents/.test(leaked.message), leaked && leaked.message);
+    await db.exec(`revoke inherits_delete12 from service_role; revoke delete on public.re_documents from inherits_delete12; drop role inherits_delete12;`);
+    await db.exec(`grant delete on public.re_payments to service_role`);
+    const loosened = await errorOf(() => db.exec(sql112));
+    check('112: if migration 107\'s protection is missing it refuses and says to apply 107 first',
+      loosened && /migration 107 has not taken effect/.test(loosened.message), loosened && loosened.message);
+    await db.exec(`revoke delete on public.re_payments from service_role`);
+    const reapplied = await errorOf(() => db.exec(sql112));
+    check('112: with both fixed it applies again', !reapplied, reapplied && reapplied.message);
+
+    // The query the operator pastes into the SQL editor for TRUNCATE (scripts/append-only-verify.js sql writes it): no rows = correct.
+    const editorSql = fs.readFileSync(`${M}/../scripts/append-only-privileges.sql`, 'utf8');
+    const { APPEND_ONLY_TABLES: ALL_AO, IMMUTABLE_TABLES: ALL_IM } = require('../config/appendOnlyTables');
+    check('112: the SQL-editor privilege query names every append-only and immutable table in the config',
+      [...ALL_AO, ...ALL_IM].every((t) => editorSql.includes(`'${t}'`)));
+    const problems = await errorOf(async () => { check.rows = await q(editorSql); });
+    check('112: the SQL-editor privilege query runs, and returns NO rows once 107 and 112 are applied (no delete, truncate or — for the snapshots — update held)',
+      !problems && check.rows.length === 0, problems ? problems.message : JSON.stringify(check.rows.slice(0, 5)));
+    await db.exec(`grant truncate on public.re_documents to service_role`);
+    const caught = await q(editorSql);
+    check('112: …and it reports a table that still holds TRUNCATE', caught.some((r) => r.tbl === 're_documents' && r.privilege === 'TRUNCATE' && r.role === 'service_role'), JSON.stringify(caught));
+    await db.exec(`revoke truncate on public.re_documents from service_role`);
+
+    // Real data in every table of a workspace.
+    const mkUser = async (tag) => (await q(`insert into users (email) values ($1) returning id`, [`ao112-${tag}-${Date.now()}@example.com`]))[0].id;
+    const seedWorkspace = async (tag) => {
+      const user = await mkUser(tag);
+      const team = (await q(`insert into teams (name, owner_id) values ($1, $2) returning id`, [`AO ${tag}`, user]))[0].id;
+      const r = await seedEveryOrgTable(q, user, { user, team });
+      await q(`insert into re_admin_actions (action, target_org_id, target_user_email, summary) values ('admin.test_112', $1, 'x@example.com', 'append-only 112')`, [user]);
+      return { org: user, user, ...r };
+    };
+    const countIn = async (t, org) => (await q(`select count(*)::int as n from public.${t} where organization_id = $1`, [org]))[0].n;
+    // Supabase's service_role bypasses RLS; PGlite's does not unless told (also set by 107's block).
+    await db.exec('alter role service_role bypassrls');
+
+    const A = await seedWorkspace('a');
+    check('112: a row exists in every one of the fifteen (and every other organization_id table) for the test workspace',
+      Object.keys(A.errors).length === 0 && LIST.filter((t) => t !== 're_admin_actions').every((t) => A.seeded[t]), JSON.stringify(A.errors));
+
+    // Direct DELETE / TRUNCATE are refused, on every table, as service_role.
+    for (const t of LIST) {
+      const where = t === 're_admin_actions' ? 'target_org_id' : 'organization_id';
+      const e = await errorOf(() => asService(() => q(`delete from ${t} where ${where} = $1`, [A.org])));
+      const tr = await errorOf(() => asService(() => q(`truncate ${t}`)));
+      check(`112: ${t}: DELETE and TRUNCATE as service_role are both refused (42501)`, e && e.code === '42501' && tr && tr.code === '42501', `${e && e.code} ${tr && tr.code}`);
+    }
+    const stillA = [];
+    for (const t of LIST.filter((x) => x !== 're_admin_actions')) if ((await countIn(t, A.org)) !== 1) stillA.push(t);
+    check('112: …and every one of the rows is still there', stillA.length === 0, stillA.join(', '));
+    // UPDATE still works (soft delete, the read flag, a promise's status, the workspace move, the erasure scrub).
+    const updateFail = [];
+    for (const t of LIST) {
+      const e = await errorOf(() => asService(() => q(t === 're_admin_actions'
+        ? `update re_admin_actions set summary = summary where target_org_id = $1` : `update ${t} set organization_id = organization_id where organization_id = $1`, [A.org])));
+      if (e) updateFail.push(`${t}: ${e.message}`);
+    }
+    check('112: …and UPDATE as service_role still works on all fifteen', updateFail.length === 0, updateFail.join('; '));
+
+    // The paths that legitimately remove or rewrite these rows still work, as service_role.
+    // 1. Erasure: a buyer who has money (the seeded one): partial now, anonymised later — rows are kept and scrubbed.
+    const cust = A.seeded.re_customers.id;
+    const before = {};
+    for (const t of LIST.filter((x) => x !== 're_admin_actions')) before[t] = await countIn(t, A.org);
+    const partial = await errorOf(() => asService(() => q(`select re_erase_buyer_partial($1,$2,'2031-06-30')`, [A.org, cust])));
+    check('112: re_erase_buyer_partial still runs as service_role (it rewrites messages, activities, notifications, promises, agent actions, AI text in place)', !partial, partial && partial.message);
+    await q(`update re_customers set erasure_anonymise_after = current_date - 1 where id = $1`, [cust]);
+    const anon = await errorOf(() => asService(() => q(`select re_anonymise_buyer($1,$2)`, [A.org, cust])));
+    check('112: re_anonymise_buyer still runs as service_role (it clears the document and escrow file paths in place)', !anon, anon && anon.message);
+    const after = {};
+    for (const t of Object.keys(before)) after[t] = await countIn(t, A.org);
+    check('112: …and erasure DELETED NONE of the retained rows in these tables (it scrubs, it does not delete)',
+      JSON.stringify(before) === JSON.stringify(after), JSON.stringify({ before, after }));
+
+    // 2. Hard delete of a buyer with no financial footprint: the buyer's promises, agent actions, messages and activities go.
+    const mini = (await q(`insert into re_customers (organization_id, full_name, email, phone) values ($1,'Hard Gone','hg112@example.com','08030001120') returning id`, [A.org]))[0].id;
+    await q(`insert into re_payment_promises (organization_id, schedule_id, customer_id, promised_date, promised_amount, status) values ($1,$2,$3,'2026-12-01',1,'kept')`, [A.org, A.seeded.re_installment_schedule.id, mini]);
+    await q(`insert into re_agent_actions (organization_id, agent_name, customer_id, action_type, outcome) values ($1,$2,$3,$4,'none')`, [A.org, A.seeded.re_agent_actions.agent_name, mini, A.seeded.re_agent_actions.action_type]);
+    await q(`insert into re_messages (organization_id, customer_id, sender_type, message) values ($1,$2,$3,'hello')`, [A.org, mini, A.seeded.re_messages.sender_type]);
+    await q(`insert into re_activities (organization_id, customer_id, activity_type, notes) values ($1,$2,$3,'call')`, [A.org, mini, A.seeded.re_activities.activity_type]);
+    const hard = await errorOf(() => asService(() => q(`select re_hard_delete_buyer($1,$2)`, [A.org, mini])));
+    const leftovers = [];
+    for (const t of ['re_payment_promises', 're_agent_actions', 're_messages', 're_activities']) {
+      const [{ n }] = await q(`select count(*)::int as n from public.${t} where customer_id = $1`, [mini]);
+      if (n) leftovers.push(`${t}:${n}`);
+    }
+    check('112: re_hard_delete_buyer (SECURITY DEFINER) still runs as service_role and removes the buyer\'s promises, agent actions, messages and activities',
+      !hard && leftovers.length === 0 && (await q(`select 1 from re_customers where id = $1`, [mini])).length === 0, hard ? hard.message : leftovers.join(', '));
+    check('112: …and the other buyer\'s rows in those tables are untouched', (await countIn('re_messages', A.org)) === before.re_messages && (await countIn('re_payment_promises', A.org)) === before.re_payment_promises);
+
+    // 3. Cascade: deleting a reservation removes its documents, commissions and escrow although service_role cannot delete them directly.
+    const B = await seedWorkspace('b');
+    const resB = B.seeded.re_reservations.id;
+    const linked = async (t) => (await q(`select count(*)::int as n from public.${t} where organization_id = $1`, [B.org]))[0].n;
+    const cascadeBefore = { re_documents: await linked('re_documents'), re_commissions: await linked('re_commissions'), re_escrow_holdings: await linked('re_escrow_holdings'), re_escrow_releases: await linked('re_escrow_releases'), re_escrow_documents: await linked('re_escrow_documents') };
+    const casc = await errorOf(() => asService(() => q(`delete from re_reservations where id = $1`, [resB])));
+    const cascadeAfter = { re_documents: await linked('re_documents'), re_commissions: await linked('re_commissions'), re_escrow_holdings: await linked('re_escrow_holdings'), re_escrow_releases: await linked('re_escrow_releases'), re_escrow_documents: await linked('re_escrow_documents') };
+    check('112: ON DELETE CASCADE still removes a reservation\'s documents, commissions and escrow rows when it is deleted as service_role (referential actions run as the table owner)',
+      !casc && Object.values(cascadeBefore).every((n) => n > 0) && Object.values(cascadeAfter).every((n) => n === 0), casc ? casc.message : JSON.stringify({ cascadeBefore, cascadeAfter }));
+    // Deleting a customer cascades to their messages, activities and portal notifications.
+    const custDel = await errorOf(() => asService(() => q(`delete from re_customers where id = $1`, [B.seeded.re_customers.id])));
+    check('112: deleting a buyer as service_role cascades their messages, activities and portal notifications away',
+      !custDel && (await linked('re_messages')) === 0 && (await linked('re_activities')) === 0 && (await linked('re_portal_notifications')) === 0, custDel && custDel.message);
+
+    // 4. The admin wipe clears all of it (and leaves the operator's trace).
+    const C = await seedWorkspace('c');
+    const tracesBefore = (await q(`select count(*)::int as n from re_admin_actions where target_org_id = $1`, [C.org]))[0].n;
+    const wipe = await errorOf(() => asService(() => q(`select admin_wipe_organization($1)`, [C.org])));
+    const notWiped = [];
+    for (const t of LIST.filter((x) => x !== 're_admin_actions')) if ((await countIn(t, C.org)) !== 0) notWiped.push(t);
+    check('112: admin_wipe_organization still runs as service_role and clears all fourteen workspace tables', !wipe && notWiped.length === 0, wipe ? wipe.message : notWiped.join(', '));
+    check('112: …and re_admin_actions keeps the operator\'s trace (it always did)',
+      (await q(`select count(*)::int as n from re_admin_actions where target_org_id = $1`, [C.org]))[0].n === tracesBefore && tracesBefore === 1);
+
+    // 5. The workspace move (111) updates organization_id on these tables as it always could.
+    const D = await seedWorkspace('d');
+    const moved = await errorOf(() => asService(() => q(`select re_convert_solo_to_team($1,'AO move',null)`, [D.user])));
+    check('112: the solo→team conversion (111) still moves every one of these tables', !moved, moved && moved.message);
+
+    const ledger112 = (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE112]))[0].n;
+    check('112: applied repeatedly, it is registered in the migrations ledger exactly once', ledger112 === 1, String(ledger112));
+  }
+
   // ── The guard: every table in public is chosen, not inherited ───────────────
   // A new table gets the platform's default (everything, to service_role) unless
   // somebody decides otherwise. So every table must be named in exactly one list:
@@ -4760,26 +5100,24 @@ function check(name, cond, detail) {
       // Rows here may legitimately be removed: the application deletes some of them itself (a
       // failed import's reservation, a rolled-back plan, a replaced template, a push subscription,
       // a team, a user), and the rest have simply never been chosen as append-only.
-      // CANDIDATES for a later round (the application never deletes from any of them):
-      // re_notifications (CLAUDE.md: "evidence"), re_commissions, re_escrow_releases,
-      // re_escrow_holdings, re_escrow_documents, re_payment_promises, re_documents, re_messages,
-      // re_activities, re_portal_notifications, re_agent_actions. Moving one is a deliberate
-      // edit here, in src/config/appendOnlyTables.js and in a migration.
-      'parent_organizations', 're_activities', 're_admin_actions', 're_agent_actions',
-      're_ai_briefs', 're_ai_conversations', 're_ai_feedback', 're_ai_proactive_insights',
+      // re_portal_notifications is the one candidate deliberately LEFT here (decided with 112): a
+      // feed for the buyer, not evidence, and a prune job may later want to delete from it. Moving
+      // a table is a deliberate edit here, in src/config/appendOnlyTables.js and in a migration.
+      'parent_organizations', 
+      're_ai_briefs', 're_ai_proactive_insights',
       're_approval_requests', 're_attendance', 're_branch_access_grants', 're_campaign_deliveries',
-      're_campaigns', 're_client_errors', 're_commissions', 're_community_posts',
+      're_campaigns', 're_client_errors', 're_community_posts',
       're_community_replies', 're_construction_milestones', 're_contractor_payments',
       're_contractors', 're_cron_runs', 're_customer_referrals', 're_customers', 're_developer_dna',
-      're_document_templates', 're_documents', 're_email_templates', 're_escrow_documents',
-      're_escrow_holdings', 're_escrow_releases', 're_feature_events', 're_financing_requests',
+      're_document_templates', 're_email_templates', 
+      're_feature_events', 're_financing_requests',
       're_forecasts', 're_handover_checklists', 're_hardship_requests', 're_installment_plans',
       're_installment_schedule', 're_joint_sale_parties', 're_joint_sales', 're_legal_cases',
-      're_log_entries', 're_market_intel_reports', 're_messages', 're_notifications',
-      're_org_settings', 're_payment_promises', 're_plan_recommendations', 're_portal_notifications',
+      're_log_entries', 're_market_intel_reports', 
+      're_org_settings', 're_plan_recommendations', 're_portal_notifications',
       're_processed_whatsapp_messages', 're_project_events', 're_project_health',
       're_project_summaries', 're_projects', 're_push_notifications', 're_push_subscriptions',
-      're_receipt_templates', 're_reconciliation_items', 're_reconciliation_runs',
+      're_receipt_templates', 
       're_recovery_playbook', 're_reservations', 're_sales_reps', 're_satisfaction_surveys',
       're_scheduled_messages', 're_sentiment_cache', 're_sessions', 're_snagging_items',
       're_subscriptions', 're_tasks', 're_units', 'schema_migrations', 'team_members', 'teams',
@@ -4794,8 +5132,8 @@ function check(name, cond, detail) {
     check('107 guard: every classified table exists (a renamed or dropped table is removed from the lists)', gone.length === 0, gone.join(', '));
     const overlap = DELETABLE.filter((t) => APPEND_ONLY_TABLES.includes(t) || IMMUTABLE_TABLES.includes(t));
     check('107 guard: no table is both append-only and deletable', overlap.length === 0, overlap.join(', '));
-    check('107 guard: the append-only list names the five tables 107 revokes and the immutable list names the snapshots',
-      APPEND_ONLY_TABLES.length === 5 && IMMUTABLE_TABLES.join() === 're_payment_stress_snapshots');
+    check('107 guard: the append-only list is the twenty tables 107 and 112 revoke, and the immutable list names the snapshots',
+      APPEND_ONLY_TABLES.length === 20 && new Set(APPEND_ONLY_TABLES).size === 20 && IMMUTABLE_TABLES.join() === 're_payment_stress_snapshots');
     for (const t of IMMUTABLE_TABLES) {
       const r = (await q(`select has_table_privilege('service_role', $1, 'update') or has_table_privilege('service_role', $1, 'delete') or has_table_privilege('service_role', $1, 'truncate') as any`, [`public.${t}`]))[0];
       check(`107 guard: ${t} (immutable) refuses update, delete and truncate`, r.any === false);

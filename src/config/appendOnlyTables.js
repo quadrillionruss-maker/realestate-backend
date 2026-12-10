@@ -5,8 +5,8 @@
 // on the day. For a long time that was true only because the application never
 // calls delete. The database enforced nothing: on Supabase the platform's default
 // privileges hand service_role every privilege on every new table, and a GRANT only
-// adds. Migration 107 revokes DELETE and TRUNCATE on the first list; migration 106
-// does the same, and UPDATE too, for the second.
+// adds. Migrations 107 and 112 revoke DELETE and TRUNCATE on the first list;
+// migration 106 does the same, and UPDATE too, for the second.
 //
 // ── WHEN YOU ADD A TABLE ───────────────────────────────────────────────────
 // src/test/schema.test.js classifies EVERY table in the public schema as one of:
@@ -21,16 +21,52 @@
 // UPDATE stays allowed on the first list on purpose: a payment is voided and
 // reviewed, an outcome is closed in place, an audit entry is marked reversed.
 
-const APPEND_ONLY_TABLES = [
-  're_audit_log',
-  're_payments',
-  're_decision_ledger',
-  're_action_outcomes',
-  're_forecast_snapshots',
-];
+// Which migration revoked DELETE and TRUNCATE for which tables. schema.test.js
+// parses each file's own list and compares it with the one here, so the two cannot
+// drift. APPEND_ONLY_TABLES is the union.
+const APPEND_ONLY_BY_MIGRATION = {
+  '107_append_only_privileges.sql': [
+    're_audit_log',
+    're_payments',
+    're_decision_ledger',
+    're_action_outcomes',
+    're_forecast_snapshots',
+  ],
+  // Ten records the application never removes (evidence, or what an agent did)...
+  '112_append_only_extended.sql': [
+    're_notifications',
+    're_commissions',
+    're_escrow_holdings',
+    're_escrow_releases',
+    're_escrow_documents',
+    're_payment_promises',
+    're_documents',
+    're_messages',
+    're_activities',
+    're_agent_actions',
+    // ...and five whose own migrations said "select and insert only" and never
+    // made it true (the platform's default privileges gave service_role the rest).
+    're_ai_conversations',
+    're_ai_feedback',
+    're_reconciliation_runs',
+    're_reconciliation_items',
+    're_admin_actions',
+  ],
+};
+
+const APPEND_ONLY_TABLES = Object.values(APPEND_ONLY_BY_MIGRATION).flat();
 
 const IMMUTABLE_TABLES = [
   're_payment_stress_snapshots',
 ];
 
-module.exports = { APPEND_ONLY_TABLES, IMMUTABLE_TABLES };
+// UPDATE is deliberately NOT refused on any APPEND_ONLY table. It is held by
+// service_role on all of them, including the five in migration 112 that were
+// meant to be select/insert only. Refusing it — and guarding which columns may
+// change — is parked until after the pilot; see the note in migration 112.
+//
+// Not in either list, on purpose: re_portal_notifications (a feed for the buyer,
+// not evidence; a prune job may want to delete from it) and every table that is
+// DELETABLE in schema.test.js.
+
+module.exports = { APPEND_ONLY_TABLES, APPEND_ONLY_BY_MIGRATION, IMMUTABLE_TABLES };

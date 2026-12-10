@@ -54,16 +54,6 @@ const backupLimiter = rateLimit({
   message: { error: 'A workspace backup is limited to once per day. Try again tomorrow.' },
 });
 
-// Every table this service owns carries organization_id. Converting a solo
-// workspace into a team changes what that id IS, so all of them have to move
-// together — see the team block below.
-const ORG_SCOPED_TABLES = [
-  're_projects', 're_units', 're_customers', 're_sales_reps', 're_reservations',
-  're_installment_plans', 're_installment_schedule', 're_payments', 're_documents',
-  're_tasks', 're_ai_briefs', 're_commissions', 're_payment_promises',
-  're_audit_log', 're_notifications',
-];
-
 router.get('/', requirePermission('settings.read'), async (req, res, next) => {
   try {
     const { data, error } = await supabaseAdmin
@@ -868,10 +858,13 @@ router.get('/team', requirePermission('team.read'), async (req, res, next) => {
 // org nobody is a member of any more — the data would still be there and the
 // dashboard would be empty. docs/DATABASE.md calls this the backfill.
 //
-// Supabase's REST client has no cross-table transaction, so this is
-// best-effort sequential: the team is created last-to-be-relied-on, each table
-// is moved in turn, and the per-table counts are returned so a partial move is
-// visible rather than silent.
+// It is ONE database call (migrations/111, re_convert_solo_to_team): the team,
+// the owner's membership and the move of every table that has an
+// organization_id column happen in a single transaction, so a conversion is
+// complete or it did not happen. This route used to loop over a hand-written
+// list of 15 tables from Node — 52 others stayed behind — and recorded a
+// failed table instead of stopping. There is no list here to go stale: the
+// function reads the table list from the catalogue.
 router.post('/team', async (req, res, next) => {
   try {
     if (req.user.team_id) {
@@ -889,55 +882,29 @@ router.post('/team', async (req, res, next) => {
     const { data: soloSettings } = await supabaseAdmin
       .from('re_org_settings').select('logo_url').eq('organization_id', req.orgId).maybeSingle();
 
+    const { data: converted, error: convertErr } = await supabaseAdmin.rpc('re_convert_solo_to_team', {
+      p_user: req.userId, p_name: name, p_logo_url: soloSettings?.logo_url || null,
+    });
+    if (convertErr) {
+      if (/TEAM_ALREADY_EXISTS/.test(convertErr.message || '')) {
+        return res.status(409).json({ error: 'This workspace is already a team.' });
+      }
+      if (convertErr.code === '42883' || convertErr.code === 'PGRST202') {
+        return res.status(503).json({ error: 'Creating a team needs a database update that has not been applied yet (migration 111). Nothing was changed.' });
+      }
+      throw convertErr;
+    }
+
     const { data: team, error: teamErr } = await supabaseAdmin
-      .from('teams')
-      .insert({ name, owner_id: req.userId, logo_url: soloSettings?.logo_url || null })
-      .select()
-      .single();
+      .from('teams').select().eq('id', converted.team_id).single();
     if (teamErr) throw teamErr;
-
-    const { error: memberErr } = await supabaseAdmin
-      .from('team_members')
-      .insert({ team_id: team.id, user_id: req.userId, role: 'owner', status: 'active' });
-    if (memberErr) {
-      // A hard delete, not a soft one — this team row is seconds old, has no
-      // member and nothing points at it yet (the org-scoped move below
-      // hasn't run), so there's nothing for softDelete.js's cascade to
-      // protect. Audited anyway, so this rollback isn't the one hard delete
-      // in the product with no trace.
-      await supabaseAdmin.from('teams').delete().eq('id', team.id);
-      audit(req, {
-        action: 'team.rollback',
-        entityType: 'teams',
-        entityId: team.id,
-        summary: `Team "${name}" rolled back — membership creation failed: ${memberErr.message}`,
-        metadata: { name, reason: memberErr.message },
-      });
-      throw memberErr;
-    }
-
-    const moved = {};
-    const failed = [];
-    for (const table of ORG_SCOPED_TABLES) {
-      const { data, error } = await supabaseAdmin
-        .from(table)
-        .update({ organization_id: team.id })
-        .eq('organization_id', req.orgId)
-        .select('id');
-      if (error) { failed.push({ table, error: error.message }); continue; }
-      moved[table] = data?.length || 0;
-    }
-
-    await supabaseAdmin
-      .from('re_org_settings')
-      .upsert({ organization_id: team.id, company_name: name }, { onConflict: 'organization_id' });
 
     audit({ orgId: team.id, userId: req.userId, user: req.user, headers: req.headers, ip: req.ip }, {
       action: 'team.created',
       entityType: 'teams',
       entityId: team.id,
       summary: `Solo workspace converted to team "${name}"`,
-      metadata: { moved, failed, previous_organization_id: req.orgId },
+      metadata: { moved: converted.moved, rows: converted.rows, previous_organization_id: req.orgId },
     });
 
     // No new token to issue: it carries no org scope of its own (id, email
@@ -947,7 +914,10 @@ router.post('/team', async (req, res, next) => {
     // the caller's EXISTING token already resolves to the new team id on its
     // very next use. What does go stale is the frontend's own cached
     // /auth/me snapshot — its job to refetch, not this endpoint's.
-    res.status(201).json({ team, moved, failed });
+    //
+    // `failed` is always empty now — a failure raises and undoes the whole
+    // conversion — and stays in the response only because the screen reads it.
+    res.status(201).json({ team, moved: converted.moved, rows: converted.rows, failed: [] });
   } catch (e) { next(e); }
 });
 

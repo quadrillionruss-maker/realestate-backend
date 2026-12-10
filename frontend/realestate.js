@@ -449,19 +449,43 @@
         '</div>' +
       '</div>';
 
-    overlay.appendChild(scrim);
+    // A modal with this title is already open: this call is a duplicate (a double-tap on something
+    // that fetches before it opens, a refresh handler firing twice). It is built so the caller's
+    // code runs unchanged, but never shown — there is exactly one of each dialog on screen — and
+    // its Cancel is pressed for it below, so a wrapper waiting on the dialog (confirmDialog, the
+    // *Modal helpers in screens.js) resolves as "cancelled" instead of hanging. opts.allowStack
+    // is the opt-out for a flow that really does open the same title twice (none today).
+    var duplicate = Boolean(opts.title) && !opts.allowStack && qsa('.scrim', overlay).some(function (s) {
+      return s.__kind === 'modal' && s.__title === opts.title;
+    });
+    scrim.__kind = 'modal';
+    scrim.__title = opts.title || '';
+    if (!duplicate) overlay.appendChild(scrim);
     applyDynamicStyles(scrim);
 
     var form = scrim.querySelector('form');
     var submit = scrim.querySelector('[type="submit"]');
 
+    // opts.onClose runs once, on whichever way the dialog goes — Cancel, ×, Escape, the backdrop, the
+    // form's own close(). It is how a helper hands its caller a promise that settles when the dialog
+    // is finished with (see logActivityModal), so "await the modal, then refresh" refreshes AFTER.
+    var closedOnce = false;
     function close() {
       if (scrim.parentNode) scrim.parentNode.removeChild(scrim);
       document.removeEventListener('keydown', onKey);
+      if (!closedOnce) { closedOnce = true; if (opts.onClose) opts.onClose(); }
     }
 
-    function onKey(e) { if (e.key === 'Escape') close(); else trapTab(scrim.querySelector('.modal'), e); }
-    document.addEventListener('keydown', onKey);
+    // Escape and Tab belong to the TOPMOST dialog only. Every open dialog used to listen on the
+    // document, so Escape over a modal that was open on a drawer closed both, and Tab was trapped
+    // by whichever listener ran first. A dialog that was swept away with the overlay (sign-out
+    // clears it wholesale) removes its own listener the next time a key is pressed.
+    function onKey(e) {
+      if (!scrim.isConnected) { document.removeEventListener('keydown', onKey); return; }
+      if (overlay.lastElementChild !== scrim) return;
+      if (e.key === 'Escape') close(); else trapTab(scrim.querySelector('.modal'), e);
+    }
+    if (!duplicate) document.addEventListener('keydown', onKey);
 
     qsa('[data-close]', scrim).forEach(function (b) { b.addEventListener('click', close); });
     // Clicking the backdrop closes; clicking inside the dialog must not.
@@ -520,7 +544,12 @@
     var first = form.querySelector('input:not([type=hidden]), select, textarea');
     if (first) setTimeout(function () { first.focus(); }, 40);
 
-    return { close: close, form: form, root: scrim, formId: formId };
+    if (duplicate) {
+      setTimeout(function () { var c = scrim.querySelector('[data-close]'); if (c) c.click(); }, 0);
+    }
+
+    scrim.__close = close;
+    return { close: close, form: form, root: scrim, formId: formId, duplicate: duplicate };
   }
 
   function confirmDialog(options) {
@@ -545,8 +574,20 @@
   function drawer(options) {
     var overlay = el('overlay');
 
+    // One drawer at a time. screens.js re-opens the buyer drawer after almost every action in it
+    // to refresh it (openCustomer(id) ~15 times), and nothing closed the previous one, so each
+    // refresh left another drawer underneath — Escape then peeled them off one by one. Opening a
+    // drawer now REPLACES any open one. The old one is flagged first so a watcher on it (the
+    // buyer drawer resets the URL when its drawer goes) can tell "replaced" from "dismissed",
+    // and the new one skips its slide-in so a refresh does not look like a second page arriving.
+    var replacing = false;
+    qsa('.scrim', overlay).forEach(function (s) {
+      if (s.__kind === 'drawer' && s.__close) { s.dataset.replaced = 'true'; replacing = true; s.__close(); }
+    });
+
     var scrim = document.createElement('div');
     scrim.className = 'scrim';
+    scrim.__kind = 'drawer';
     scrim.style.display = 'block';
     scrim.style.padding = '0';
 
@@ -565,15 +606,25 @@
       '</div>' +
       '<div class="drawer-body">' + (options.body || '<div class="skeleton"></div>') + '</div>';
 
+    if (replacing) { scrim.style.animation = 'none'; panel.style.animation = 'none'; }
     scrim.appendChild(panel);
-    overlay.appendChild(scrim);
+    // A drawer opened (or refreshed) while a modal is up goes UNDER it. Appending put it on top and
+    // the modal vanished behind the drawer it had been opened from.
+    var openModal = qsa('.scrim', overlay).filter(function (x) { return x.__kind === 'modal'; })[0];
+    if (openModal) overlay.insertBefore(scrim, openModal); else overlay.appendChild(scrim);
     applyDynamicStyles(panel);
 
     function close() {
       if (scrim.parentNode) scrim.parentNode.removeChild(scrim);
       document.removeEventListener('keydown', onKey);
     }
-    function onKey(e) { if (e.key === 'Escape') close(); else trapTab(panel, e); }
+    // Topmost dialog only, and self-cleaning — see modal().
+    function onKey(e) {
+      if (!scrim.isConnected) { document.removeEventListener('keydown', onKey); return; }
+      if (overlay.lastElementChild !== scrim) return;
+      if (e.key === 'Escape') close(); else trapTab(panel, e);
+    }
+    scrim.__close = close;
 
     document.addEventListener('keydown', onKey);
     qsa('[data-close]', panel).forEach(function (b) { b.addEventListener('click', close); });
@@ -661,7 +712,11 @@
     var opts = options || {};
     if (!rows.length) return emptyState(opts.emptyTitle || 'Nothing here yet', opts.emptyHint, opts.emptyAction, opts.emptyIcon);
 
-    return '<div class="table-wrap"><table class="data"><thead><tr>' +
+    // opts.cards: below 640px every row restacks into a small card (realestate.css, ".table-cards")
+    // instead of the table scrolling sideways. For tables whose remaining columns, once the
+    // hideMobile ones are gone, still do not fit a phone. Tables with a bespoke card layout
+    // (Payments → History, Escrow → Releases, Buyers) do not use it.
+    return '<div class="table-wrap' + (opts.cards ? ' table-cards' : '') + '"><table class="data"><thead><tr>' +
       columns.map(function (c) {
         var cls = [c.num ? 'num' : '', c.hideMobile ? 'hide-mobile' : ''].filter(Boolean).join(' ');
         // SECTION 4 — c.raw opts a header out of escaping, for the one case
@@ -1054,6 +1109,8 @@
     if (!nav) return;
     var signedIn = Boolean(token) && Boolean(RE.state.user) && !el('app').hidden;
     nav.hidden = !signedIn || AUTH_ROUTES.indexOf(parseHash().name) !== -1;
+    // Lets the stylesheet lift toasts above the bar only while it is there (see .has-bottom-nav).
+    document.body.classList.toggle('has-bottom-nav', !nav.hidden);
   }
 
   // MOBILE-1 — the sidebar as a slide-in drawer (realestate.css, ≤820px).
@@ -2222,11 +2279,6 @@
     reload: reload,
     refreshCounts: refreshCounts,
     signOut: signOut,
-    // Swaps in a token the server handed back mid-session — the only case is a
-    // password change, which invalidates the token this tab is holding. Without
-    // this the very next request would 401 and bounce the user to the gate for
-    // having successfully changed their password.
-    adoptToken: setToken,
 
     esc: esc,
     naira: naira,

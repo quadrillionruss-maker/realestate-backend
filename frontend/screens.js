@@ -2213,6 +2213,7 @@
           },
           canWrite
             ? {
+                cards: true,
                 emptyTitle: 'No units added yet.',
                 emptyHint: 'Add them one at a time, in bulk, or import a CSV.',
                 emptyAction: '<button class="btn primary" id="btn-empty-unit">Add unit</button>',
@@ -2221,7 +2222,7 @@
             // A read-only role's own screen has no Add/Import buttons — telling
             // them how to add units their screen doesn't let them add is a
             // dead end, not a hint.
-            : { emptyTitle: 'No units added yet.', emptyHint: 'Units will appear here once your team adds them.', emptyIcon: 'building' }
+            : { cards: true, emptyTitle: 'No units added yet.', emptyHint: 'Units will appear here once your team adds them.', emptyIcon: 'building' }
         ), { flush: true });
 
       R.qsa('[data-project]', view).forEach(function (pill) {
@@ -3161,29 +3162,32 @@
               '</div>'
             : '') +
 
-          card(null, table(
+          // .buyers-table / .buyer-row / .by-* are the phone layout's hooks (realestate.css, "Buyers"):
+          // below 640px each buyer restacks into a small card so the name, phone and Delete are all on
+          // screen instead of scrolled off the right edge.
+          '<div class="buyers-table">' + card(null, table(
             [{ label: '<input type="checkbox" id="select-all-buyers"' + (allOnPageSelected ? ' checked' : '') + '>', raw: true },
               { label: 'Name' }, { label: 'Phone' }, { label: 'Email', hideMobile: true },
               { label: 'Source', hideMobile: true }, { label: 'Added', hideMobile: true }]
               .concat(showStress ? [{ label: 'Payment stress', hideMobile: true }] : [], [{ label: '' }]),
             p.slice,
             function (c) {
-              return '<tr class="is-clickable" data-open="' + esc(c.id) + '">' +
-                '<td data-stop><input type="checkbox" class="row-select" data-select="' + esc(c.id) + '"' +
+              return '<tr class="is-clickable buyer-row" data-open="' + esc(c.id) + '">' +
+                '<td class="by-select" data-stop><input type="checkbox" class="row-select" data-select="' + esc(c.id) + '"' +
                   (selected[c.id] ? ' checked' : '') + '></td>' +
-                '<td class="cell-primary">' + esc(c.full_name) +
+                '<td class="cell-primary by-name">' + esc(c.full_name) +
                   (c.blacklisted ? ' ' + badge('blacklisted') : '') +
                   // On a phone the column below is hidden (it pushed the badge off
                   // the edge of a scrolling table); the category rides under the name.
                   (showStress ? '<div class="cell-meta stress-under-name">' + stressBadge(c.payment_stress) + '</div>' : '') + '</td>' +
-                '<td class="mono muted">' + esc(c.phone || '—') + '</td>' +
-                '<td class="muted hide-mobile">' + esc(c.email || '—') + '</td>' +
+                '<td class="mono muted by-phone">' + esc(c.phone || '—') + '</td>' +
+                '<td class="muted hide-mobile by-email" title="' + esc(c.email || '') + '">' + esc(c.email || '—') + '</td>' +
                 '<td class="muted hide-mobile">' + esc(c.source || '—') + '</td>' +
                 '<td class="muted hide-mobile">' + esc(fmtDate(c.created_at)) + '</td>' +
                 (showStress ? '<td class="hide-mobile">' + stressBadge(c.payment_stress) + '</td>' : '') +
                 // data-stop keeps the row's own click handler from firing and
                 // opening the drawer behind the confirmation/checkbox.
-                '<td class="right">' + (R.can('recycle.delete')
+                '<td class="right by-actions">' + (R.can('recycle.delete')
                   ? '<button class="btn-quiet" data-stop data-delete-customer="' + esc(c.id) +
                     '" data-label="' + esc(c.full_name) + '">Delete</button>'
                   : '') + '</td>' +
@@ -3200,7 +3204,7 @@
               emptyAction: (!search && !stressFilter && !blacklistFilter)
                 ? '<button class="btn primary" id="btn-empty-import-buyers">Import buyers</button>' : undefined,
             }
-          ), { flush: true }) +
+          ), { flush: true }) + '</div>' +
           paginationControls(p);
 
         R.qsa('[data-open]', view).forEach(function (row) {
@@ -3564,6 +3568,9 @@
       var hashObserver = new MutationObserver(function () {
         if (scrim.parentNode) return;
         hashObserver.disconnect();
+        // Replaced by a fresh openCustomer() (a refresh after an action), not dismissed: the new
+        // drawer is showing this buyer, so the URL must keep naming them.
+        if (scrim.dataset.replaced) return;
         if (window.location.hash.indexOf('#/customers/') === 0) window.location.hash = '#/customers';
       });
       hashObserver.observe(overlayEl, { childList: true });
@@ -4080,12 +4087,16 @@
      and Sales Director only (reservations.reassign) — the button that opens
      this is itself hidden from anyone else (see openCustomer above). */
   async function changeRepModal(reservationId, currentRepName) {
+    // Settles when the dialog closes, so a caller that awaits this and then refreshes does it after the
+    // change, not at the moment the dialog opens.
+    var closedDone; var closedP = new Promise(function (r) { closedDone = r; });
     var raw = await api('/sales-reps');
     var reps = raw.map(function (r) {
       return { id: r.id, name: (r.users && (r.users.full_name || r.users.email)) || 'Unnamed rep' };
     });
 
     R.modal({
+      onClose: closedDone,
       title: 'Change sales rep',
       body:
         (currentRepName ? '<p class="muted mb-2">Currently ' + esc(currentRepName) + '.</p>' : '') +
@@ -4102,6 +4113,7 @@
         toast('Sales rep updated.', 'ok');
       },
     });
+    return closedP;
   }
 
   function activityRow(a) {
@@ -4199,9 +4211,13 @@
      hardship notice. Owner/sales_director only (the notice itself only
      ever renders for that tier — see openCustomer above). */
   async function hardshipReviewModal(customerId, customerName) {
+    // Settles when the dialog closes, so a caller that awaits this and then refreshes does it after the
+    // change, not at the moment the dialog opens.
+    var closedDone; var closedP = new Promise(function (r) { closedDone = r; });
     var requests = await api('/hardship-requests?customer_id=' + customerId);
 
     var panel = R.modal({
+      onClose: closedDone,
       title: 'Payment pause requests — ' + customerName,
       cancelLabel: 'Close',
       body: requests.length
@@ -4233,6 +4249,7 @@
       toast('Request denied.', 'ok');
       panel.close();
     });
+    return closedP;
   }
 
   var ACTIVITY_TYPES = [
@@ -4244,7 +4261,11 @@
   ];
 
   async function logActivityModal(customerId) {
+    // Settles when the dialog closes, so a caller that awaits this and then refreshes does it after the
+    // change, not at the moment the dialog opens.
+    var closedDone; var closedP = new Promise(function (r) { closedDone = r; });
     R.modal({
+      onClose: closedDone,
       title: 'Log activity',
       body:
         '<div class="field"><label for="la-type">Type</label>' +
@@ -4271,6 +4292,7 @@
         toast(result.queued ? 'No connection — activity saved and will sync automatically.' : 'Activity logged.', 'ok');
       },
     });
+    return closedP;
   }
 
   // A fully paid installment keeps its Record button, visibly disabled, so
@@ -4481,8 +4503,9 @@
             '</tr>';
           },
           status
-            ? { emptyTitle: 'No ' + status + ' reservations', emptyHint: 'A reservation ties a buyer to a unit and starts their payment schedule.' }
+            ? { cards: true, emptyTitle: 'No ' + status + ' reservations', emptyHint: 'A reservation ties a buyer to a unit and starts their payment schedule.' }
             : {
+                cards: true,
                 emptyTitle: 'No reservations yet.',
                 emptyHint: 'A reservation ties a buyer to a unit and starts their payment schedule.',
                 emptyIcon: 'key',
@@ -4567,6 +4590,9 @@
   }
 
   async function jointSaleModal(reservationId, buyerName) {
+    // Settles when the dialog closes, so a caller that awaits this and then refreshes does it after the
+    // change, not at the moment the dialog opens.
+    var closedDone; var closedP = new Promise(function (r) { closedDone = r; });
     var results = await Promise.all([
       api('/sales-reps'),
       api('/reservations/' + reservationId + '/joint-sale').catch(function () { return null; }),
@@ -4578,6 +4604,7 @@
       : jointSalePartyRow('internal_rep') + jointSalePartyRow('external_agent');
 
     var panel = R.modal({
+      onClose: closedDone,
       title: 'Joint sale — ' + buyerName,
       wide: true,
       body:
@@ -4646,6 +4673,7 @@
 
     R.el('js-add-rep').addEventListener('click', function () { addRow('internal_rep'); });
     R.el('js-add-agent').addEventListener('click', function () { addRow('external_agent'); });
+    return closedP;
   }
 
   /* ══ CAMPAIGNS ══════════════════════════════════════════════════════════
@@ -6770,6 +6798,7 @@
           currentDocumentRows(documents),
           documentRow,
           {
+            cards: true,
             emptyTitle: 'No documents yet.',
             emptyHint: 'Generate an allocation letter to get started.',
             emptyIcon: 'document',

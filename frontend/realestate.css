@@ -255,42 +255,6 @@ button { cursor: pointer; background: none; border: none; padding: 0; }
   height: 100dvh;
 }
 
-/* Three statements about behaviour, replacing what used to be three numbers
-   pretending to be live metrics. Prose, because each one needs a clause to
-   mean anything. */
-.gate-points {
-  list-style: none;
-  margin: 34px 0 0;
-  padding: 26px 0 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.12);
-  display: flex;
-  flex-direction: column;
-  gap: 13px;
-  max-width: 46ch;
-}
-
-.gate-points li {
-  position: relative;
-  padding-left: 20px;
-  font-size: 13.5px;
-  line-height: 1.55;
-  color: rgba(255, 255, 255, 0.55);
-}
-
-/* A plain dot, not a gold diamond — the ◆ mark stays the one place that
-   glyph and that colour appear together. */
-.gate-points li::before {
-  content: '•';
-  position: absolute;
-  left: 0;
-  top: 0;
-  color: rgba(255, 255, 255, 0.7);
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.gate-points b { color: rgba(255, 255, 255, 0.85); font-weight: 600; }
-
 /* Desktop hides this: the full brand panel is already on the left, and two
    wordmarks on one screen is a mistake. It exists for the mobile breakpoint,
    where that panel is gone — so unlike .gate-brand above, this one sits on
@@ -917,7 +881,7 @@ button.link-quiet {
   font-size: 13px;
 }
 
-.search-hit:hover, .search-hit.is-cursor { background: var(--accent-faint); }
+.search-hit:hover { background: var(--accent-faint); }
 .search-hit .hit-meta { margin-left: auto; color: var(--text-faint); font-size: 11.5px; }
 
 /* Desktop's stand-in for tapping a tel: link — there is usually no dialer to
@@ -1728,6 +1692,10 @@ span.badge.review-needed { cursor: default; }
 @keyframes rise { from { opacity: 0; transform: translateY(10px) scale(.99); } }
 @keyframes modal-in { from { opacity: 0; transform: translateY(8px); } }
 @keyframes drawer-in { from { transform: translateX(100%); } }
+
+/* Buyers → Email: one very long address used to widen the whole table past the page (44px of sideways
+   scroll at 1280px). Capped and ellipsised; the full address is the cell's title. */
+.buyers-table td.by-email { max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ── 12. Toast ─────────────────────────────────────────────────────────── */
 .toasts {
@@ -2948,6 +2916,74 @@ tr.is-current > td { background: var(--accent-faint); }
   tr.pay-history-row .pay-amount > .review-cell { justify-content: flex-start; }
   tr.pay-history-row > td.pay-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 8px; margin-top: 2px; }
 
+  /* Generic card rows — table(columns, rows, fn, { cards: true }). For a list whose surviving columns
+     (the hide-mobile ones are already gone) are still wider than a phone: Reservations, Units. Each
+     row becomes a wrapped line of its cells, first cell (the name) on a line of its own and the
+     actions cell last, on a line of its own with its buttons allowed to wrap:
+
+         Adaeze Okafor
+         08031234567
+         Unit 12, Lekki Gardens        ₦4,500,000       [Active]
+         [ Restructure ] [ Joint sale ] [ Change ]
+
+     No sideways scroll, nothing cut off. Bespoke layouts above/below do not use this. */
+  .table-cards table.data,
+  .table-cards table.data tbody { display: block; width: 100%; }
+  .table-cards table.data thead { display: none; }
+  .table-cards table.data tbody tr {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px;
+    padding: 11px 16px; border-bottom: 1px solid var(--line);
+  }
+  .table-cards table.data tbody tr:last-child { border-bottom: none; }
+  .table-cards table.data tbody tr > td { display: block; padding: 0; border-bottom: none; min-width: 0; overflow-wrap: anywhere; }
+  .table-cards table.data tbody tr > td.hide-mobile { display: none; }
+  .table-cards table.data tbody tr > td:first-child { flex: 1 1 100%; }
+  .table-cards table.data tbody tr > td.num { margin-left: auto; }
+  /* The last cell holds the row's buttons: its own line, wrapping, left-aligned. */
+  .table-cards table.data tbody tr > td.right { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 6px 8px; justify-content: flex-start; white-space: normal; margin-top: 2px; }
+  .table-cards table.data tbody tr > td.right:empty { display: none; }
+
+  /* Buyers — the same idea as Payments → History above. Checkbox, Name, Phone and Delete are the
+     columns left once Email/Source/Added/stress are hidden, and together they were wider than a
+     phone, so the table scrolled sideways and Delete was off-screen. Each buyer restacks into a
+     small card and the table never scrolls sideways:
+
+         [ ]  Adaeze Okafor  (blacklisted)
+              (payment-stress category, when shown)
+              08031234567
+              [ Delete ]
+
+     The checkbox spans every line on the left. The stress category already rides under the name
+     (.stress-under-name), so it needs no cell of its own. */
+  .buyers-table table.data,
+  .buyers-table table.data tbody { display: block; width: 100%; }
+  .buyers-table table.data thead { display: none; }
+  tr.buyer-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "sel name"
+      "sel phone"
+      "sel actions";
+    column-gap: 12px;
+    row-gap: 2px;
+    align-items: center;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  table.data tbody tr.buyer-row:last-child { border-bottom: none; }
+  tr.buyer-row > td { display: block; padding: 0; border-bottom: none; }
+  /* Same specificity trap as tr.pay-history-row > td.hide-mobile above. */
+  tr.buyer-row > td.hide-mobile { display: none; }
+  tr.buyer-row > td.by-select { grid-area: sel; align-self: center; }
+  tr.buyer-row > td.by-name { grid-area: name; min-width: 0; overflow-wrap: anywhere; }
+  tr.buyer-row > td.by-phone { grid-area: phone; min-width: 0; }
+  /* LEFT-aligned, under the phone: the Archta Intelligence bubble is fixed bottom-right and, on the last
+     row of a page, covered a right-aligned Delete (the same reason Payments → History puts its buttons left). */
+  tr.buyer-row > td.by-actions { grid-area: actions; justify-self: start; margin-top: 4px; }
+  /* A role that cannot delete gets an empty cell; do not let it hold a column open. */
+  tr.buyer-row > td.by-actions:empty { display: none; }
+
   /* Installment row — shared verbatim across the buyer drawer, the
      payments-accordion detail, the restructure preview and the buyer
      portal (see the 820px breakpoint above). display:contents on the
@@ -3013,7 +3049,10 @@ tr.is-current > td { background: var(--accent-faint); }
      padding predates the bottom nav and is not enough headroom for it once
      the safe-area inset is added on a notched phone. */
   .page { padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px) + 20px); }
-  .toasts { bottom: calc(56px + env(safe-area-inset-bottom, 0px) + 12px); }
+  /* Only while the bar is actually showing: syncBottomNav() puts .has-bottom-nav on <body>.
+     The buyer portal and the signing page link this stylesheet but have no bar, and a toast
+     lifted 68px off their bottom edge would float for no reason. */
+  .has-bottom-nav .toasts { bottom: calc(56px + env(safe-area-inset-bottom, 0px) + 12px); }
 
   /* No physical keyboard here — the / shortcut hint has nothing to hint at. */
   .search kbd { display: none; }
@@ -3038,7 +3077,10 @@ tr.is-current > td { background: var(--accent-faint); }
      spare. The greeting's clamp() already floors at 24px, so this keeps a clear
      step between them. */
   .brief-body { font-size: 15px; }
-  .toasts { left: 12px; right: 12px; bottom: 12px; max-width: none; padding-bottom: env(safe-area-inset-bottom, 0px); }
+  /* The `bottom` here used to be a bare 12px that, coming after the 640px block at equal
+     specificity, beat the bottom-nav clearance and put every toast on top of the nav. It is now
+     only the fallback for pages with no bar; .has-bottom-nav .toasts (two classes) always wins. */
+  .toasts { left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); max-width: none; }
 
   /* Import CSV / Add buyer / Export CSV etc. — sharing the row evenly beats
      the default content-width wrap, which left a lopsided last button on
@@ -3194,11 +3236,8 @@ tr.is-current > td { background: var(--accent-faint); }
 .legal-page .legal-placeholder { background: var(--gold-soft); color: var(--gold-deep); padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 12px; }
 .legal-page .legal-notice { border: 1px solid var(--line-strong); border-radius: 8px; padding: 12px 14px; margin-bottom: 24px; font-size: 12.5px; color: var(--text-dim); background: var(--panel-2); }
 
-.gate-legal { text-align: center; margin: 12px 0 -4px; }
-.gate-legal a { color: var(--accent); text-decoration: underline; }
-
 /* AUDIT FIX (L1) — signup consent, a required checkbox rather than the
-   passive text .gate-legal above once was. flex-start (not .gate-remember's
+   passive text it once was. flex-start (not .gate-remember's
    own center) because this label wraps across two lines and the checkbox
    should sit with the first line, not float centered against the block. */
 .gate-consent {

@@ -63,7 +63,7 @@ otherwise lock itself out by working normally).
   **A password change ends every other session** and therefore returns
   `{ …, token, sessions_ended: true }`. The caller must adopt that token — the
   one it was using has just been invalidated, and the next request with it would
-  401. The browser app does this in `R.adoptToken`.
+  401. The browser app does this in the account modal's save handler (`realestate.js`, `setToken`).
 
 Passwords are scrypt verifiers — `scrypt$N$r$p$salt$key`, parameters stored
 with the hash so the cost can be raised without invalidating old rows. Node's

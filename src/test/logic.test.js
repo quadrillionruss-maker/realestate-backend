@@ -7432,7 +7432,7 @@ async function runPortalGapsTests() {
   test('the service worker was bumped for this frontend change', () => {
     // v12 was the statement-of-account batch; v13 is the payment-review badge
     // and the localhost-API change (config.js, realestate.js, screens.js, css).
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v18';/);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v19';/);
   });
 }
 
@@ -9832,7 +9832,7 @@ async function runLagosMoneyFollowUpTests() {
   });
 
   test('SHELL_CACHE moved with the CSS and JS change', () => {
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v18';/);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v19';/);
   });
 }
 
@@ -10912,7 +10912,7 @@ async function runPaymentStressTests() {
   test('the five category badges are styled, Insufficient Data neutral, and the cache version moved with the change', () => {
     const css = readFrontend('realestate.css');
     for (const k of ['stress-stable', 'stress-watch', 'stress-critical', 'stress-elevated', 'stress-insufficient_data']) assert.ok(css.includes(k), k);
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v18';/);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v19';/);
   });
 
   test('the brief and the daily job: the brief reads the category, and the job assesses before it, fenced', () => {
@@ -11093,10 +11093,76 @@ async function runPaymentStressTests() {
     assert.ok(/R\.can\('paymentStress\.assess'\)\s*\? ' <button class="btn" id="btn-assess-now"/.test(screens), 'the button needs paymentStress.assess; others just read the sentence');
     assert.ok(/R\.onClick\(view, '#btn-assess-now'/.test(screens) && /api\.post\('\/payment-stress\/assess'\)/.test(screens));
     assert.ok(/It is assessed every morning for buyers with an open balance/.test(screens));
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v18';/);
+    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v19';/);
   });
 
-  section('Append-only tables — the application never deletes from them (migrations/107)');
+  section('Phone layout and overlays — toasts, list cards, one drawer at a time');
+
+  test('a toast clears the bottom nav at every phone width: the 480px block no longer overrides the nav clearance', () => {
+    const css = readFrontend('realestate.css');
+    // The bug: `.toasts { bottom: 12px }` in the ≤480px block came after, and beat, the ≤640px nav clearance.
+    const small = css.slice(css.indexOf('@media (max-width: 480px)'), css.indexOf('@media print'));
+    const toastRules = small.match(/\.toasts\s*\{[^}]*\}/g) || [];
+    assert.ok(toastRules.length >= 1);
+    assert.ok(toastRules.every((r) => !/bottom:\s*12px\s*[;}]/.test(r)), 'no bare bottom:12px that could sit on the bar');
+    assert.ok(/\.has-bottom-nav \.toasts\s*\{[^}]*bottom:\s*calc\(56px/.test(css), 'the clearance applies while the bar shows');
+    // Two classes beat one regardless of source order, which is what keeps the 480px block from winning again.
+    assert.ok(css.indexOf('.has-bottom-nav .toasts') > 0);
+    const js = readFrontend('realestate.js');
+    assert.ok(/classList\.toggle\('has-bottom-nav', !nav\.hidden\)/.test(js), 'syncBottomNav() sets the class from the bar\'s real visibility');
+  });
+
+  test('Buyers and the two other lists that scrolled sideways at 390px restack into cards', () => {
+    const css = readFrontend('realestate.css');
+    const screens = readFrontend('screens.js');
+    assert.ok(/<div class="buyers-table">' \+ card\(null, table\(/.test(screens), 'Buyers table is wrapped');
+    for (const cls of ['buyer-row', 'by-select', 'by-name', 'by-phone', 'by-actions']) {
+      assert.ok(screens.includes(cls), `markup carries ${cls}`);
+      assert.ok(css.includes(cls), `stylesheet styles ${cls}`);
+    }
+    assert.ok(/tr\.buyer-row > td\.hide-mobile \{ display: none; \}/.test(css), 'hidden columns stay hidden (the specificity trap)');
+    assert.ok(/\.table-cards table\.data tbody tr \{[^}]*display: flex/.test(css));
+    assert.ok(/table-wrap' \+ \(opts\.cards \? ' table-cards' : ''\)/.test(readFrontend('realestate.js')));
+    const cardTables = (screens.match(/cards: true/g) || []).length;
+    assert.ok(cardTables >= 4, 'Units (both option sets) and Reservations (both) opt in');
+  });
+
+  test('only one drawer at a time, a duplicate dialog is never shown, and Escape closes only the top dialog', () => {
+    const js = readFrontend('realestate.js');
+    const drawerFn = js.slice(js.indexOf('function drawer(options)'), js.indexOf('// ── Form value reading'));
+    assert.ok(/s\.__kind === 'drawer' && s\.__close/.test(drawerFn) && /dataset\.replaced = 'true'/.test(drawerFn), 'opening a drawer closes the open one');
+    assert.ok(/overlay\.insertBefore\(scrim, openModal\)/.test(drawerFn), 'a refreshed drawer goes under an open modal, not over it');
+    const modalFn = js.slice(js.indexOf('function modal(options)'), js.indexOf('function confirmDialog'));
+    assert.ok(/s\.__kind === 'modal' && s\.__title === opts\.title/.test(modalFn) && /if \(!duplicate\) overlay\.appendChild\(scrim\)/.test(modalFn), 'a same-title modal is built but not attached');
+    assert.ok(/data-close\]'\); if \(c\) c\.click\(\)/.test(modalFn), 'the duplicate is cancelled so a waiting caller resolves');
+    for (const fn of [drawerFn, modalFn]) {
+      assert.ok(/overlay\.lastElementChild !== scrim\) return/.test(fn), 'Escape/Tab act on the topmost dialog only');
+      assert.ok(/!scrim\.isConnected/.test(fn), 'a swept-away dialog drops its own key listener');
+    }
+    // The buyer drawer resets the URL when its drawer closes — but not when it was merely replaced by a refresh.
+    assert.ok(/if \(scrim\.dataset\.replaced\) return;/.test(readFrontend('screens.js')));
+  });
+
+  test('a helper that is awaited before the buyer drawer refreshes settles when its dialog closes, not when it opens', () => {
+    const screens = readFrontend('screens.js');
+    assert.ok(/onClose/.test(readFrontend('realestate.js')), 'R.modal has onClose');
+    for (const fn of ['logActivityModal', 'hardshipReviewModal', 'changeRepModal', 'jointSaleModal']) {
+      const at = screens.search(new RegExp('function ' + fn + '\\('));
+      assert.ok(at > 0, fn);
+      const body = screens.slice(at, screens.indexOf('\n  }\n', at));
+      assert.ok(/onClose: closedDone/.test(body) && /return closedP;/.test(body), `${fn} returns a promise that settles on close`);
+    }
+  });
+
+  test('dead code removed stays removed: R.adoptToken, the unused gate styles', () => {
+    assert.ok(!/adoptToken/.test(readFrontend('realestate.js')));
+    const css = readFrontend('realestate.css');
+    assert.ok(!/\.gate-points/.test(css) && !/\.gate-legal/.test(css) && !/\.search-hit\.is-cursor/.test(css));
+    // The password change adopts its new token through setToken directly.
+    assert.ok(/if \(result\.token\) \{\s*setToken\(result\.token\);/.test(readFrontend('realestate.js')));
+  });
+
+  section('Append-only tables — the application never deletes from them (migrations/107, 112)');
 
   test('no application code calls .delete() on an append-only table, so revoking DELETE and TRUNCATE cannot break the app', () => {
     const { APPEND_ONLY_TABLES, IMMUTABLE_TABLES } = require('../config/appendOnlyTables');
@@ -11111,23 +11177,47 @@ async function runPaymentStressTests() {
     walk(srcPath('.'));
     walk(path.join(__dirname, '..', '..', 'scripts'));
     const offenders = [];
+    const dynamic = [];
     for (const file of files) {
       const text = nodeFs.readFileSync(file, 'utf8');
+      const rel = path.relative(path.join(__dirname, '..', '..'), file);
       for (const m of text.matchAll(/\.from\('([a-z_0-9]+)'\)\s*\.(delete|truncate)\(/g)) {
-        if (protectedTables.has(m[1])) offenders.push(`${path.relative(path.join(__dirname, '..', '..'), file)} deletes from ${m[1]}`);
+        if (protectedTables.has(m[1])) offenders.push(`${rel} deletes from ${m[1]}`);
+      }
+      // A table name held in a variable would slip past the pattern above, so none is allowed to be deleted from.
+      for (const m of text.matchAll(/\.from\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\)[^;]{0,200}?\.(delete|truncate)\(/g)) {
+        dynamic.push(`${rel}: ${m[0].slice(0, 60)}`);
       }
     }
-    assert.deepStrictEqual(offenders, [], 'these would start failing once migration 107 is applied');
+    assert.deepStrictEqual(offenders, [], 'these would start failing once migrations 107 and 112 are applied');
+    assert.deepStrictEqual(dynamic, [], 'a delete through a table-name variable cannot be checked against the append-only list');
     assert.ok(files.length > 40, 'the scan really read the source tree');
   });
 
-  test('the append-only list is the one the migration and the guard share, and it names exactly the five tables', () => {
-    const { APPEND_ONLY_TABLES, IMMUTABLE_TABLES } = require('../config/appendOnlyTables');
-    assert.deepStrictEqual([...APPEND_ONLY_TABLES].sort(), ['re_action_outcomes', 're_audit_log', 're_decision_ledger', 're_forecast_snapshots', 're_payments']);
+  test('the append-only list is the one the migrations and the guard share: five tables from 107, fifteen from 112, twenty in all', () => {
+    const { APPEND_ONLY_TABLES, APPEND_ONLY_BY_MIGRATION, IMMUTABLE_TABLES } = require('../config/appendOnlyTables');
+    assert.deepStrictEqual([...APPEND_ONLY_BY_MIGRATION['107_append_only_privileges.sql']].sort(),
+      ['re_action_outcomes', 're_audit_log', 're_decision_ledger', 're_forecast_snapshots', 're_payments']);
+    assert.strictEqual(APPEND_ONLY_BY_MIGRATION['112_append_only_extended.sql'].length, 15);
+    assert.strictEqual(APPEND_ONLY_TABLES.length, 20);
+    assert.strictEqual(new Set(APPEND_ONLY_TABLES).size, 20, 'no table is in two migrations');
+    assert.ok(!APPEND_ONLY_TABLES.includes('re_portal_notifications'), 're_portal_notifications is deliberately deletable');
     assert.deepStrictEqual(IMMUTABLE_TABLES, ['re_payment_stress_snapshots']);
-    const sql = nodeFs.readFileSync(path.join(__dirname, '..', '..', 'migrations', '107_append_only_privileges.sql'), 'utf8');
-    assert.ok(/revoke delete, truncate on public\.%I from service_role, anon, authenticated, PUBLIC/.test(sql));
-    assert.ok(!/revoke[^;]*\bupdate\b[^;]*from service_role/i.test(sql.replace(/--[^\n]*/g, '').replace(/'UPDATE'/g, '')), 'UPDATE is never revoked on the five');
+    for (const [file, list] of Object.entries(APPEND_ONLY_BY_MIGRATION)) {
+      const sql = nodeFs.readFileSync(path.join(__dirname, '..', '..', 'migrations', file), 'utf8');
+      assert.ok(/revoke delete, truncate on public\.%I from service_role, anon, authenticated, PUBLIC/.test(sql), `${file} revokes delete and truncate`);
+      assert.ok(!/revoke[^;]*\bupdate\b[^;]*from service_role/i.test(sql.replace(/--[^\n]*/g, '').replace(/'UPDATE'/g, '')), `${file} never revokes UPDATE`);
+      const named = [...(/append_only text\[\] := array\[([^\]]*)\]/.exec(sql) || [, ''])[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
+      assert.deepStrictEqual([...named].sort(), [...list].sort(), `${file}'s own list is the config's`);
+    }
+  });
+
+  test('POST /settings/team converts through one database function — no per-table loop and no list of tables in Node (migration 111)', () => {
+    const route = nodeFs.readFileSync(srcPath('routes/settings.js'), 'utf8');
+    assert.ok(/rpc\('re_convert_solo_to_team'/.test(route), 'the route calls the function');
+    assert.ok(!/ORG_SCOPED_TABLES/.test(route), 'the hand-written table list is gone');
+    assert.ok(!/update\(\{ organization_id: team\.id \}\)/.test(route), 'no per-table organization_id update remains');
+    assert.ok(/TEAM_ALREADY_EXISTS/.test(route) && /migration 111/.test(route), 'the refusal and the not-yet-applied case are handled');
   });
 
   // ═══ the remaining surfaces: one rating, everywhere ═════════════════════
