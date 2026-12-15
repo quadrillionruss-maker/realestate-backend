@@ -25,6 +25,8 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const { escapeHtml } = require('../utils/escapeHtml');
 const { decrypt } = require('../utils/credentials');
 const featureUsage = require('./featureUsageService');
+const policy = require('./whatsappPolicy');
+const automation = require('./whatsappAutomationService');
 
 const RESEND_URL = 'https://api.resend.com/emails';
 const TERMII_URL = 'https://api.ng.termii.com/api/sms/send';
@@ -87,16 +89,22 @@ async function resolveTermiiCredentials(orgId) {
   return { apiKey: env.termii.apiKey || null, senderId: env.termii.senderId || null, error: null };
 }
 
-// Same shape a third time for WhatsApp (Meta Cloud API) — built in SECTION 5
-// to support referral-completion notifications, reused unmodified by SECTION
-// 9's agents for their own outbound sends. Unlike Resend/Termii there is no
-// platform-wide fallback account: a WhatsApp Business number is tied to one
-// registered business by Meta, so a workspace with nothing configured here
-// simply has no WhatsApp send capability yet (env.whatsapp.* below covers
-// only the platform's OWN business account, for a deployment run by the same
-// company for a single workspace — the common case for most tenants is still
-// "configure your own"). Same non-throwing decrypt-failure handling as the
-// other two, for the same reason.
+// WhatsApp (Meta Cloud API) — the third provider, and the one with NO
+// platform-wide fallback, by decision. Every developer connects their OWN
+// WhatsApp Business number (Settings → WhatsApp): a number is tied to one
+// registered business by Meta, and a message that leaves from a number the
+// buyer has never heard of, on behalf of a developer who never agreed to it, is
+// not a feature. A workspace with no connection of its own sends NOTHING over
+// WhatsApp and says so ("not connected") — it never borrows credentials from
+// the environment. (The WHATSAPP_TOKEN / WHATSAPP_PHONE_NUMBER_ID variables that
+// used to be that fallback no longer exist; src/test/logic.test.js carries a
+// mutation test that fails if one comes back.)
+//
+// "Connected" means BOTH the encrypted token and the phone number id are on
+// this workspace's own row. Read from the database on every call and never
+// cached, so removing the token stops the very next send, queued or scheduled
+// ones included. A token that cannot be decrypted is an error, not a fall-back
+// to anything — and, like a refusal from Meta, it switches automation off.
 async function resolveWhatsAppCredentials(orgId) {
   const { data } = await supabaseAdmin
     .from('re_org_settings')
@@ -104,23 +112,15 @@ async function resolveWhatsAppCredentials(orgId) {
     .eq('organization_id', orgId)
     .maybeSingle();
 
-  if (data?.whatsapp_token_encrypted) {
-    try {
-      return {
-        token: decrypt(data.whatsapp_token_encrypted),
-        phoneNumberId: data.whatsapp_phone_number_id || env.whatsapp.phoneNumberId,
-        error: null,
-      };
-    } catch (err) {
-      console.error('[notify] could not decrypt org WhatsApp token:', err.message);
-      return { token: null, phoneNumberId: null, error: "This workspace's WhatsApp token could not be read." };
-    }
+  if (!data?.whatsapp_token_encrypted || !data?.whatsapp_phone_number_id) {
+    return { token: null, phoneNumberId: null, error: null };
   }
-  return {
-    token: env.whatsapp.token || null,
-    phoneNumberId: env.whatsapp.phoneNumberId || null,
-    error: null,
-  };
+  try {
+    return { token: decrypt(data.whatsapp_token_encrypted), phoneNumberId: data.whatsapp_phone_number_id, error: null };
+  } catch (err) {
+    console.error('[notify] could not decrypt org WhatsApp token:', err.message);
+    return { token: null, phoneNumberId: null, error: "This workspace's WhatsApp token could not be read." };
+  }
 }
 
 // AUDIT FIX (Security #1) — every App Secret this deployment knows about:
@@ -183,21 +183,31 @@ async function verifyWhatsAppWebhookSignature(rawBody, signatureHeader) {
 }
 
 // ── Phone numbers ──────────────────────────────────────────────────────────
-// Nigerian numbers are written locally as 0803… and internationally as
-// 234803…. Termii wants the second form. Anything already in international
-// form, with or without a +, is left alone.
+// The rules live in ONE module, src/utils/phone.js (frontend/phone.js), shared
+// with the browser, the import wizard and the duplicate check. This used to be a
+// normaliser of its own that returned whatever digits it was given — a 12-digit
+// typo went to Termii as a "number". Now a number that is not valid is null here,
+// so nothing below ever sends to it.
+//
+// Nigerian numbers go out as 234 + 10 digits (what Termii wants); a plausible
+// number from another country, written with a + or 00, goes out as its country
+// code and number. Everything else is refused.
+const phoneRules = require('../utils/phone');
+
+// Digits a message may go to: 234 + 10 for a Nigerian number, country code +
+// number for a plausible international one, null for anything else.
 function normalizeNigerianPhone(raw) {
-  let digits = String(raw || '').replace(/[^\d+]/g, '').replace(/^\+/, '');
-  if (!digits) return null;
-  // "00" is the international dialing prefix used in place of "+" —
-  // 00234803… is the same number as +234803…. Left unstripped this fell into
-  // the "leading 0 = local trunk prefix" branch below and mangled it.
-  if (digits.startsWith('00') && digits.length > 2) digits = digits.slice(2);
-  if (digits.startsWith('234')) return digits;
-  if (digits.startsWith('0')) return `234${digits.slice(1)}`;
-  // 10 digits with no leading zero is the local form with the zero dropped.
-  if (digits.length === 10) return `234${digits}`;
-  return digits;
+  return phoneRules.toWhatsAppDigits(raw);
+}
+
+// The recipient for a send, or why there is none. A blank number is "nobody to
+// send to" (never logged, as before); a number that is not valid is logged as
+// skipped so the activity log can say why nothing arrived.
+function resolveRecipient(to) {
+  const parsed = phoneRules.parsePhone(to);
+  if (parsed.valid) return { recipient: parsed.digits };
+  if (parsed.kind === 'empty') return { recipient: null, reason: 'no recipient', log: false };
+  return { recipient: null, reason: `invalid phone number: ${parsed.reason}`, log: true };
 }
 
 async function record(entry) {
@@ -359,7 +369,7 @@ async function sendTestEmail({ apiKey, from, to }) {
 
 // ── SMS ────────────────────────────────────────────────────────────────────
 async function sendSms({ orgId, to, body, template = null, relatedType = null, relatedId = null }) {
-  const recipient = normalizeNigerianPhone(to);
+  const { recipient, reason: skipReason, log: logSkip } = resolveRecipient(to);
   const base = {
     organization_id: orgId,
     channel: 'sms',
@@ -371,7 +381,10 @@ async function sendSms({ orgId, to, body, template = null, relatedType = null, r
     provider: 'termii',
   };
 
-  if (!recipient) return { status: 'skipped', reason: 'no recipient' };
+  if (!recipient) {
+    if (logSkip) await record({ ...base, status: 'skipped', error: skipReason });
+    return { status: 'skipped', reason: skipReason };
+  }
 
   const { apiKey, senderId, error } = await resolveTermiiCredentials(orgId);
 
@@ -430,8 +443,9 @@ async function sendSms({ orgId, to, body, template = null, relatedType = null, r
 // address), using the CANDIDATE key and sender id, not whatever is saved.
 async function sendTestSms({ apiKey, senderId, to }) {
   if (!apiKey || !senderId) return { valid: false, reason: 'Both an API key and a sender ID are required.' };
-  const recipient = normalizeNigerianPhone(to);
-  if (!recipient) return { valid: false, reason: 'Enter a valid Nigerian phone number to test.' };
+  const parsedTo = phoneRules.parsePhone(to);
+  const recipient = parsedTo.digits;
+  if (!recipient) return { valid: false, reason: `Enter a valid phone number to test. ${parsedTo.message || ''}`.trim() };
 
   let response;
   try {
@@ -465,54 +479,72 @@ async function sendTestSms({ apiKey, senderId, to }) {
 }
 
 // ── WhatsApp (Meta Cloud API) ────────────────────────────────────────────
-// Free-form text only — WhatsApp's 24-hour customer-service window rule
-// applies the same way it would to any business sending outside an approved
-// template, which this product does not attempt to route around. Every
-// call site here only ever fires in response to the buyer's own recent
-// activity (a referral they generated, a reply they sent — SECTION 9), which
-// is exactly the case that window is meant to allow.
-async function sendWhatsApp({ orgId, to, body, template = null, relatedType = null, relatedId = null }) {
-  const recipient = normalizeNigerianPhone(to);
-  const base = {
-    organization_id: orgId,
-    channel: 'whatsapp',
-    recipient: recipient || String(to || ''),
-    body: String(body || ''),
-    template,
-    related_type: relatedType,
-    related_id: relatedId,
-    provider: 'whatsapp_cloud_api',
-  };
+// Free-form text only, except the connection test — WhatsApp's 24-hour
+// customer-service-window rule applies to any business sending outside an
+// approved template, and this product does not route around it (see "Parked":
+// automated reminders to a buyer who has not written in the last 24 hours are
+// refused by Meta, and there is no template support yet).
+//
+// EVERY WhatsApp message leaves through prepareWhatsAppSend + deliverWhatsApp
+// below, so the connection check, the automation switch, the buyer's consent and
+// the phone-number check cannot be skipped by a call site. A caller states WHO
+// started the send:
+//   initiator: 'automated'   (the default — a caller that says nothing is gated)
+//              'buyer_reply' the bot answering a message the buyer sent
+//              'compliance'  the confirmation of a STOP / START
+//              'staff'       a person chose to send this one
+// and, for anything that is about one buyer, customerId. The rules are
+// whatsappPolicy.decideSend; an automated send with no customerId is refused,
+// because consent cannot be checked for nobody.
 
-  if (!recipient) return { status: 'skipped', reason: 'no recipient' };
+// Returns { result } when the send must not happen (and has been logged), or
+// { recipient, creds, entry } when it may go.
+async function prepareWhatsAppSend({ orgId, to, initiator, customerId, base }) {
+  const { recipient, reason: skipReason, log: logSkip } = resolveRecipient(to);
+  const entry = { ...base, recipient: recipient || String(to || '') };
 
-  const { token, phoneNumberId, error } = await resolveWhatsAppCredentials(orgId);
-
-  if (error) {
-    await record({ ...base, status: 'failed', error });
-    return { status: 'failed', reason: error };
+  if (!recipient) {
+    if (logSkip) await record({ ...entry, status: 'skipped', error: skipReason });
+    return { result: { status: 'skipped', reason: skipReason } };
   }
 
-  if (!token || !phoneNumberId) {
-    await record({ ...base, status: 'skipped', error: 'WhatsApp is not configured for this workspace' });
-    return { status: 'skipped', reason: 'whatsapp not configured' };
+  const creds = await resolveWhatsAppCredentials(orgId);
+  if (creds.error) {
+    await record({ ...entry, status: 'failed', error: creds.error });
+    await automation.handleCredentialsError(orgId, creds.error);
+    return { result: { status: 'failed', reason: creds.error } };
   }
 
+  const kind = policy.normaliseInitiator(initiator);
+  const connected = Boolean(creds.token && creds.phoneNumberId);
+  const workspace = { connected, automationEnabled: false };
+  let customer = null;
+  if (connected && (kind === 'automated' || kind === 'buyer_reply')) {
+    workspace.automationEnabled = await automation.automationEnabled(orgId);
+    if (workspace.automationEnabled && customerId) customer = await automation.loadBuyerConsent(orgId, customerId);
+  }
+
+  const decision = policy.decideSend({ initiator: kind, workspace, customer });
+  if (!decision.allowed) {
+    const reason = policy.reasonText(decision.reason);
+    await record({ ...entry, status: 'skipped', error: reason });
+    return { result: { status: 'skipped', reason, code: decision.reason } };
+  }
+  return { recipient, creds, entry };
+}
+
+// One POST to the Cloud API, and the log row for whatever came of it. `message`
+// is the type-specific part of the body ({type:'text',text:{…}} and so on).
+// Never resends: a request that timed out may still have been accepted by Meta,
+// so a blind second attempt could message the buyer twice.
+async function deliverWhatsApp({ orgId, recipient, creds, entry, message }) {
   try {
     const response = await fetchWithTimeout(
-      `${WHATSAPP_API_BASE}/${phoneNumberId}/messages`,
+      `${WHATSAPP_API_BASE}/${creds.phoneNumberId}/messages`,
       {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp',
-          to: recipient,
-          type: 'text',
-          text: { body: String(body || '') },
-        }),
+        headers: { Authorization: `Bearer ${creds.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messaging_product: 'whatsapp', to: recipient, ...message }),
       },
       SEND_TIMEOUT_MS,
       'WhatsApp'
@@ -520,18 +552,40 @@ async function sendWhatsApp({ orgId, to, body, template = null, relatedType = nu
 
     const json = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const message = json?.error?.message || `WhatsApp returned ${response.status}`;
-      await record({ ...base, status: 'failed', error: message });
-      return { status: 'failed', reason: message };
+      const text = json?.error?.message || `WhatsApp returned ${response.status}`;
+      await record({ ...entry, status: 'failed', error: text });
+      // Meta refusing OUR credentials ends automatic sending for this workspace.
+      if (policy.isCredentialsError(response.status, json?.error)) {
+        await automation.handleCredentialsError(orgId, text);
+      }
+      return { status: 'failed', reason: text, errorCode: json?.error?.code ?? null };
     }
 
-    await record({ ...base, status: 'sent', provider_id: json?.messages?.[0]?.id || null });
+    await record({ ...entry, status: 'sent', provider_id: json?.messages?.[0]?.id || null });
     featureUsage.track(orgId, 'whatsapp_sent');
     return { status: 'sent', id: json?.messages?.[0]?.id || null };
   } catch (err) {
-    await record({ ...base, status: 'failed', error: err.message });
+    await record({ ...entry, status: 'failed', error: err.message });
     return { status: 'failed', reason: err.message };
   }
+}
+
+async function sendWhatsApp({ orgId, to, body, template = null, relatedType = null, relatedId = null, initiator = 'automated', customerId = null }) {
+  const base = {
+    organization_id: orgId,
+    channel: 'whatsapp',
+    body: String(body || ''),
+    template,
+    related_type: relatedType,
+    related_id: relatedId,
+    provider: 'whatsapp_cloud_api',
+  };
+  const prepared = await prepareWhatsAppSend({ orgId, to, initiator, customerId, base });
+  if (prepared.result) return prepared.result;
+  return deliverWhatsApp({
+    orgId, recipient: prepared.recipient, creds: prepared.creds, entry: prepared.entry,
+    message: { type: 'text', text: { body: String(body || '') } },
+  });
 }
 
 // A document message (Meta Cloud API's own message type) rather than a text
@@ -540,62 +594,61 @@ async function sendWhatsApp({ orgId, to, body, template = null, relatedType = nu
 // contact. `mediaUrl` has to be fetchable by Meta's servers at send time,
 // which a short-lived Supabase Storage signed URL already is — no separate
 // media-upload step needed for something sent once.
-async function sendWhatsAppDocument({ orgId, to, mediaUrl, filename, caption = null, template = null, relatedType = null, relatedId = null }) {
-  const recipient = normalizeNigerianPhone(to);
+async function sendWhatsAppDocument({ orgId, to, mediaUrl, filename, caption = null, template = null, relatedType = null, relatedId = null, initiator = 'automated', customerId = null }) {
   const base = {
     organization_id: orgId,
     channel: 'whatsapp',
-    recipient: recipient || String(to || ''),
     body: caption || filename || 'document',
     template,
     related_type: relatedType,
     related_id: relatedId,
     provider: 'whatsapp_cloud_api',
   };
+  const prepared = await prepareWhatsAppSend({ orgId, to, initiator, customerId, base });
+  if (prepared.result) return prepared.result;
+  return deliverWhatsApp({
+    orgId, recipient: prepared.recipient, creds: prepared.creds, entry: prepared.entry,
+    message: { type: 'document', document: { link: mediaUrl, filename: filename || 'document.pdf', caption: caption || undefined } },
+  });
+}
 
-  if (!recipient) return { status: 'skipped', reason: 'no recipient' };
-
-  const { token, phoneNumberId, error } = await resolveWhatsAppCredentials(orgId);
-  if (error) {
-    await record({ ...base, status: 'failed', error });
-    return { status: 'failed', reason: error };
+// The connection test: one real message, to a number the person types, over the
+// workspace's own credentials. Tries Meta's pre-approved "hello_world" template
+// first (it is the one message a business can send to someone who has never
+// written to it, which is what a test to a staff phone is), and falls back to
+// plain text if the template is not there (132001), which succeeds when that
+// phone has messaged the business number in the last 24 hours. Sent as 'staff':
+// it is a person pressing a button, and it works before automation is on —
+// proving the connection is what lets automation be switched on at all.
+// A refusal of the credentials here is reported AND handled like any other
+// (automation, if on, goes off).
+async function sendTestWhatsApp({ orgId, to }) {
+  const parsed = phoneRules.parsePhone(to);
+  if (!parsed.valid) {
+    return { valid: false, reason: parsed.kind === 'empty'
+      ? 'Enter the phone number to send the test message to.'
+      : `That phone number cannot be used: ${parsed.message}` };
   }
-  if (!token || !phoneNumberId) {
-    await record({ ...base, status: 'skipped', error: 'WhatsApp is not configured for this workspace' });
-    return { status: 'skipped', reason: 'whatsapp not configured' };
+  const base = {
+    organization_id: orgId, channel: 'whatsapp', body: 'WhatsApp connection test', template: 'connection_test',
+    related_type: null, related_id: null, provider: 'whatsapp_cloud_api',
+  };
+  const prepared = await prepareWhatsAppSend({ orgId, to, initiator: 'staff', customerId: null, base });
+  if (prepared.result) {
+    return { valid: false, reason: prepared.result.code === 'whatsapp_not_connected'
+      ? 'WhatsApp is not connected. Save the phone number ID and access token first.'
+      : prepared.result.reason };
   }
+  const attempt = (message) => deliverWhatsApp({
+    orgId, recipient: prepared.recipient, creds: prepared.creds, entry: prepared.entry, message });
 
-  try {
-    const response = await fetchWithTimeout(
-      `${WHATSAPP_API_BASE}/${phoneNumberId}/messages`,
-      {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp',
-          to: recipient,
-          type: 'document',
-          document: { link: mediaUrl, filename: filename || 'document.pdf', caption: caption || undefined },
-        }),
-      },
-      SEND_TIMEOUT_MS,
-      'WhatsApp'
-    );
-
-    const json = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const message = json?.error?.message || `WhatsApp returned ${response.status}`;
-      await record({ ...base, status: 'failed', error: message });
-      return { status: 'failed', reason: message };
-    }
-
-    await record({ ...base, status: 'sent', provider_id: json?.messages?.[0]?.id || null });
-    featureUsage.track(orgId, 'whatsapp_sent');
-    return { status: 'sent', id: json?.messages?.[0]?.id || null };
-  } catch (err) {
-    await record({ ...base, status: 'failed', error: err.message });
-    return { status: 'failed', reason: err.message };
+  let result = await attempt({ type: 'template', template: { name: 'hello_world', language: { code: 'en_US' } } });
+  if (result.status !== 'sent' && result.errorCode === 132001) {
+    result = await attempt({ type: 'text', text: { body: 'Archta: this is a test message. Your WhatsApp connection is working.' } });
   }
+  return result.status === 'sent'
+    ? { valid: true }
+    : { valid: false, reason: result.reason || 'WhatsApp did not accept the test message.' };
 }
 
 // ── Presentation ───────────────────────────────────────────────────────────
@@ -699,6 +752,7 @@ module.exports = {
   sendSms,
   sendWhatsApp,
   sendWhatsAppDocument,
+  sendTestWhatsApp,
   sendTestEmail,
   sendTestSms,
   resolveResendCredentials,

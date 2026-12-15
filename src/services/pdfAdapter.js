@@ -27,6 +27,13 @@
 // `puppeteer` therefore lives in devDependencies (package.json) — the Render
 // build (`npm ci --omit=dev`) never installs it, and never attempts the
 // Chromium download that engine was going to throw away unused.
+//
+// ── ONE SHARED BROWSER, NOT ONE PER DOCUMENT ───────────────────────────────
+// renderHtmlToPdf() renders on a lazily started, shared browser with a cap on
+// concurrent pages (PdfRenderPool below). PDF_MAX_CONCURRENT, PDF_QUEUE_TIMEOUT_MS,
+// PDF_RENDER_TIMEOUT_MS, PDF_IDLE_MS and PDF_MAX_RENDERS_PER_BROWSER tune it
+// (config/env.js); PDF_POOL=false turns it off and every render launches its own
+// browser again, which is the instant rollback.
 
 const env = require('../config/env');
 
@@ -94,8 +101,17 @@ async function launchFullBrowser() {
   return puppeteer.launch({ headless: true, args });
 }
 
-async function renderOnePage(browser, html) {
+async function launchBrowser() {
+  return resolveEngine() === 'core' ? launchCoreBrowser() : launchFullBrowser();
+}
+
+// `hooks.onPage` hands the page back to the caller as soon as it exists, so a
+// render that is abandoned mid-flight (timeout) can still be closed from
+// outside. The finally below is the guarantee: whichever way this settles,
+// the page is closed.
+async function renderOnePage(browser, html, hooks = {}) {
   const page = await browser.newPage();
+  if (hooks.onPage) hooks.onPage(page);
   try {
     await page.setContent(html, { waitUntil: 'networkidle0' });
     return await page.pdf({
@@ -105,19 +121,320 @@ async function renderOnePage(browser, html) {
     });
   } finally {
     await page.close().catch(() => {});
+    if (hooks.onClosed) hooks.onClosed(page);
   }
 }
 
-// AUDIT FIX (P4) — `pool` is optional and this default (single-shot) path is
-// unchanged: launch a browser, render one PDF, close the browser. Correct
-// and simple for every call site that renders exactly one document — every
-// caller except routes/documents.js's own bulk-generate endpoint.
+// Close a browser without ever hanging on it: a wedged Chromium can ignore
+// close() forever, so after a grace period the process is killed outright.
+async function closeBrowser(browser, graceMs = 5000) {
+  let timer;
+  const killed = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      try { browser.process?.()?.kill('SIGKILL'); } catch { /* already gone */ }
+      resolve();
+    }, graceMs);
+    if (timer.unref) timer.unref();
+  });
+  try {
+    await Promise.race([Promise.resolve().then(() => browser.close()).catch(() => {}), killed]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Errors that mean "the browser died under this render", as opposed to "this
+// document failed to render". Only the first kind is worth retrying on a
+// fresh browser; the second would fail the same way again.
+const CRASH_PATTERN = /Target closed|Session closed|Connection closed|has disconnected|Browser closed|Browser has been closed|Protocol error \([^)]*\): .*closed/i;
+
+function isConnected(browser) {
+  if (typeof browser.connected === 'boolean') return browser.connected;
+  if (typeof browser.isConnected === 'function') return browser.isConnected();
+  return true;
+}
+
+function looksLikeBrowserCrash(err, handle) {
+  if (handle.dead || !isConnected(handle.browser)) return true;
+  return CRASH_PATTERN.test(String(err && err.message));
+}
+
+function codedError(message, code) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+// ── The pool ───────────────────────────────────────────────────────────────
+// ONE shared Chromium for many renders, with a cap on how many pages render
+// against it at once. A page in a running browser is cheap; a browser process
+// per document is not, and used to be what every receipt, statement and letter
+// paid. The pool is also the only place that knows what to do when Chromium
+// misbehaves, so no caller has to:
+//
+//   • slots      at most `maxConcurrent` renders at once; the rest queue
+//   • queueing   a render waits at most `queueTimeoutMs` for a slot
+//   • stuck      a render holds a slot at most `renderTimeoutMs`
+//   • crash      a render killed by a dead browser is retried ONCE on a fresh one
+//   • idle       the browser closes after `idleMs` with nothing to do
+//   • recycle    the browser is replaced after `maxRendersPerBrowser` renders
+//   • no start   if the shared browser cannot launch, fall back to the old
+//                one-browser-per-PDF path (when `fallback` is on)
+//
+// Every failure rejects the render with an ordinary Error, exactly like a PDF
+// failure always did, so callers that already tolerate a failed PDF (a recorded
+// payment is never lost over a receipt) need no change.
+//
+// A pool instance owns one browser at a time. The module-level default pool is
+// what renderHtmlToPdf() uses; createPdfPool() makes a separate, scoped one for
+// a caller that wants its own browser for its own lifetime (bulk-generate).
+class PdfRenderPool {
+  constructor(opts = {}) {
+    const cfg = env.pdf;
+    this.maxConcurrent = opts.maxConcurrent ?? cfg.maxConcurrent;
+    this.queueTimeoutMs = opts.queueTimeoutMs ?? cfg.queueTimeoutMs;
+    this.renderTimeoutMs = opts.renderTimeoutMs ?? cfg.renderTimeoutMs;
+    // 0 = never close on idle (a scoped pool is closed by its owner).
+    this.idleMs = opts.idleMs ?? cfg.idleMs;
+    this.maxRendersPerBrowser = opts.maxRendersPerBrowser ?? cfg.maxRendersPerBrowser;
+    this._launch = opts.launch || launchBrowser;
+    // Launch-per-PDF fallback. `false` disables it.
+    this._fallbackLaunch = opts.fallback === false ? null : (opts.fallbackLaunch || opts.launch || launchBrowser);
+
+    this._handle = null;      // the current browser: { browser, inflight, renders, retired, dead }
+    this._launching = null;   // in-flight launch, shared by everyone who needs a browser
+    this._active = 0;
+    this._queue = [];
+    this._idleTimer = null;
+    this.stats = {
+      launches: 0, renders: 0, crashes: 0, retries: 0, fallbacks: 0,
+      queueTimeouts: 0, renderTimeouts: 0, idleCloses: 0, recycles: 0, pagesOpen: 0,
+    };
+  }
+
+  async _getHandle() {
+    if (this._handle && !this._handle.retired && !this._handle.dead) return this._handle;
+    if (!this._launching) {
+      this._launching = (async () => {
+        const browser = await this._launch();
+        const handle = { browser, inflight: 0, renders: 0, retired: false, dead: false, closing: false };
+        this.stats.launches += 1;
+        if (typeof browser.on === 'function') {
+          browser.on('disconnected', () => {
+            handle.dead = true;
+            if (this._handle === handle) this._handle = null;
+          });
+        }
+        this._handle = handle;
+        return handle;
+      })().finally(() => { this._launching = null; });
+    }
+    return this._launching;
+  }
+
+  // Stop handing this browser new work; it is closed once what it has in
+  // flight is done (or at once, if nothing is).
+  _retire(handle) {
+    handle.retired = true;
+    if (this._handle === handle) this._handle = null;
+    this._closeIfDrained(handle);
+  }
+
+  _closeIfDrained(handle) {
+    if (handle.retired && handle.inflight === 0 && !handle.closing) {
+      handle.closing = true;
+      closeBrowser(handle.browser).catch(() => {});
+    }
+  }
+
+  _cancelIdle() {
+    if (this._idleTimer) { clearTimeout(this._idleTimer); this._idleTimer = null; }
+  }
+
+  _scheduleIdle() {
+    if (!(this.idleMs > 0) || !this._handle) return;
+    this._cancelIdle();
+    this._idleTimer = setTimeout(() => {
+      this._idleTimer = null;
+      if (this._active === 0 && this._queue.length === 0 && this._handle) {
+        this.stats.idleCloses += 1;
+        this._retire(this._handle);
+      }
+    }, this.idleMs);
+    // An idle timer must never be the reason the process stays alive.
+    if (this._idleTimer.unref) this._idleTimer.unref();
+  }
+
+  _acquire() {
+    this._cancelIdle();
+    if (this._active < this.maxConcurrent) {
+      this._active += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const entry = { resolve, reject, timer: null };
+      entry.timer = setTimeout(() => {
+        const i = this._queue.indexOf(entry);
+        if (i !== -1) this._queue.splice(i, 1);
+        this.stats.queueTimeouts += 1;
+        reject(codedError(
+          `PDF render timed out waiting for a free renderer (${this.queueTimeoutMs}ms)`, 'PDF_QUEUE_TIMEOUT'
+        ));
+      }, this.queueTimeoutMs);
+      this._queue.push(entry);
+    });
+  }
+
+  _release() {
+    const next = this._queue.shift();
+    if (next) {
+      // Hand the slot straight over: _active does not change, so nobody can
+      // slip in between the release and the waiter waking.
+      clearTimeout(next.timer);
+      next.resolve();
+      return;
+    }
+    this._active -= 1;
+    if (this._active === 0) this._scheduleIdle();
+  }
+
+  // One attempt on one browser, bounded by renderTimeoutMs, page always closed.
+  async _renderOn(handle, html) {
+    handle.inflight += 1;
+    handle.renders += 1;
+    this.stats.renders += 1;
+    let page = null;
+    let timer;
+    // pagesOpen is bookkeeping for leak checks; counted once per page however
+    // the render ends (a render abandoned on timeout may settle much later,
+    // or never, once its browser is killed).
+    let counted = false;
+    const markClosed = () => { if (counted) { counted = false; this.stats.pagesOpen -= 1; } };
+    const work = renderOnePage(handle.browser, html, {
+      onPage: (p) => { page = p; counted = true; this.stats.pagesOpen += 1; },
+      onClosed: markClosed,
+    });
+    try {
+      return await Promise.race([
+        work,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(codedError(`PDF render timed out after ${this.renderTimeoutMs}ms`, 'PDF_RENDER_TIMEOUT'));
+          }, this.renderTimeoutMs);
+        }),
+      ]);
+    } catch (err) {
+      if (err && err.code === 'PDF_RENDER_TIMEOUT') {
+        this.stats.renderTimeouts += 1;
+        // The render is abandoned, not finished: close its page so Chromium
+        // stops working on it (renderOnePage's own finally then settles), and
+        // stop trusting this browser for new work — a render that never ends
+        // is a sign it is wedged.
+        work.catch(() => {});
+        if (page) page.close().catch(() => {}).then(markClosed);
+        this._retire(handle);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      handle.inflight -= 1;
+      if (this.maxRendersPerBrowser > 0 && handle.renders >= this.maxRendersPerBrowser && !handle.retired) {
+        this.stats.recycles += 1;
+        this._retire(handle);
+      }
+      this._closeIfDrained(handle);
+    }
+  }
+
+  // The old launch-per-PDF path: its own browser, closed whatever happens.
+  async _renderFallback(html, cause) {
+    if (!this._fallbackLaunch) throw cause;
+    this.stats.fallbacks += 1;
+    console.warn('[pdf] shared browser unavailable, rendering on a one-off browser:', cause && cause.message);
+    const browser = await this._fallbackLaunch();
+    try {
+      return await renderOnePage(browser, html);
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  }
+
+  async _renderGuarded(html) {
+    let handle;
+    try {
+      handle = await this._getHandle();
+    } catch (launchErr) {
+      return this._renderFallback(html, launchErr);
+    }
+    try {
+      return await this._renderOn(handle, html);
+    } catch (err) {
+      // A timed-out render is not retried: it would most likely stick again
+      // and hold a slot for a second full timeout.
+      if (err && err.code === 'PDF_RENDER_TIMEOUT') throw err;
+      if (!looksLikeBrowserCrash(err, handle)) throw err;
+      this.stats.crashes += 1;
+      this.stats.retries += 1;
+      this._retire(handle);
+      let fresh;
+      try {
+        fresh = await this._getHandle();
+      } catch (launchErr) {
+        return this._renderFallback(html, launchErr);
+      }
+      // A second failure propagates: one retry, not a loop. If that browser
+      // died as well it is retired here too, or it would sit unclosed.
+      try {
+        return await this._renderOn(fresh, html);
+      } catch (err2) {
+        if (err2 && err2.code !== 'PDF_RENDER_TIMEOUT' && looksLikeBrowserCrash(err2, fresh)) this._retire(fresh);
+        throw err2;
+      }
+    }
+  }
+
+  async render(html) {
+    await this._acquire();
+    try {
+      return await this._renderGuarded(html);
+    } finally {
+      this._release();
+    }
+  }
+
+  // Closes the browser this pool launched, if any. Never launched at all if
+  // render() was never called, so an empty batch opens no browser. Safe to call
+  // more than once; a render after close() simply launches a new browser.
+  async close() {
+    this._cancelIdle();
+    if (this._launching) await this._launching.catch(() => {});
+    const handle = this._handle;
+    if (!handle) return;
+    this._handle = null;
+    handle.retired = true;
+    handle.closing = true;
+    await closeBrowser(handle.browser);
+  }
+}
+
+// The default pool: created on first use, so a process that never renders a
+// PDF never starts a browser, and one that renders only occasionally holds
+// none for longer than idleMs.
+let defaultPool = null;
+function getDefaultPool() {
+  if (!defaultPool) defaultPool = new PdfRenderPool();
+  return defaultPool;
+}
+
+// `pool` is optional. With one, the render runs on that pool (the bulk
+// endpoint's own scoped pool). Without, it runs on the shared default pool —
+// or, when PDF_POOL=false, on a browser launched for this one document, which
+// is how every render worked before pooling.
 async function renderHtmlToPdf(html, { pool } = {}) {
   if (pool) return pool.render(html);
+  if (env.pdf.pooled) return getDefaultPool().render(html);
 
-  const engine = resolveEngine();
-  const browser = engine === 'core' ? await launchCoreBrowser() : await launchFullBrowser();
-
+  const browser = await launchBrowser();
   try {
     return await renderOnePage(browser, html);
   } finally {
@@ -127,74 +444,23 @@ async function renderHtmlToPdf(html, { pool } = {}) {
   }
 }
 
-// AUDIT FIX (P4) — a pool of ONE reused Chromium process for a whole batch
-// of renders, instead of the plain renderHtmlToPdf() path's one process per
-// document. routes/documents.js's /bulk-generate used to be sequential for
-// exactly this reason (its own comment said so): launching a fresh browser
-// PROCESS per document and running several of those at once risked the host
-// running out of memory. A PAGE inside an already-running browser is cheap
-// by comparison — what actually needed bounding was how many pages render
-// at once against that one shared process, which is what POOL_CONCURRENCY
-// does here, in the pool itself, regardless of how many callers call
-// render() concurrently or whether the caller's own loop is bounded too.
-//
-// Scoped to the caller's own lifetime (typically one HTTP request generating
-// several documents) rather than a module-level singleton kept alive
-// indefinitely: createPdfPool()/close() are the caller's to pair, same as
-// launch()/browser.close() always were for the single-shot path above.
-const POOL_CONCURRENCY = 3;
-
-class PdfPool {
-  constructor() {
-    this._browserPromise = null;
-    this._active = 0;
-    this._queue = [];
-  }
-
-  async _getBrowser() {
-    if (!this._browserPromise) {
-      const engine = resolveEngine();
-      this._browserPromise = (engine === 'core' ? launchCoreBrowser() : launchFullBrowser())
-        .catch((err) => { this._browserPromise = null; throw err; });
-    }
-    return this._browserPromise;
-  }
-
-  async _acquire() {
-    if (this._active < POOL_CONCURRENCY) { this._active += 1; return; }
-    await new Promise((resolve) => this._queue.push(resolve));
-    this._active += 1;
-  }
-
-  _release() {
-    this._active -= 1;
-    const next = this._queue.shift();
-    if (next) next();
-  }
-
-  async render(html) {
-    await this._acquire();
-    try {
-      const browser = await this._getBrowser();
-      return await renderOnePage(browser, html);
-    } finally {
-      this._release();
-    }
-  }
-
-  // Closes the one underlying browser process this pool ever launched.
-  // Never launched at all if render() was never called — an empty batch
-  // opens no browser. Safe to call more than once.
-  async close() {
-    if (!this._browserPromise) return;
-    const browser = await this._browserPromise.catch(() => null);
-    this._browserPromise = null;
-    if (browser) await browser.close().catch(() => {});
-  }
-}
-
+// A pool scoped to its caller's lifetime (routes/documents.js's /bulk-generate:
+// one HTTP request, several documents). Its own browser, closed by the owner
+// with close(); no idle timer, and no launch-per-PDF fallback — launch failure
+// is reported, as it always was here.
 function createPdfPool() {
-  return new PdfPool();
+  return new PdfRenderPool({ idleMs: 0, fallback: false });
 }
 
-module.exports = { renderHtmlToPdf, createPdfPool, resolveEngine, LAUNCH_ARGS: CONTAINER_ARGS };
+// Closes the default pool's browser. For a graceful shutdown.
+async function shutdownPdfPool() {
+  if (defaultPool) await defaultPool.close();
+}
+
+module.exports = {
+  renderHtmlToPdf, createPdfPool, shutdownPdfPool, resolveEngine, LAUNCH_ARGS: CONTAINER_ARGS,
+  // Exposed for the unit tests (injected launchers, stats, the shared pool).
+  PdfRenderPool,
+  _getDefaultPool: getDefaultPool,
+  _resetDefaultPool: () => { defaultPool = null; },
+};

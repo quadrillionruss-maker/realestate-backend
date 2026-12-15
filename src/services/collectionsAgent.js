@@ -15,6 +15,7 @@
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const dealManager = require('./dealManager');
+const policy = require('./whatsappPolicy');
 const { logPromise } = require('./promiseService');
 const { STAGES, describeStage } = require('./escalationService');
 const { auditSystem } = require('./auditService');
@@ -68,6 +69,7 @@ async function run(orgId) {
   const followUps = brief?.payload?.follow_ups || [];
 
   let sent = 0;
+  const automationOn = await dealManager.automationOpen(orgId);
   // AUDIT FIX (A6/P2) — this used to be a plain `for...of`, one buyer's
   // database reads and WhatsApp send waited on before the next buyer's even
   // started. BUYER_CONCURRENCY lanes pulling from the same list, same
@@ -88,7 +90,7 @@ async function run(orgId) {
 
     const { data: customer } = await supabaseAdmin
       .from('re_customers')
-      .select('id, full_name, phone, whatsapp_opt_out, optimal_contact_day, optimal_contact_hour')
+      .select('id, full_name, phone, whatsapp_opt_out, whatsapp_consent_status, optimal_contact_day, optimal_contact_hour')
       .eq('id', reservation.customer_id)
       .maybeSingle();
     if (!customer) return;
@@ -102,6 +104,14 @@ async function run(orgId) {
     const minutesUntilSlot = nextSlot ? (Date.parse(nextSlot) - Date.now()) / 60_000 : 0;
 
     if (nextSlot && minutesUntilSlot > IMMEDIATE_WINDOW_MINUTES) {
+      // Scheduling is the same automated send, later. No automatic sending, or no
+      // recorded consent, means nothing is queued: a row that can only fail at
+      // its due time and file a task is noise (the buyer stays on the overdue list).
+      if (!automationOn || policy.effectiveConsent(customer) !== 'granted') {
+        await dealManager.logAction(orgId, AGENT_NAME, customer.id, 'followup_scheduled_for_optimal_time',
+          `skipped: ${automationOn ? 'consent_not_recorded' : 'automation_off'}`);
+        return;
+      }
       // Too far off to send now — hand it to the existing scheduled-message
       // pathway (scheduledMessageService's own hourly sweep, migrations/049)
       // rather than building a second delivery mechanism. Trade-off worth

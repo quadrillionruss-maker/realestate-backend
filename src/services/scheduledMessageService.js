@@ -128,6 +128,7 @@ async function checkScheduledMessages() {
           template: 'scheduled_message',
           relatedType: 're_scheduled_messages',
           relatedId: row.id,
+          initiator: 'automated', customerId: row.customer_id,
         })
       : { status: 'skipped', reason: 'no phone on file' };
 

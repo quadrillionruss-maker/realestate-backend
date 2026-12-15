@@ -96,6 +96,12 @@ function errorHandler(err, req, res, next) {
   // production they are replaced — the detail is in the log above.
   const body = { success: false, error: statusCode >= 500 ? 'Something went wrong.' : err.message };
 
+  // A rule refused on purpose names itself (NOTICE_REQUIRED, INQUIRY_EXISTS, BALANCE_EXCEEDED), so a
+  // caller can tell "this person is already in the workspace" from any other 409 without reading
+  // prose. Only 4xx, and only an application code: a Postgres SQLSTATE ('23505', 'P0001') has no
+  // underscore and never matches, so a driver's own code is not handed to the browser.
+  if (statusCode < 500 && typeof err.code === 'string' && /^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$/.test(err.code)) body.code = err.code;
+
   if (statusCode >= 500 && env.isDev) {
     body.error = err.message;
     body.stack = err.stack;

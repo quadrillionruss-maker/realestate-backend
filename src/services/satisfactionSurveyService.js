@@ -69,6 +69,7 @@ async function sendForHandover(orgId, reservationId) {
       template: 'satisfaction_survey',
       relatedType: 're_satisfaction_surveys',
       relatedId: survey.id,
+      initiator: 'automated', customerId: customer.id,
     });
   }
 

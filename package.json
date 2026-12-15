@@ -7,9 +7,11 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node src/test/syntax.test.js && node src/test/logic.test.js && node src/test/schema.test.js",
+    "test": "node scripts/run-tests.js",
     "test:syntax": "node src/test/syntax.test.js",
     "test:logic": "node src/test/logic.test.js",
+    "test:funnel": "node src/test/funnel.test.js",
+    "test:velocity": "node src/test/velocity.test.js",
     "test:schema": "node src/test/schema.test.js",
     "smoke": "node src/test/smoke.js",
     "test:e2e": "playwright test",
@@ -17,7 +19,8 @@
     "backfill:credit-scores": "node scripts/backfill-credit-scores.js",
     "regenerate:payment-stress": "node scripts/regenerate-payment-stress.js",
     "e2e": "node tests/e2e/payment-flow.js",
-    "e2e:race": "node tests/e2e/payment-race.js"
+    "e2e:race": "node tests/e2e/payment-race.js",
+    "e2e:burst": "node tests/e2e/receipt-burst.js"
   },
   "dependencies": {
     "@sparticuz/chromium": "^133.0.0",

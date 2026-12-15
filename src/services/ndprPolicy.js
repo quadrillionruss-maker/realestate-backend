@@ -75,6 +75,10 @@ const SCRUB_LABELS = [
   ['agent_actions', 'AI-agent action logs that name the buyer'],
   ['decision_ledger', 'Decision-ledger entries about the buyer'],
   ['payment_stress_snapshots', 'Payment-stress assessments (the category and the counts behind it)'],
+  ['inquiries', 'Sales inquiries (where the person came from, who worked them)'],
+  ['inquiry_stage_events', 'Inquiry stage history, including any loss reason and objection'],
+  // Since migrations/116 an inquiry is kept without the person rather than removed.
+  ['inquiries_anonymised', 'Sales inquiries (the person is removed; source, project and stage dates are kept anonymously)'],
   ['audit_entries', 'Audit-log entries (the entry stays; the name becomes "buyer #<id>")'],
 ];
 

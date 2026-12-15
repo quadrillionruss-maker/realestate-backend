@@ -117,6 +117,9 @@ const reportsRouter = require('../routes/reports');
 // `window.RE` has already been populated — so it is swallowed rather than
 // treated as a real failure.
 global.window = global.window || {};
+// frontend/phone.js is the one phone reader; index.html loads it before realestate.js. The server
+// modules required above have already loaded it (before this stub existed), so it is attached by hand.
+global.window.ArchtaPhone = require('../../frontend/phone.js');
 try {
   require('../../frontend/realestate.js');
 } catch (err) {
@@ -164,6 +167,17 @@ function test(name, fn) {
 
 function section(title) { console.log(`\n${title}`); }
 
+// Tests that a frontend change bumped the service worker's cache do not pin the number —
+// every later frontend change moves it and would fail them all for no reason. They read
+// the current value from the file and check only that it is at least the floor (v20 was
+// the value before the batch of work these tests were written for).
+function assertShellCacheAtLeast(floor = 20) {
+  const swSource = require('fs').readFileSync(require('path').join(__dirname, '..', '..', 'frontend', 'service-worker.js'), 'utf8');
+  const m = swSource.match(/var SHELL_CACHE = 'archta-shell-v(\d+)';/);
+  assert.ok(m, 'service-worker.js must declare var SHELL_CACHE = \'archta-shell-v<number>\'');
+  assert.ok(Number(m[1]) >= floor, `SHELL_CACHE is v${m[1]}, expected at least v${floor}`);
+}
+
 section('Onboarding checklist');
 
 test('a pending team invitation completes the invite step, while the owner alone does not', () => {
@@ -202,18 +216,20 @@ section('CSV import wizard — server-side row validation (MW-1)');
     for (const raw of ['08031234567', '8031234567', '2348031234567', '+234 803 123 4567', '002348031234567', '0803-123-4567']) {
       assert.strictEqual(imp.normalizePhone(raw), '2348031234567', raw);
     }
-    for (const bad of ['', '12345', '0603123456', '080312345678', 'abc', '+44 20 7946 0958']) {
+    for (const bad of ['', '12345', '0603123456', '080312345678', 'abc', '447700900123']) {
       assert.strictEqual(imp.normalizePhone(bad), null, bad);
     }
+    // Another country is accepted when it says so (+ or 00) — buyers live abroad.
+    assert.strictEqual(imp.normalizePhone('+44 20 7946 0958'), '442079460958');
   });
 
   test('customers: name and phone required, phone format checked, email optional but checked', () => {
     assert.match(imp.validateCustomerRow({ phone: '08031234567' }).error, /missing required field: name/);
     assert.match(imp.validateCustomerRow({ full_name: 'Ada' }).error, /missing required field: phone/);
-    assert.match(imp.validateCustomerRow({ full_name: 'Ada', phone: '12345' }).error, /invalid phone format/);
+    assert.match(imp.validateCustomerRow({ full_name: 'Ada', phone: '12345' }).error, /invalid phone number/);
     assert.match(imp.validateCustomerRow({ full_name: 'Ada', phone: '08031234567', email: 'nope' }).error, /invalid email/);
     const ok = imp.validateCustomerRow({ full_name: '  Ada Obi ', phone: '0803 123 4567', email: '' });
-    assert.deepStrictEqual(ok.value, { full_name: 'Ada Obi', phone: '0803 123 4567', phone_normalized: '2348031234567', email: null });
+    assert.deepStrictEqual(ok.value, { full_name: 'Ada Obi', phone: '0803 123 4567', phone_normalized: '2348031234567', phone_status: 'valid_ng', email: null });
   });
 
   test('units: unit_number and price required, ₦/comma prices parse, block optional', () => {
@@ -342,6 +358,20 @@ async function testAsync(name, fn) {
   }
 }
 
+
+// Runs `body` with the clock reading `instant` (and moving on from there), then puts the clock
+// back. For tests with dated fixtures: the code under test asks what day it is, so without this
+// they pass until the fixtures age out and then fail on a day nobody changed anything.
+async function atClock(instant, body) {
+  const Outer = global.Date;
+  const offset = Outer.parse(instant) - Outer.now();
+  global.Date = class extends Outer {
+    constructor(...args) { if (args.length) super(...args); else super(Outer.now() + offset); }
+
+    static now() { return Outer.now() + offset; }
+  };
+  try { return await body(); } finally { global.Date = Outer; }
+}
 
 // ── Soft delete / restore — unit conflicts (RESTORE-BUYER, F-014) ────────
 // softDelete.js is multi-step, multi-table logic, so the fixed-result
@@ -2832,6 +2862,240 @@ async function runAuthMiddlewareTests() {
   });
 }
 
+
+// ── Phone numbers: ONE reader (frontend/phone.js) ─────────────────────────
+// Five readers used to disagree; the loosest, the browser's waNumber, accepted any 13
+// digits beginning 234 (its only test was the length). These tests pin the one reader's
+// rules, show that every caller uses it, and — the mutation test — show that the loose
+// check coming back would be caught.
+async function runPhoneTests() {
+  section('Phone numbers — one reader, one set of rules');
+  const phone = require('../utils/phone');
+  const fs = require('fs');
+  const pathMod = require('path');
+
+  // The rules, written once as assertions about any parsePhone-shaped function, so the
+  // same assertions can be pointed at the real reader and at a deliberately broken one.
+  function assertPhoneRules(parsePhone) {
+    const ng = (raw) => { const p = parsePhone(raw); assert.ok(p.valid && p.kind === 'nigerian' && p.digits === '2348031234567', `${JSON.stringify(raw)} should be 2348031234567, got ${JSON.stringify(p)}`); };
+    const bad = (raw) => { const p = parsePhone(raw); assert.ok(!p.valid && p.digits == null, `${JSON.stringify(raw)} must be invalid, got ${JSON.stringify(p)}`); };
+    // valid, in every written form
+    ['08031234567', '8031234567', '+2348031234567', '2348031234567', '234 803 123 4567', '+234 803 123 4567',
+      '0803 123 4567', '0803-123-4567', '(0803) 123 4567', '234(0)803 123 4567', '+234 (0)803-123-4567', '002348031234567', '2340803 1234567'].forEach(ng);
+    // 12 digits, 14 digits, wrong prefix, letters, empty
+    ['234803123456', '23480312345678', '2346031234567', '2341031234567', '2349999999999x', 'abc', 'call me',
+      '0803 123 4567 ext 2', '', '   ', null, undefined, '06031234567', '0803123456', '080312345678', '+0803123456', '+', '08+031234567'].forEach(bad);
+    // the 13-digit bug itself: 13 digits starting 234 that are not a Nigerian mobile number
+    ['2340000000000', '2341234567890', '2346000000000', '2345000000000'].forEach(bad);
+    // another country is accepted, flagged unverified — not rejected
+    for (const raw of ['+44 7700 900123', '+44 (0)7700 900123', '0044 7700 900123', '+447700900123']) {
+      const p = parsePhone(raw);
+      assert.ok(p.valid && p.kind === 'international' && p.verified === false && p.digits === '447700900123', `${raw}: ${JSON.stringify(p)}`);
+    }
+    // ...but only when it says so: no + and no 00 is never read as foreign
+    bad('447700900123'); bad('70312345678'); bad('1234567890');
+    // and it must be plausible
+    bad('+44 12'); bad('+441234567890123456');
+  }
+
+  test('the reader: every written form of a Nigerian number, the bad ones, and international', () => {
+    assertPhoneRules(phone.parsePhone);
+  });
+
+  test('the original is kept; the states are the three the database stores', () => {
+    const { stateOf, STATUS } = require('../utils/phoneState');
+    const a = stateOf('0803 123 4567');
+    assert.deepStrictEqual([a.original, a.status, a.e164], ['0803 123 4567', STATUS.VALID_NG, '+2348031234567']);
+    const b = stateOf('+44 7700 900123');
+    assert.deepStrictEqual([b.status, b.e164, b.sendable], [STATUS.INTERNATIONAL, '+447700900123', true]);
+    const c = stateOf('2348031234567890');
+    assert.deepStrictEqual([c.original, c.status, c.e164, c.sendable], ['2348031234567890', STATUS.INVALID, null, false]);
+    assert.ok(c.message && c.message.length > 10, 'an invalid number says why, in words');
+    const d = stateOf('');
+    assert.deepStrictEqual([d.status, d.e164, d.blank], [null, null, true]);
+  });
+
+  // MUTATION. Put the old loose behaviour back into the real source and the same assertions
+  // must fail. If this test ever passes with the mutation applied, the suite above has gone blind.
+  test('mutation: restoring the loose "any 13 digits after 234" check makes the rules fail', () => {
+    const src = fs.readFileSync(pathMod.join(__dirname, '../../frontend/phone.js'), 'utf8');
+    const strict = "var NG_NATIONAL = /^[789]\\d{9}$/;";
+    assert.strictEqual(src.split(strict).length - 1, 1, 'the mutation target must exist exactly once');
+    const mutate = (text) => {
+      const m = { exports: {} };
+      new Function('module', 'window', text)(m, undefined);
+      return m.exports.parsePhone;
+    };
+    assert.doesNotThrow(() => assertPhoneRules(mutate(src)), 'the unmutated source passes');
+    const loose = src.replace(strict, 'var NG_NATIONAL = /^\\d{10}$/;');   // any 10 digits after 234 = any 13-digit number
+    assert.notStrictEqual(loose, src);
+    assert.throws(() => assertPhoneRules(mutate(loose)), /must be invalid|should be/, 'the loose check must be caught');
+    // and the old waNumber, verbatim in spirit: "is it 13 digits?"
+    const oldWaNumber = (p) => {
+      let d = String(p || '').replace(/\D/g, '');
+      if (!d) return null;
+      if (d.indexOf('00') === 0 && d.length > 2) d = d.slice(2);
+      const n = d.indexOf('234') === 0 ? d : d.charAt(0) === '0' ? '234' + d.slice(1) : d.length === 10 ? '234' + d : d;
+      return n.length === 13 ? n : null;
+    };
+    assert.strictEqual(oldWaNumber('2340000000000'), '2340000000000', 'the old check let this through');
+    assert.strictEqual(waNumber('2340000000000'), null, 'the browser link builder no longer does');
+    assert.strictEqual(waLink('2341999999999'), null);
+  });
+
+  test('the browser link builder is the shared reader: Nigerian and international get a link, the rest none', () => {
+    assert.strictEqual(waNumber('0803 123 4567'), '2348031234567');
+    assert.strictEqual(waNumber('234(0)803 123 4567'), '2348031234567');
+    assert.strictEqual(waNumber('+44 7700 900123'), '447700900123');
+    assert.strictEqual(waNumber('234803123456'), null);
+    assert.strictEqual(waNumber('23480312345678'), null);
+    assert.strictEqual(waNumber('call me'), null);
+    assert.strictEqual(waLink('+44 7700 900123'), 'https://web.whatsapp.com/send?phone=447700900123');
+  });
+
+  test('the import wizard (browser), the server import and the sender agree on every input', () => {
+    const imp = require('../services/simpleImportService');
+    const { normalizeNigerianPhone } = require('../services/notificationService');
+    const inputs = ['08031234567', '0803 123 4567', '+234 803 123 4567', '234(0)803 123 4567', '+44 7700 900123', '234803123456',
+      '23480312345678', '2346031234567', 'abc', '', '447700900123', '+44 12', '8031234567', '002348031234567'];
+    for (const raw of inputs) {
+      const reader = phone.toWhatsAppDigits(raw);
+      assert.strictEqual(imp.normalizePhone(raw), reader, `import ${raw}`);
+      assert.strictEqual(normalizeNigerianPhone(raw), reader, `send ${raw}`);
+      assert.strictEqual(waNumber(raw), reader, `browser link ${raw}`);
+      const row = imp.validateCustomerRow({ full_name: 'Ada', phone: raw });
+      assert.strictEqual(Boolean(row.value), Boolean(reader), `import row ${raw}`);
+      if (row.error && raw) assert.match(row.error, /invalid phone number/, raw);
+    }
+  });
+
+  test('portal contact change uses the reader: stored as +<digits>, invalid and non-numbers refused', () => {
+    const cc = require('../services/contactChangeService');
+    assert.strictEqual(cc.normalisePhone('0803 123 4567'), '+2348031234567');
+    assert.strictEqual(cc.normalisePhone('+44 (0)7700 900123'), '+447700900123');
+    for (const bad of ['234803123456', '23480312345678', '2346031234567', 'call me', '123', '']) assert.strictEqual(cc.normalisePhone(bad), null, bad);
+  });
+
+  // DUPLICATES — the same buyer, however the number was typed.
+  test('duplicate detection: "0803 123 4567" and "+234 803 123 4567" are the same buyer', () => {
+    assert.ok(phone.samePhone('0803 123 4567', '+234 803 123 4567'));
+    assert.ok(phone.samePhone('234(0)803 123 4567', '08031234567'));
+    assert.ok(!phone.samePhone('0803 123 4567', '0803 123 4568'));
+    assert.ok(!phone.samePhone('abc', 'abc'), 'two unusable numbers are never "the same"');
+    assert.ok(!phone.samePhone('', ''));
+
+    const imp = require('../services/simpleImportService');
+    // against what is already in the workspace
+    const existing = new Set(['0803 123 4567'].map(imp.normalizePhone));
+    const r1 = imp.validateRows('customers', [{ full_name: 'Ada', phone: '+234 803 123 4567' }], existing);
+    assert.strictEqual(r1.valid.length, 0);
+    assert.match(r1.errors[0].error, /already exists/);
+    // within the file
+    const r2 = imp.validateRows('customers', [{ full_name: 'A', phone: '0803 123 4567' }, { full_name: 'B', phone: '+234 803 123 4567' }, { full_name: 'C', phone: '0803 123 4568' }]);
+    assert.deepStrictEqual(r2.valid.map((v) => v.full_name), ['A', 'C']);
+    assert.match(r2.errors[0].error, /duplicate of an earlier row/);
+    // the history import's matching key, and a number with no key matching nothing
+    const key = require('../routes/imports').phoneKey;
+    assert.strictEqual(key('0803 123 4567'), key('+234 803 123 4567'));
+    assert.strictEqual(key('abc'), null);
+    assert.notStrictEqual(key('+44 7700 900123'), key('0770 090 0123'), 'a foreign number is not a Nigerian one that shares its last ten digits');
+    // the portal: asking for the number already on file is refused as unchanged
+    const cc = require('../services/contactChangeService');
+    assert.strictEqual(cc.normalisePhone('+234 803 123 4567'), cc.normalisePhone('0803 123 4567'));
+  });
+
+  await testAsync('an invalid number is never sent to: skipped, logged, no request to the provider', async () => {
+    const notify = require('../services/notificationService');
+    const { supabaseAdmin } = require('../middleware/orgContext');
+    const realFrom = supabaseAdmin.from;
+    const realFetch = global.fetch;
+    const rows = [];
+    let fetched = 0;
+    supabaseAdmin.from = (table) => ({ insert: async (row) => { rows.push({ table, row }); return { error: null }; } });
+    global.fetch = async () => { fetched += 1; throw new Error('the provider must not be called'); };
+    try {
+      for (const send of [notify.sendSms, notify.sendWhatsApp]) {
+        const bad = await send({ orgId: 'org-1', to: '23480312345678', body: 'hello' });
+        assert.strictEqual(bad.status, 'skipped');
+        assert.match(bad.reason, /invalid phone number/);
+        const blank = await send({ orgId: 'org-1', to: '  ', body: 'hello' });
+        assert.deepStrictEqual([blank.status, blank.reason], ['skipped', 'no recipient']);
+      }
+      assert.strictEqual(fetched, 0);
+      assert.strictEqual(rows.length, 2, 'each invalid number is logged as skipped; a blank one is not');
+      assert.ok(rows.every((r) => r.table === 're_notifications' && r.row.status === 'skipped' && /invalid phone number/.test(r.row.error)));
+    } finally {
+      supabaseAdmin.from = realFrom;
+      global.fetch = realFetch;
+    }
+  });
+
+  // WhatsApp inbound: which buyer wrote? A stored "0803 123 4567" must be found.
+  await testAsync('inbound WhatsApp matches a buyer whose number is stored with spaces, by phone_e164', async () => {
+    const bot = require('../services/whatsappBotService');
+    const { supabaseAdmin } = require('../middleware/orgContext');
+    const realFrom = supabaseAdmin.from;
+    const likeToRegExp = (pattern) => new RegExp('^' + pattern.split('%').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i');
+    // A small stand-in for PostgREST over re_customers: eq / is / ilike / limit, and a missing column.
+    const fakeCustomers = (rows, { noE164Column = false } = {}) => {
+      const queries = [];
+      const from = (table) => {
+        assert.strictEqual(table, 're_customers');
+        const tests = [];
+        let failed = null;
+        const note = (col) => { if (col === 'phone_e164' && noE164Column) failed = { code: '42703', message: 'column re_customers.phone_e164 does not exist' }; };
+        const chain = {
+          select() { return chain; },
+          eq(col, v) { note(col); tests.push((r) => r[col] === v); return chain; },
+          is(col, v) { note(col); tests.push((r) => (r[col] === undefined ? null : r[col]) === v); return chain; },
+          ilike(col, pattern) { const re = likeToRegExp(pattern); tests.push((r) => re.test(String(r[col] == null ? '' : r[col]))); return chain; },
+          limit() { return chain; },
+          then(resolve, reject) {
+            queries.push(tests.length);
+            const out = failed ? { data: null, error: failed } : { data: rows.filter((r) => tests.every((t) => t(r))), error: null };
+            return Promise.resolve(out).then(resolve, reject);
+          },
+        };
+        return chain;
+      };
+      return { from, queries };
+    };
+    const row = (id, phone, e164, org = 'org-1') => ({ id, organization_id: org, full_name: id, phone, phone_e164: e164, email: null, whatsapp_opt_out: false });
+    try {
+      // The old pre-filter, for the record: a LIKE on the last ten digits cannot see through the spaces.
+      assert.ok(!likeToRegExp('%8031234567').test('0803 123 4567'), 'the text match misses a spaced number — the bug');
+
+      const book = [
+        row('spaced', '0803 123 4567', '+2348031234567'),
+        row('dashed-plus', '+234-805-111-2222', '+2348051112222'),
+        row('abroad', '+44 (0)7700 900123', '+447700900123'),
+        row('legacy-plain', '08099998888', null),            // before the backfill
+        row('elsewhere', '0803 123 4567', '+2348031234567', 'org-2'),
+      ];
+      let fake = fakeCustomers(book); supabaseAdmin.from = fake.from;
+      assert.strictEqual((await bot.findCustomerByWhatsAppNumber('org-1', '2348031234567')).id, 'spaced');
+      assert.strictEqual((await bot.findCustomerByWhatsAppNumber('org-1', '2348051112222')).id, 'dashed-plus');
+      assert.strictEqual((await bot.findCustomerByWhatsAppNumber('org-1', '447700900123')).id, 'abroad', 'a +44 number matches its wa_id');
+      assert.strictEqual((await bot.findCustomerByWhatsAppNumber('org-1', '2348099998888')).id, 'legacy-plain', 'a buyer not yet normalised is still found');
+      assert.strictEqual(await bot.findCustomerByWhatsAppNumber('org-1', '2348031230000'), null, 'a different number matches nobody');
+      assert.strictEqual(await bot.findCustomerByWhatsAppNumber('org-2', '2348051112222'), null, 'another workspace\'s buyer is never returned');
+      assert.strictEqual(await bot.findCustomerByWhatsAppNumber('org-1', 'not a number'), null);
+      // The stored form is only a way to find candidates: a stale one is rejected by the reader.
+      fake = fakeCustomers([row('stale', '0803 123 9999', '+2348031234567')]); supabaseAdmin.from = fake.from;
+      assert.strictEqual(await bot.findCustomerByWhatsAppNumber('org-1', '2348031234567'), null, 'phone_e164 alone is not trusted');
+      // A found buyer takes one query; only a miss falls back to the unnormalised rows.
+      fake = fakeCustomers(book); supabaseAdmin.from = fake.from;
+      await bot.findCustomerByWhatsAppNumber('org-1', '2348031234567');
+      assert.strictEqual(fake.queries.length, 1);
+      // A database that has not had migration 114 yet: the old text match still works.
+      fake = fakeCustomers(book, { noE164Column: true }); supabaseAdmin.from = fake.from;
+      assert.strictEqual((await bot.findCustomerByWhatsAppNumber('org-1', '2348099998888')).id, 'legacy-plain');
+    } finally {
+      supabaseAdmin.from = realFrom;
+    }
+  });
+}
+
 // ── Phone numbers ────────────────────────────────────────────────────────
 section('Nigerian phone numbers');
 
@@ -4973,6 +5237,17 @@ section('errorHandler — headersSent guard, no-reflection messages, SQLSTATE fa
     assert.ok(!joined.includes('unit_number'), 'err.details must never be logged');
   });
 
+  test('a deliberate 4xx carries its application code; a driver code and a 5xx never do', () => {
+    const run = (err) => { let body = null; const res = { headersSent: false, status() { return this; }, json(b) { body = b; } };
+      const orig = console.error; console.error = () => {}; try { errorHandler(err, { method: 'POST', originalUrl: '/x' }, res, () => {}); } finally { console.error = orig; } return body; };
+    assert.strictEqual(run(Object.assign(new Error('Confirm the notice.'), { statusCode: 400, code: 'NOTICE_REQUIRED' })).code, 'NOTICE_REQUIRED');
+    assert.strictEqual(run(Object.assign(new Error('exists'), { statusCode: 409, code: 'INQUIRY_EXISTS' })).code, 'INQUIRY_EXISTS');
+    assert.ok(!('code' in run(Object.assign(new Error('bad'), { statusCode: 400, code: '23514' }))), 'a SQLSTATE is not an application code');
+    assert.ok(!('code' in run(Object.assign(new Error('bad'), { statusCode: 400, code: 'PGRST204' }))));
+    assert.ok(!('code' in run(Object.assign(new Error('boom'), { statusCode: 500, code: 'SOME_INTERNAL_CODE' }))), 'a 5xx hides internals');
+    assert.ok(!('code' in run(Object.assign(new Error('plain'), { statusCode: 404 }))));
+  });
+
   test('notFound returns a constant message and does not reflect req.originalUrl into the response', () => {
     let statusCode = null;
     let body = null;
@@ -6897,7 +7172,7 @@ async function runIntelligenceAdditionsTests() {
 
   test('jobs/daily.js fences the reconciliation step so a failure cannot break the rest of the job', () => {
     const src = require('fs').readFileSync(path.join(__dirname, '..', 'jobs', 'daily.js'), 'utf8');
-    assert.match(src, /try \{\s*const rec = await reconcileOrg\(orgId\);[\s\S]*?\} catch \(err\) \{\s*console\.error\(`\[re-daily\] reconciliation failed/);
+    assert.match(src, /try \{\s*const rec = await reconcileOrg\(orgId, \{ transactionCache \}\);[\s\S]*?\} catch \(err\) \{\s*console\.error\(`\[re-daily\] reconciliation failed/);
   });
 
   section('Server errors in the admin error feed — dedupe, flood cap, PII, never throws');
@@ -7432,7 +7707,7 @@ async function runPortalGapsTests() {
   test('the service worker was bumped for this frontend change', () => {
     // v12 was the statement-of-account batch; v13 is the payment-review badge
     // and the localhost-API change (config.js, realestate.js, screens.js, css).
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v19';/);
+    assertShellCacheAtLeast();
   });
 }
 
@@ -9832,7 +10107,7 @@ async function runLagosMoneyFollowUpTests() {
   });
 
   test('SHELL_CACHE moved with the CSS and JS change', () => {
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v19';/);
+    assertShellCacheAtLeast();
   });
 }
 
@@ -10059,6 +10334,8 @@ async function runPaymentStressTests() {
   const NOW = new Date('2026-12-10T10:00:00Z'); // 11:00 Lagos on 10 Dec — before the 18:00 cutoff
   const TODAY = '2026-12-10';
   const dayAgo = (n) => lagos.addDays(TODAY, -n);
+  const fixtureDayBodies = new Map();   // kept for the clock mutation check below
+  const onFixtureDay = (name, body) => { fixtureDayBodies.set(name, body); return testAsync(name, () => atClock(NOW, body)); };
   const at = (day, hhmm = '09:00') => `${day}T${hhmm}:00.000Z`;          // 10:00 Lagos that day
   const dueOf = (i) => lagos.addDays('2026-06-05', 30 * i);               // 5 Jun, 5 Jul … all in the past
   const OPEN_DUE = '2026-12-20';
@@ -10697,6 +10974,7 @@ async function runPaymentStressTests() {
       });
     } finally { server.close(); }
   }
+  // Dated from TODAY like every other fixture; onFixtureDay pins the clock the route reads.
   const listDb = () => {
     const db = emptyDb();
     db.re_customers.push(
@@ -10705,11 +10983,11 @@ async function runPaymentStressTests() {
       { id: 'aaaaaaaa-0000-4000-8000-000000000003', organization_id: ORG, full_name: 'Thin Buyer', credit_score: null, created_by_user_id: 'u-rep', created_at: '2026-01-03T00:00:00Z' },
     );
     db.re_payment_stress_snapshots.push(snapRow('aaaaaaaa-0000-4000-8000-000000000001', TODAY, 'elevated', 3), snapRow('aaaaaaaa-0000-4000-8000-000000000002', TODAY, 'critical', 6), snapRow('aaaaaaaa-0000-4000-8000-000000000003', TODAY, 'insufficient_data', null));
-    db.re_installment_schedule.push({ id: 'o1', organization_id: ORG, due_date: dayAgo(12), status: 'overdue', re_installment_plans: { status: 'active', re_reservations: { customer_id: 'aaaaaaaa-0000-4000-8000-000000000003', status: 'confirmed' } } });
+    db.re_installment_schedule.push({ id: 'o1', organization_id: ORG, due_date: lagos.addDays(TODAY, -12), status: 'overdue', re_installment_plans: { status: 'active', re_reservations: { customer_id: 'aaaaaaaa-0000-4000-8000-000000000003', status: 'confirmed' } } });
     return db;
   };
 
-  await testAsync('GET /customers: owner, director, collections and a branch manager see every buyer\'s category; the row carries no evidence', async () => {
+  await onFixtureDay('GET /customers: owner, director, collections and a branch manager see every buyer\'s category; the row carries no evidence', async () => {
     for (const role of ['owner', 'sales_director', 'collections', 'branch_manager']) {
       const res = await http(customersRouter, '/', listDb(), { role });
       assert.strictEqual(res.status, 200, role);
@@ -10720,7 +10998,7 @@ async function runPaymentStressTests() {
     }
   });
 
-  await testAsync('GET /customers: no role is sent the 0-100 credit score — the category is the only rating on a buyer row', async () => {
+  await onFixtureDay('GET /customers: no role is sent the 0-100 credit score — the category is the only rating on a buyer row', async () => {
     for (const role of ['owner', 'sales_director', 'collections', 'branch_manager', 'documentation']) {
       const res = await http(customersRouter, '/', listDb(), { role });
       assert.strictEqual(res.status, 200, role);
@@ -10729,19 +11007,19 @@ async function runPaymentStressTests() {
     }
   });
 
-  await testAsync('MUTATION: a list that goes back to sending the stored score is caught', async () => {
+  await onFixtureDay('MUTATION: a list that goes back to sending the stored score is caught', async () => {
     const mutant = loadMutant('routes/customers.js', [['const rows = (data || []).map(({ credit_score: _score, ...rest }) => rest);', 'const rows = data;']]);
     const res = await http(mutant, '/', listDb(), { role: 'owner' });
     assert.ok(res.body.some((row) => 'credit_score' in row), 'the mutant sends the score beside the category — the real list does not (the assertion above fails on it)');
   });
 
-  await testAsync('GET /customers: Insufficient Data always carries the days-overdue fact', async () => {
+  await onFixtureDay('GET /customers: Insufficient Data always carries the days-overdue fact', async () => {
     const res = await http(customersRouter, '/', listDb(), { role: 'owner' });
     const thin = res.body.find((r) => r.id === 'aaaaaaaa-0000-4000-8000-000000000003').payment_stress;
     assert.deepStrictEqual(thin, { category: 'insufficient_data', label: 'Insufficient data', as_of: TODAY, days_overdue: 12, missed_installments: 1 });
   });
 
-  await testAsync('GET /customers: a sales executive sees only the buyers they added, and the categories of only those', async () => {
+  await onFixtureDay('GET /customers: a sales executive sees only the buyers they added, and the categories of only those', async () => {
     const res = await http(customersRouter, '/', listDb(), { role: 'sales_rep', userId: 'u-rep' });
     assert.deepStrictEqual(res.body.map((r) => r.id).sort(), ['aaaaaaaa-0000-4000-8000-000000000001', 'aaaaaaaa-0000-4000-8000-000000000003']);
     assert.ok(res.body.every((r) => r.payment_stress), 'each carries its own');
@@ -10750,7 +11028,7 @@ async function runPaymentStressTests() {
     assert.deepStrictEqual(other.body, []);
   });
 
-  await testAsync('GET /customers: documentation sees no category, no stress field at all, and no credit score either', async () => {
+  await onFixtureDay('GET /customers: documentation sees no category, no stress field at all, and no credit score either', async () => {
     const res = await http(customersRouter, '/', listDb(), { role: 'documentation' });
     assert.strictEqual(res.status, 200);
     assert.ok(res.body.length === 3);
@@ -10761,7 +11039,7 @@ async function runPaymentStressTests() {
     assert.ok(!/elevated|critical|insufficient/i.test(JSON.stringify(res.body)));
   });
 
-  await testAsync('GET /customers still answers when the snapshot read fails: the buyers screen is not blanked', async () => {
+  await onFixtureDay('GET /customers still answers when the snapshot read fails: the buyers screen is not blanked', async () => {
     const db = listDb();
     // The table cannot be read at all — what a database without migration 106 does.
     Object.defineProperty(db, 're_payment_stress_snapshots', { get() { throw new Error('relation "re_payment_stress_snapshots" does not exist'); } });
@@ -10786,7 +11064,7 @@ async function runPaymentStressTests() {
     return db;
   };
 
-  await testAsync('GET /customers/:id: the drawer gets the category, its trend, the reasons in words and the restructure note — and no other rating beside it', async () => {
+  await onFixtureDay('GET /customers/:id: the drawer gets the category, its trend, the reasons in words and the restructure note — and no other rating beside it', async () => {
     const res = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', drawerDb(), { role: 'owner' });
     assert.strictEqual(res.status, 200, JSON.stringify(res.body));
     const s = res.body.payment_stress;
@@ -10802,7 +11080,7 @@ async function runPaymentStressTests() {
     assert.ok(!/₦|naira/i.test(JSON.stringify(s)), 'no naira figure anywhere in the stress block');
   });
 
-  await testAsync('GET /customers/:id: documentation gets no payment_stress key; a sales executive who did not add the buyer gets the same 404 as ever; a branch manager sees it', async () => {
+  await onFixtureDay('GET /customers/:id: documentation gets no payment_stress key; a sales executive who did not add the buyer gets the same 404 as ever; a branch manager sees it', async () => {
     const doc = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', drawerDb(), { role: 'documentation' });
     assert.strictEqual(doc.status, 200);
     assert.ok(!('payment_stress' in doc.body));
@@ -10815,13 +11093,13 @@ async function runPaymentStressTests() {
     assert.strictEqual(bm.body.payment_stress.category, 'elevated');
   });
 
-  await testAsync('GET /customers/:id: a buyer with no fresh snapshot reads null — the drawer says "not assessed yet"', async () => {
+  await onFixtureDay('GET /customers/:id: a buyer with no fresh snapshot reads null — the drawer says "not assessed yet"', async () => {
     const db = drawerDb(); db.re_payment_stress_snapshots.length = 0;
     const res = await http(customersRouter, '/aaaaaaaa-0000-4000-8000-000000000001', db, { role: 'owner' });
     assert.strictEqual(res.body.payment_stress, null);
   });
 
-  await testAsync('GET /dashboard/at-risk: each buyer carries the category beside the overdue facts; documentation is refused as ever; a failing read does not blank the list', async () => {
+  await onFixtureDay('GET /dashboard/at-risk: each buyer carries the category beside the overdue facts; documentation is refused as ever; a failing read does not blank the list', async () => {
     const dashboardRouter = require('../routes/dashboard');
     const CUST = 'bbbbbbbb-0000-4000-8000-000000000001';
     const mkDb = () => {
@@ -10912,7 +11190,7 @@ async function runPaymentStressTests() {
   test('the five category badges are styled, Insufficient Data neutral, and the cache version moved with the change', () => {
     const css = readFrontend('realestate.css');
     for (const k of ['stress-stable', 'stress-watch', 'stress-critical', 'stress-elevated', 'stress-insufficient_data']) assert.ok(css.includes(k), k);
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v19';/);
+    assertShellCacheAtLeast();
   });
 
   test('the brief and the daily job: the brief reads the category, and the job assesses before it, fenced', () => {
@@ -10970,7 +11248,7 @@ async function runPaymentStressTests() {
     assert.ok(perms.actionsFor('owner').includes('paymentStress.assess') && !perms.actionsFor('collections').includes('paymentStress.assess'));
   });
 
-  await testAsync('POST /payment-stress/assess: owner and sales director run it; every other role is refused (403) and nothing is written', async () => {
+  await onFixtureDay('POST /payment-stress/assess: owner and sales director run it; every other role is refused (403) and nothing is written', async () => {
     for (const role of ['owner', 'sales_director']) {
       const db = freshDb();
       const res = await assessCall(db, { role });
@@ -10987,7 +11265,7 @@ async function runPaymentStressTests() {
     }
   });
 
-  await testAsync('it is the job\'s own path: same snapshots, and a buyer\'s FIRST snapshot is a baseline that files no task', async () => {
+  await onFixtureDay('it is the job\'s own path: same snapshots, and a buyer\'s FIRST snapshot is a baseline that files no task', async () => {
     const db = freshDb();
     const res = await assessCall(db);
     assert.deepStrictEqual(res.body, { assessed: 2, inserted: 2, tasks_filed: 0, blocked_by_older_snapshot: 0, by_category: { elevated: 1, stable: 1 } });
@@ -11000,7 +11278,7 @@ async function runPaymentStressTests() {
     assert.strictEqual(moved.re_tasks.length, 1);
   });
 
-  await testAsync('the audit entry names the run and the caller, with counts, and never a buyer', async () => {
+  await onFixtureDay('the audit entry names the run and the caller, with counts, and never a buyer', async () => {
     const db = freshDb();
     await assessCall(db, { role: 'sales_director', userId: 'u-director' });
     assert.strictEqual(db.re_audit_log.length, 1);
@@ -11012,7 +11290,7 @@ async function runPaymentStressTests() {
     assert.ok(!/Amaka|Eze|Bola|Adeyemi|Buyer b|Buyer a/.test(JSON.stringify(entry)), JSON.stringify(entry));
   });
 
-  await testAsync('rate limit: a second run within 10 minutes is refused (429, Retry-After, a clear message) and adds nothing; the limit survives another process', async () => {
+  await onFixtureDay('rate limit: a second run within 10 minutes is refused (429, Retry-After, a clear message) and adds nothing; the limit survives another process', async () => {
     const db = freshDb();
     const first = await assessCall(db);
     assert.strictEqual(first.status, 200);
@@ -11031,7 +11309,7 @@ async function runPaymentStressTests() {
     assert.ok(Number(otherProcess.retryAfter) > 0);
   });
 
-  await testAsync('rate limit: after 10 minutes it runs again (and adds nothing the same day — the snapshots are idempotent)', async () => {
+  await onFixtureDay('rate limit: after 10 minutes it runs again (and adds nothing the same day — the snapshots are idempotent)', async () => {
     const db = freshDb();
     await assessCall(db);
     stampAudit(db, new Date(Date.now() - 11 * 60_000).toISOString());
@@ -11042,7 +11320,7 @@ async function runPaymentStressTests() {
     assert.strictEqual(db.re_payment_stress_snapshots.length, 2);
   });
 
-  await testAsync('the limit is per workspace: another workspace is not held back by this one\'s run', async () => {
+  await onFixtureDay('the limit is per workspace: another workspace is not held back by this one\'s run', async () => {
     const db = dbWith([{ id: 'b', spec: ELEVATED, org: ORG }, { id: 'z', spec: ELEVATED, org: 'org-other' }]);
     assessRouter._resetForTests();
     assert.strictEqual((await assessCall(db, { orgId: ORG })).status, 200);
@@ -11050,7 +11328,7 @@ async function runPaymentStressTests() {
     assert.strictEqual((await assessCall(db, { orgId: ORG })).status, 429);
   });
 
-  await testAsync('a failed run does not start the clock: it answers 500 and can be retried at once', async () => {
+  await onFixtureDay('a failed run does not start the clock: it answers 500 and can be retried at once', async () => {
     const db = freshDb();
     const good = db.re_reservations;
     Object.defineProperty(db, 're_reservations', { configurable: true, get() { throw new Error('connection reset'); } });
@@ -11062,7 +11340,7 @@ async function runPaymentStressTests() {
     assert.strictEqual(retried.status, 200, 'retried straight away');
   });
 
-  await testAsync('two requests at once: one runs, the other is refused — never two runs, never two snapshots per buyer', async () => {
+  await onFixtureDay('two requests at once: one runs, the other is refused — never two runs, never two snapshots per buyer', async () => {
     const db = freshDb();
     const app = express();
     app.use((req, _res, next) => { req.orgId = ORG; req.userId = 'u-owner'; req.orgRole = 'owner'; req.orgBranchPermissions = null; req.user = { id: 'u-owner', email: 'o@example.test' }; next(); });
@@ -11076,7 +11354,7 @@ async function runPaymentStressTests() {
     } finally { server.close(); }
   });
 
-  await testAsync('it assesses THIS workspace only: an organisation id in the body or the query is ignored', async () => {
+  await onFixtureDay('it assesses THIS workspace only: an organisation id in the body or the query is ignored', async () => {
     const db = dbWith([{ id: 'b', spec: ELEVATED, org: ORG }, { id: 'z', spec: ELEVATED, org: 'org-other' }]);
     assessRouter._resetForTests();
     const res = await assessCall(db, { url: '/assess?organization_id=org-other&orgId=org-other', body: { organization_id: 'org-other', orgId: 'org-other' } });
@@ -11093,7 +11371,7 @@ async function runPaymentStressTests() {
     assert.ok(/R\.can\('paymentStress\.assess'\)\s*\? ' <button class="btn" id="btn-assess-now"/.test(screens), 'the button needs paymentStress.assess; others just read the sentence');
     assert.ok(/R\.onClick\(view, '#btn-assess-now'/.test(screens) && /api\.post\('\/payment-stress\/assess'\)/.test(screens));
     assert.ok(/It is assessed every morning for buyers with an open balance/.test(screens));
-    assert.match(readFrontend('service-worker.js'), /var SHELL_CACHE = 'archta-shell-v19';/);
+    assertShellCacheAtLeast();
   });
 
   section('Phone layout and overlays — toasts, list cards, one drawer at a time');
@@ -11194,19 +11472,35 @@ async function runPaymentStressTests() {
     assert.ok(files.length > 40, 'the scan really read the source tree');
   });
 
-  test('the append-only list is the one the migrations and the guard share: five tables from 107, fifteen from 112, twenty in all', () => {
+  test('the append-only list is the one the migrations and the guard share: five tables from 107, fifteen from 112, two from 113, twenty-two in all', () => {
     const { APPEND_ONLY_TABLES, APPEND_ONLY_BY_MIGRATION, IMMUTABLE_TABLES } = require('../config/appendOnlyTables');
     assert.deepStrictEqual([...APPEND_ONLY_BY_MIGRATION['107_append_only_privileges.sql']].sort(),
       ['re_action_outcomes', 're_audit_log', 're_decision_ledger', 're_forecast_snapshots', 're_payments']);
     assert.strictEqual(APPEND_ONLY_BY_MIGRATION['112_append_only_extended.sql'].length, 15);
-    assert.strictEqual(APPEND_ONLY_TABLES.length, 20);
-    assert.strictEqual(new Set(APPEND_ONLY_TABLES).size, 20, 'no table is in two migrations');
+    assert.deepStrictEqual([...APPEND_ONLY_BY_MIGRATION['113_sales_funnel_foundation.sql']].sort(), ['re_inquiries', 're_inquiry_stage_events']);
+    assert.strictEqual(APPEND_ONLY_TABLES.length, 22);
+    assert.strictEqual(new Set(APPEND_ONLY_TABLES).size, 22, 'no table is in two migrations');
     assert.ok(!APPEND_ONLY_TABLES.includes('re_portal_notifications'), 're_portal_notifications is deliberately deletable');
-    assert.deepStrictEqual(IMMUTABLE_TABLES, ['re_payment_stress_snapshots']);
+    const VELOCITY = ['re_velocity_snapshots', 're_velocity_recommendations', 're_velocity_decisions', 're_velocity_narrations'];
+    assert.deepStrictEqual(IMMUTABLE_TABLES, ['re_payment_stress_snapshots', 're_unit_status_events', 're_reservation_status_events', ...VELOCITY]);
+    // 117's four are immutable only: its own list is exactly these, and one revoke takes update, delete and truncate.
+    const sql117 = nodeFs.readFileSync(path.join(__dirname, '..', '..', 'migrations', '117_sales_velocity.sql'), 'utf8');
+    assert.deepStrictEqual([...(/tables text\[\] := array\[([^\]]*)\]/.exec(sql117) || [, ''])[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]), VELOCITY);
+    assert.ok(/revoke update, delete, truncate on public\.%I from service_role/.test(sql117), '117 revokes update, delete and truncate');
     for (const [file, list] of Object.entries(APPEND_ONLY_BY_MIGRATION)) {
       const sql = nodeFs.readFileSync(path.join(__dirname, '..', '..', 'migrations', file), 'utf8');
       assert.ok(/revoke delete, truncate on public\.%I from service_role, anon, authenticated, PUBLIC/.test(sql), `${file} revokes delete and truncate`);
-      assert.ok(!/revoke[^;]*\bupdate\b[^;]*from service_role/i.test(sql.replace(/--[^\n]*/g, '').replace(/'UPDATE'/g, '')), `${file} never revokes UPDATE`);
+      const stripped = sql.replace(/--[^\n]*/g, '').replace(/'UPDATE'/g, '');
+      if (file === '113_sales_funnel_foundation.sql') {
+        // 113 also holds two IMMUTABLE tables, which lose UPDATE too — and only those: the
+        // revoke is a separate loop over the `immutable` array, never over append_only.
+        const immutable = [...(/immutable text\[\] := array\[([^\]]*)\]/.exec(sql) || [, ''])[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
+        assert.deepStrictEqual([...immutable].sort(), ['re_reservation_status_events', 're_unit_status_events']);
+        assert.ok(/foreach t in array immutable loop\s+execute format\('revoke update on public\.%I from service_role/.test(sql), '113 revokes UPDATE from the immutable list');
+        assert.ok(!/revoke[^;]*\bupdate\b[^;]*re_inquir/i.test(stripped), '113 never revokes UPDATE on an inquiry table (a void is an update)');
+      } else {
+        assert.ok(!/revoke[^;]*\bupdate\b[^;]*from service_role/i.test(stripped), `${file} never revokes UPDATE`);
+      }
       const named = [...(/append_only text\[\] := array\[([^\]]*)\]/.exec(sql) || [, ''])[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
       assert.deepStrictEqual([...named].sort(), [...list].sort(), `${file}'s own list is the config's`);
     }
@@ -11246,7 +11540,7 @@ async function runPaymentStressTests() {
   };
   const audience = (db, filter) => run(db, async () => (await campaigns.resolveAudience(ORG, filter)).map((c) => c.id).sort());
 
-  await testAsync('campaign audience "payment_stress": buyers at or above the floor, by the category the screens show — never Insufficient data, never an unassessed, stale or other-workspace buyer', async () => {
+  await onFixtureDay('campaign audience "payment_stress": buyers at or above the floor, by the category the screens show — never Insufficient data, never an unassessed, stale or other-workspace buyer', async () => {
     assert.deepStrictEqual(await audience(audienceDb(), { audience: 'payment_stress', payment_stress_min: 'watch' }), ['b', 'c', 'd']);
     assert.deepStrictEqual(await audience(audienceDb(), { audience: 'payment_stress', payment_stress_min: 'elevated' }), ['c', 'd']);
     assert.deepStrictEqual(await audience(audienceDb(), { audience: 'payment_stress', payment_stress_min: 'critical' }), ['d']);
@@ -11254,7 +11548,7 @@ async function runPaymentStressTests() {
     assert.strictEqual(preview.count, 2, 'a preview can never disagree with a send: the same function');
   });
 
-  await testAsync('campaign audience: "credit_below" is retired — nothing can create, preview or send it; an unknown floor, "stable" and "insufficient_data" are refused too', async () => {
+  await onFixtureDay('campaign audience: "credit_below" is retired — nothing can create, preview or send it; an unknown floor, "stable" and "insufficient_data" are refused too', async () => {
     for (const bad of [{ audience: 'credit_below', credit_score_below: 50 }, { audience: 'payment_stress' }, { audience: 'payment_stress', payment_stress_min: 'stable' },
       { audience: 'payment_stress', payment_stress_min: 'insufficient_data' }, { audience: 'payment_stress', payment_stress_min: 'high' }]) {
       await assert.rejects(run(audienceDb(), () => campaigns.previewAudience(ORG, bad)), (e) => e.statusCode === 400, JSON.stringify(bad));
@@ -11263,7 +11557,7 @@ async function runPaymentStressTests() {
     assert.ok(!campaigns.AUDIENCES.includes('credit_below') && campaigns.AUDIENCES.includes('payment_stress'));
   });
 
-  await testAsync('a campaign saved with the retired audience cannot be sent: a plain 400, nobody messaged, and it is NOT left stuck at "sending"', async () => {
+  await onFixtureDay('a campaign saved with the retired audience cannot be sent: a plain 400, nobody messaged, and it is NOT left stuck at "sending"', async () => {
     const db = audienceDb();
     db.re_campaigns.push({ id: 'c1', organization_id: ORG, name: 'Old', type: 'sms', message_body: 'hi', status: 'scheduled', deleted_at: null, target_filter: { audience: 'credit_below', credit_score_below: 50 } });
     await assert.rejects(run(db, () => campaigns.send(ORG, 'c1')), (e) => e.statusCode === 400 && /retired/.test(e.message));
@@ -11271,7 +11565,7 @@ async function runPaymentStressTests() {
     assert.strictEqual(db.re_campaign_deliveries.length, 0);
   });
 
-  await testAsync('a campaign whose audience cannot be READ gives its claim back instead of sticking at "sending"', async () => {
+  await onFixtureDay('a campaign whose audience cannot be READ gives its claim back instead of sticking at "sending"', async () => {
     const db = audienceDb();
     db.re_campaigns.push({ id: 'c2', organization_id: ORG, name: 'New', type: 'sms', message_body: 'hi', status: 'draft', deleted_at: null, target_filter: { audience: 'payment_stress', payment_stress_min: 'elevated' } });
     Object.defineProperty(db, 're_payment_stress_snapshots', { get() { throw new Error('relation does not exist'); } });
@@ -11312,7 +11606,7 @@ async function runPaymentStressTests() {
     return db;
   };
 
-  await testAsync('custom report: the "Payment stress" column carries the category (Insufficient data with its overdue fact; blank when not assessed) — never the credit score', async () => {
+  await onFixtureDay('custom report: the "Payment stress" column carries the category (Insufficient data with its overdue fact; blank when not assessed) — never the credit score', async () => {
     const res = await httpText(reportsRouter2, '/custom-export?fields=buyer_name,payment_stress', exportDb());
     assert.strictEqual(res.status, 200);
     const lines = res.text.replace(/^﻿/, '').trim().split(/\r?\n/);
@@ -11321,7 +11615,7 @@ async function runPaymentStressTests() {
     assert.ok(!/62|credit/i.test(res.text));
   });
 
-  await testAsync('custom report: an old link asking for "credit_score" gets the Payment stress column, once, and never the score', async () => {
+  await onFixtureDay('custom report: an old link asking for "credit_score" gets the Payment stress column, once, and never the score', async () => {
     const res = await httpText(reportsRouter2, '/custom-export?fields=credit_score,buyer_name,payment_stress', exportDb());
     assert.strictEqual(res.status, 200);
     const header = res.text.replace(/^﻿/, '').split(/\r?\n/)[0];
@@ -11331,7 +11625,7 @@ async function runPaymentStressTests() {
     assert.strictEqual(cols.length, 1, 'inherited object keys are not fields');
   });
 
-  await testAsync('Buyers CSV: "Payment stress" replaced "Credit score" — the same category as the screen — and the score is not in the file', async () => {
+  await onFixtureDay('Buyers CSV: "Payment stress" replaced "Credit score" — the same category as the screen — and the score is not in the file', async () => {
     const res = await httpText(reportsRouter2, '/export/customers', exportDb());
     assert.strictEqual(res.status, 200);
     const lines = res.text.replace(/^﻿/, '').trim().split(/\r?\n/);
@@ -11344,7 +11638,7 @@ async function runPaymentStressTests() {
     assert.ok(!/credit|\b62\b|\b41\b/i.test(res.text));
   });
 
-  await testAsync('exports: Documentation, a Sales Executive and Collections are refused both files (403) — only an owner or director reaches a rating in a spreadsheet', async () => {
+  await onFixtureDay('exports: Documentation, a Sales Executive and Collections are refused both files (403) — only an owner or director reaches a rating in a spreadsheet', async () => {
     for (const role of ['documentation', 'sales_rep', 'collections']) {
       assert.strictEqual((await httpText(reportsRouter2, '/custom-export?fields=payment_stress', exportDb(), { role })).status, 403, `${role} custom`);
       assert.strictEqual((await httpText(reportsRouter2, '/export/customers', exportDb(), { role })).status, 403, `${role} buyers`);
@@ -11352,14 +11646,14 @@ async function runPaymentStressTests() {
     assert.ok(perms.canAccess('branch_manager', 'reports.export', { reporting: true }) && !perms.canAccess('branch_manager', 'reports.export', { reporting: false }), 'a branch manager only with the reporting toggle');
   });
 
-  await testAsync('MUTATION: a report column that goes back to the credit score is caught', async () => {
+  await onFixtureDay('MUTATION: a report column that goes back to the credit score is caught', async () => {
     const mutant = loadMutant('routes/reports.js', [["payment_stress: ['Payment stress', (r) => stressCell(r.__stress)],", "payment_stress: ['Payment stress', (r) => r.re_customers?.credit_score ?? ''],"]]);
     const res = await httpText(mutant, '/custom-export?fields=payment_stress', exportDb());
     assert.ok(/62/.test(res.text), 'the mutant puts the score in the Payment stress column — the real file never contains it (asserted above)');
   });
 
   // ── Hardship: the category the buyer had BEFORE they asked ──────────────
-  await testAsync('categoryBefore: the latest snapshot earlier than the request day — never one taken on or after it (a hardship request is itself a signal)', async () => {
+  await onFixtureDay('categoryBefore: the latest snapshot earlier than the request day — never one taken on or after it (a hardship request is itself a signal)', async () => {
     const db = emptyDb();
     db.re_payment_stress_snapshots.push(stressRow('w', 'watch', dayAgo(3)), stressRow('w', 'elevated', TODAY), stressRow('w', 'critical', dayAgo(1)));
     const before = await run(db, () => stress.categoryBefore(ORG, 'w', TODAY));
@@ -11372,14 +11666,14 @@ async function runPaymentStressTests() {
     assert.strictEqual(await run(foreign, () => stress.categoryBefore(ORG, 'w', TODAY)), null, 'another workspace\'s snapshot of this id is never read');
   });
 
-  await testAsync('MUTATION: reading the snapshot on the request day (the request counted as its own evidence) is caught', async () => {
+  await onFixtureDay('MUTATION: reading the snapshot on the request day (the request counted as its own evidence) is caught', async () => {
     const mutant = loadMutant('services/paymentStressService.js', [[".lt('generated_on', beforeDay)", ".lte('generated_on', beforeDay)"]]);
     const db = emptyDb(); db.re_payment_stress_snapshots.push(stressRow('w', 'watch', dayAgo(3)), stressRow('w', 'elevated', TODAY));
     const got = await run(db, () => mutant.categoryBefore(ORG, 'w', TODAY));
     assert.strictEqual(got.category, 'elevated', 'the mutant reads today\'s — the real answer is Watch');
   });
 
-  await testAsync('a review writes the recommendation to the ledger on the Payment Stress basis, from the category before the request, and sends no credit score', async () => {
+  await onFixtureDay('a review writes the recommendation to the ledger on the Payment Stress basis, from the category before the request, and sends no credit score', async () => {
     const hardship = require('../services/hardshipService');
     const db = emptyDb();
     db.re_payment_stress_snapshots.push(stressRow('w', 'stable', dayAgo(2)), stressRow('w', 'critical', TODAY));
@@ -11397,7 +11691,7 @@ async function runPaymentStressTests() {
   });
 
   // ── Plan recommendations ────────────────────────────────────────────────
-  await testAsync('plan recommendation state: the buyer is described by the category (or "not_assessed"), and no credit score reaches the model or the rep', async () => {
+  await onFixtureDay('plan recommendation state: the buyer is described by the category (or "not_assessed"), and no credit score reaches the model or the rep', async () => {
     const plans = require('../services/planRecommendationService');
     const db = emptyDb();
     db.re_units = [{ id: 'u1', organization_id: ORG, list_price: 10_000_000, project_id: 'p1', re_projects: { name: 'Eval Estate', location: 'Lagos' } }];
@@ -11416,7 +11710,7 @@ async function runPaymentStressTests() {
   });
 
   // ── The AI assistant ────────────────────────────────────────────────────
-  await testAsync('assistant context: buyers needing attention and the category distribution — tokenised, with no credit score, default-risk score or real name anywhere', async () => {
+  await onFixtureDay('assistant context: buyers needing attention and the category distribution — tokenised, with no credit score, default-risk score or real name anywhere', async () => {
     const assistant2 = require('../services/aiAssistantService');
     const db = emptyDb();
     db.re_customers.push({ id: 'w', organization_id: ORG, full_name: 'Chinedu Okafor', credit_score: 12 }, { id: 'x', organization_id: ORG, full_name: 'Amaka Eze', credit_score: 95 });
@@ -11436,7 +11730,22 @@ async function runPaymentStressTests() {
     assert.ok(!/credit|Chinedu/i.test(JSON.stringify(buyers)));
   });
 
-  await testAsync('MUTATION: an assistant context that goes back to a credit-score distribution is caught', async () => {
+  await testAsync('MUTATION: unpinned on a later date, each of the eight dated Payment Stress tests fails — how six of them broke on 14 Dec', async () => {
+    const dated = ['it is the job\'s own path', 'the audit entry names the run and the caller', 'GET /customers/:id: the drawer', 'GET /customers/:id: documentation gets no', 'GET /dashboard/at-risk:',
+      'campaign audience "payment_stress"', 'plan recommendation state', 'assistant context: buyers needing'];
+    const before = global.Date;
+    const LATER = '2027-06-30T10:00:00Z';
+    for (const start of dated) {
+      const names = [...fixtureDayBodies.keys()].filter((name) => name.startsWith(start));
+      assert.strictEqual(names.length, 1, `${start}: the check names a test that exists`);
+      const body = fixtureDayBodies.get(names[0]);
+      await assert.rejects(atClock(LATER, body), `${start}: passes on a later date without the pin, so the pin proves nothing`);
+      await atClock(LATER, () => atClock(NOW, body));   // the pin wins over any outer date
+    }
+    assert.strictEqual(global.Date, before, 'the clock is put back, after a failure too');
+  });
+
+  await onFixtureDay('MUTATION: an assistant context that goes back to a credit-score distribution is caught', async () => {
     const mutant = loadMutant('services/aiAssistantService.js', [['payment_stress_distribution: stressDistribution,', 'credit_score_distribution: stressDistribution,']]);
     const db = emptyDb(); db.re_agent_actions = [];
     const ctx = await run(db, () => mutant.gatherBaseContext(ORG, mutant.createRefTokenizer(), NOW));
@@ -11444,7 +11753,7 @@ async function runPaymentStressTests() {
   });
 
   // ── Developer DNA ───────────────────────────────────────────────────────
-  await testAsync('Developer DNA "Elevated or Critical" share: of RATED buyers only, null below ten, fresh snapshots only, this workspace only', async () => {
+  await onFixtureDay('Developer DNA "Elevated or Critical" share: of RATED buyers only, null below ten, fresh snapshots only, this workspace only', async () => {
     const dna = require('../services/developerDnaService');
     const mk = (n, category, day = TODAY, org = ORG) => Array.from({ length: n }, (_, i) => stressRow(`${category}-${day}-${org}-${i}`, category, day, org));
     const db = emptyDb();
@@ -11458,7 +11767,7 @@ async function runPaymentStressTests() {
     assert.ok(/stress_elevated_share/.test(readSrc('services/developerDnaService.js')) && /avg_credit_score/.test(readSrc('services/developerDnaService.js')), 'beside the credit-score average, not instead of it');
   });
 
-  await testAsync('Developer DNA peer benchmark: the new metric averages only the peers that have one; the credit-score average is untouched', async () => {
+  await onFixtureDay('Developer DNA peer benchmark: the new metric averages only the peers that have one; the credit-score average is untouched', async () => {
     const dna = require('../services/developerDnaService');
     const db = emptyDb();
     db.re_developer_dna = [0.2, 0.4, null, null, 0.3].map((v, i) => ({ id: `d${i}`, organization_id: `peer-${i}`, avg_credit_score: 60 + i, stress_elevated_share: v }));
@@ -11474,7 +11783,7 @@ async function runPaymentStressTests() {
   });
 
   // ── The forecast's dead weight, and the default-risk list ───────────────
-  await testAsync('the forecast gather no longer reads the whole buyer table for a candidate list nobody read', async () => {
+  await onFixtureDay('the forecast gather no longer reads the whole buyer table for a candidate list nobody read', async () => {
     const fc2 = require('../services/forecastService');
     const tables = [];
     const db = emptyDb(); db.re_projects = [];
@@ -11935,6 +12244,860 @@ async function runPaymentStressTests() {
   });
 }
 
+// ── PDF pool (pdfAdapter.PdfRenderPool) ──────────────────────────────────────
+// No Chromium: a fake browser stands in, so every behaviour below is about the
+// pool's own bookkeeping. Real Chromium is covered by the live burst, not here.
+function makePdfFake(opts = {}) {
+  const state = { browsers: [], openPages: new Set(), peakOpen: 0, crashBudget: opts.crashBudget || 0, closedPages: 0 };
+  const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function launch() {
+    if (opts.launchFails) throw new Error('chromium could not start');
+    const handlers = {};
+    const b = {
+      id: state.browsers.length + 1, closed: false, connected: true, pageCount: 0,
+      on(ev, fn) { handlers[ev] = fn; },
+      process() { return { kill() {} }; },
+      async newPage() {
+        if (b.closed || !b.connected) throw new Error('Protocol error (Target.createTarget): Target closed');
+        let hangReject;
+        const page = {
+          browser: b, closed: false,
+          async setContent() {},
+          async pdf() {
+            const html = page.html;
+            if (html.startsWith('FAIL')) throw new Error('bad template');
+            if (html.startsWith('HANG')) { await new Promise((_, rej) => { hangReject = rej; }); }
+            if (html.startsWith('CRASH') && state.crashBudget > 0) {
+              state.crashBudget -= 1;
+              b.crash();
+              throw new Error('Protocol error (Page.printToPDF): Target closed');
+            }
+            await Promise.race([sleepMs(opts.pdfMs || 5), b.killed]);
+            return Buffer.from(`pdf:b${b.id}:${html}`);
+          },
+          async close() {
+            if (page.closed) return;
+            page.closed = true;
+            state.openPages.delete(page);
+            state.closedPages += 1;
+            if (hangReject) hangReject(new Error('Protocol error (Page.printToPDF): Target closed'));
+          },
+        };
+        const origSet = page.setContent;
+        page.setContent = async (html) => { page.html = html; return origSet(); };
+        state.openPages.add(page);
+        state.peakOpen = Math.max(state.peakOpen, state.openPages.size);
+        return page;
+      },
+      async close() {
+        b.closed = true; b.connected = false;
+        for (const p of [...state.openPages]) if (p.browser === b) await p.close();
+      },
+      crash() { b.connected = false; if (handlers.disconnected) handlers.disconnected(); b._kill(new Error('Target closed')); },
+    };
+    b.killed = new Promise((_, rej) => { b._kill = rej; });
+    b.killed.catch(() => {});
+    state.browsers.push(b);
+    return b;
+  }
+  return { launch, state };
+}
+
+async function runCronHardeningTests() {
+  section('Cron hardening — failed workspaces on the run record, one Paystack read per key, truncation, no overlap');
+  const nodeFs = require('fs');
+  const Module = require('module');
+  const cronLib = require('node-cron');
+  const recon = require('../services/reconciliationService');
+  const clientErrors = require('../services/clientErrorService');
+  const adminService = require('../services/adminService');
+  const { supabaseAdmin: admin, supabaseRaw: raw } = require('../middleware/orgContext');
+  const { encrypt } = require('../utils/credentials');
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const dailyPath = require.resolve('../jobs/daily');
+  const quietLogs = async (fn) => {
+    const saved = { log: console.log, warn: console.warn, error: console.error };
+    console.log = console.warn = console.error = () => {};
+    try { return await fn(); } finally { Object.assign(console, saved); }
+  };
+
+  // The same source with one expression swapped, so a test can be shown to FAIL
+  // when the behaviour it guards is removed.
+  function loadMutantOf(rel, replacements) {
+    const file = require.resolve(rel);
+    let text = nodeFs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+    for (const [from, to] of replacements) {
+      assert.strictEqual(text.split(from).length - 1, 1, `mutation target must occur exactly once in ${rel}: ${from}`);
+      text = text.replace(from, () => to);
+    }
+    const m = new Module(file, module);
+    m.filename = file;
+    m.paths = Module._nodeModulePaths(path.dirname(file));
+    m._compile(text, file);
+    return m.exports;
+  }
+
+  async function withStore(tables, fn, uniques = {}) {
+    const savedAdmin = admin.from; const savedRaw = raw.from;
+    const store = fakeSupabaseStore(tables, uniques);
+    admin.from = store; raw.from = store;
+    try { return await fn(); } finally { admin.from = savedAdmin; raw.from = savedRaw; }
+  }
+
+  const ORG_A = 'org-a'; const ORG_B = 'org-b'; const ORG_C = 'org-c';
+  const U = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+  const ref = (n, ts = 1700000000000) => `REINST-${U(n)}-${ts}`;
+  const taskUniques = { re_tasks: [['organization_id', 'title']] };
+
+  // ── Item 1: failed workspaces are on the run record ────────────────────────
+  const daily = require('../jobs/daily');
+
+  test('cronRunErrors: a clean morning records the counts (failed: 0); a bad one names the workspaces and the step', () => {
+    assert.deepStrictEqual(daily.cronRunErrors(null), []);
+    assert.deepStrictEqual(daily.cronRunErrors({}), []);
+    const clean = daily.cronRunErrors({ workspaces: { total: 3, succeeded: 3, failed: [] } });
+    assert.deepStrictEqual(clean, [{ type: 'workspaces', total: 3, succeeded: 3, failed: 0, failed_ids: [], failed_steps: {} }]);
+    const bad = daily.cronRunErrors({ workspaces: { total: 3, succeeded: 1, failed: [{ id: 'o2', steps: ['brief'] }, { id: 'o3', steps: ['agent:sales', 'reconciliation'] }] } });
+    assert.strictEqual(bad[0].failed, 2);
+    assert.deepStrictEqual(bad[0].failed_ids, ['o2', 'o3']);
+    assert.deepStrictEqual(bad[0].failed_steps, { o2: ['brief'], o3: ['agent:sales', 'reconciliation'] });
+  });
+
+  test('cronRunErrors: the id list is capped but the counts stay exact; an enumeration failure and a truncated list are recorded', () => {
+    const many = Array.from({ length: daily.MAX_FAILED_IDS_RECORDED + 40 }, (_, i) => ({ id: `o${i}`, steps: ['brief'] }));
+    const [entry] = daily.cronRunErrors({ workspaces: { total: many.length, succeeded: 0, failed: many } });
+    assert.strictEqual(entry.failed, many.length, 'the count is exact');
+    assert.strictEqual(entry.failed_ids.length, daily.MAX_FAILED_IDS_RECORDED);
+    assert.strictEqual(entry.failed_ids_omitted, 40);
+    const e = daily.cronRunErrors({ enumerationError: 'rpc down', workspaces: { total: 0, succeeded: 0, failed: [] } });
+    assert.deepStrictEqual(e[0], { type: 'enumeration_failed', message: 'rpc down' });
+    const t = daily.cronRunErrors({ paystack: { truncations: [{ period_start: 'a', period_end: 'b', read: 2000, reported_total: 2500 }], workspaces_truncated: 4 } });
+    assert.deepStrictEqual(t, [{ type: 'paystack_truncated', period_start: 'a', period_end: 'b', read: 2000, reported_total: 2500, workspaces_affected: 4 }]);
+  });
+
+  // Runs the REAL runDailyJob over three workspaces, with the steps that talk to
+  // other services stubbed and two of them made to fail: o2's brief, o3's
+  // collections agent. `loadDaily` returns the daily.js module under test (the
+  // real one, or a mutant of it).
+  async function morning(loadDaily, { platformKey = 'sk_platform_test', rpcError = null, fetchStub = null } = {}) {
+    const aiBrief = require('../services/aiBrief');
+    const [collections, documents, sales, finance, market] = ['collectionsAgent', 'documentAgent', 'salesAgent', 'financeAgent', 'marketIntelAgent'].map((n) => require(`../services/${n}`));
+    const aiAssistant = require('../services/aiAssistantService');
+    const saved = {
+      brief: aiBrief.generateDailyBrief, c: collections.run, d: documents.run, s: sales.run, f: finance.runIfDue, m: market.runIfDue,
+      insight: aiAssistant.checkProactiveInsights, rpc: admin.rpc, rawRpc: raw.rpc, key: env.paystack.secretKey, fetch: global.fetch,
+    };
+    aiBrief.generateDailyBrief = async (orgId) => { if (orgId === 'o2') throw new Error('openai down'); };
+    collections.run = async (orgId) => { if (orgId === 'o3') throw new Error('whatsapp down'); };
+    documents.run = async () => {}; sales.run = async () => {}; finance.runIfDue = async () => {}; market.runIfDue = async () => {};
+    aiAssistant.checkProactiveInsights = async () => null;
+    const rpc = async (name) => (name === 'distinct_reservation_org_ids'
+      ? (rpcError ? { data: null, error: { message: rpcError } } : { data: [{ organization_id: 'o1' }, { organization_id: 'o2' }, { organization_id: 'o3' }], error: null })
+      : { data: [], error: null });
+    admin.rpc = rpc; raw.rpc = rpc;
+    env.paystack.secretKey = platformKey;
+    if (fetchStub) global.fetch = fetchStub;
+    delete require.cache[dailyPath];
+    const mod = loadDaily();
+    const tables = { re_cron_runs: [], re_org_settings: [], re_payments: [], re_installment_schedule: [], re_reconciliation_runs: [], re_reconciliation_items: [], re_tasks: [], re_client_errors: [] };
+    try {
+      return await quietLogs(() => withStore(tables, async () => {
+        await mod.recordedRun('daily_brief', mod.runDailyJob);
+        return { row: tables.re_cron_runs[0], tables };
+      }));
+    } finally {
+      aiBrief.generateDailyBrief = saved.brief; collections.run = saved.c; documents.run = saved.d; sales.run = saved.s;
+      finance.runIfDue = saved.f; market.runIfDue = saved.m; aiAssistant.checkProactiveInsights = saved.insight;
+      admin.rpc = saved.rpc; raw.rpc = saved.rawRpc; env.paystack.secretKey = saved.key; global.fetch = saved.fetch;
+      delete require.cache[dailyPath];
+    }
+  }
+  const emptyPaystack = async () => ({ ok: true, status: 200, text: async () => '', json: async () => ({ data: [], meta: { total: 0 } }) });
+
+  await testAsync('a morning where two of three workspaces failed is on the run record: counts, ids, and the step that failed', async () => {
+    const { row } = await morning(() => require('../jobs/daily'), { fetchStub: emptyPaystack });
+    assert.strictEqual(row.orgs_processed, 3);
+    assert.ok(row.finished_at, 'the run finished');
+    const entry = row.errors.find((e) => e.type === 'workspaces');
+    assert.ok(entry, JSON.stringify(row.errors));
+    assert.deepStrictEqual([entry.total, entry.succeeded, entry.failed], [3, 1, 2]);
+    assert.deepStrictEqual(entry.failed_ids.slice().sort(), ['o2', 'o3']);
+    assert.deepStrictEqual(entry.failed_steps, { o2: ['brief'], o3: ['agent:collections'] });
+  });
+
+  await testAsync('MUTATION: a brief failure that is not recorded leaves the workspace reading as fine — the test above fails on it', async () => {
+    const mutant = () => loadMutantOf('../jobs/daily', [["failedSteps.push('brief');", '']]);
+    const { row } = await morning(mutant, { fetchStub: emptyPaystack });
+    const entry = row.errors.find((e) => e.type === 'workspaces');
+    assert.deepStrictEqual(entry.failed_ids, ['o3'], 'the mutant forgets o2 — the real job does not');
+  });
+
+  await testAsync('the list of workspaces failing to load is recorded, not read as a quiet day', async () => {
+    const { row } = await morning(() => require('../jobs/daily'), { rpcError: 'statement timeout', fetchStub: emptyPaystack });
+    assert.strictEqual(row.orgs_processed, 0);
+    assert.deepStrictEqual(row.errors.find((e) => e.type === 'enumeration_failed'), { type: 'enumeration_failed', message: 'statement timeout' });
+  });
+
+  await testAsync('a job that throws still records the message, as before', async () => {
+    const tables = { re_cron_runs: [] };
+    await quietLogs(() => withStore(tables, async () => {
+      await assert.rejects(daily.recordedRun('daily_brief', async () => { throw new Error('boom'); }), /boom/);
+    }));
+    assert.deepStrictEqual(tables.re_cron_runs[0].errors, ['boom']);
+    assert.ok(tables.re_cron_runs[0].finished_at);
+  });
+
+  await testAsync('Health: each job\'s own latest run is returned, so an hourly run cannot hide a bad morning', async () => {
+    const at = (h) => `2026-12-11T${String(h).padStart(2, '0')}:00:00Z`;
+    const bad = [{ type: 'workspaces', total: 3, succeeded: 1, failed: 2, failed_ids: ['o2', 'o3'], failed_steps: {} }];
+    const tables = {
+      re_cron_runs: [
+        { id: 'r1', job_name: 'daily_brief', started_at: at(6), finished_at: at(6), errors: [] },
+        { id: 'r2', job_name: 'daily_brief', started_at: at(7), finished_at: at(8), errors: bad },
+        ...[8, 9, 10, 11].map((h) => ({ id: `h${h}`, job_name: 'scheduled_messages', started_at: at(h), finished_at: at(h), errors: [] })),
+      ],
+      re_agent_actions: [], re_notifications: [], schema_migrations: [],
+    };
+    const out = await withStore(tables, () => adminService.health());
+    const byName = Object.fromEntries(out.cron_jobs.map((j) => [j.job_name, j.run]));
+    assert.strictEqual(byName.daily_brief.id, 'r2', 'the newest daily_brief, not the newest row overall');
+    assert.deepStrictEqual(byName.daily_brief.errors, bad);
+    assert.strictEqual(byName.scheduled_messages.id, 'h11');
+    assert.strictEqual(byName.evening_sweep, null);
+  });
+
+  test('the admin Health page paints the failed workspaces and a cut-short Paystack list, escaped', () => {
+    const src = nodeFs.readFileSync(path.join(__dirname, '..', '..', 'frontend', 'admin.js'), 'utf8');
+    assert.ok(/cronJobsCard\(d\) \+/.test(src), 'the card is part of the Health page');
+    const a = src.indexOf('function cronRunResult'); const b = src.indexOf('function cronJobsCard');
+    assert.ok(a > 0 && b > a);
+    const cronRunResult = new Function(`${src.slice(a, b)}; return cronRunResult;`)();
+    const ok = cronRunResult({ finished_at: 'x', errors: [{ type: 'workspaces', total: 5, succeeded: 5, failed: 0, failed_ids: [] }] });
+    assert.strictEqual(ok.tone, 'good');
+    const bad = cronRunResult({ finished_at: 'x', errors: [{ type: 'workspaces', total: 5, succeeded: 3, failed: 2, failed_ids: ['o2', 'o3'], failed_steps: { o2: ['brief'], o3: ['agent:sales'] } }] });
+    assert.strictEqual(bad.tone, 'bad');
+    assert.strictEqual(bad.label, '2 of 5 workspaces failed');
+    assert.deepStrictEqual(bad.lines, ['o2 — brief', 'o3 — agent:sales']);
+    const cut = cronRunResult({ finished_at: 'x', errors: [{ type: 'paystack_truncated', read: 2000, reported_total: 2500, period_start: 'a', period_end: 'b' }] });
+    assert.strictEqual(cut.tone, 'warn');
+    assert.strictEqual(cronRunResult(null).tone, 'off');
+    assert.strictEqual(cronRunResult({ finished_at: null, errors: [] }).label, 'Did not finish');
+    assert.strictEqual(cronRunResult({ finished_at: 'x', errors: ['boom'] }).tone, 'bad', 'a job-level throw is a failure');
+    assert.ok(/esc\(line\)/.test(src.slice(b, b + 1500)), 'free text is escaped on the way in');
+  });
+
+  // ── Item 3: one Paystack read per key, and a cut-short list proves nothing ──
+  const pagedFetch = (total, calls, { withMeta = true } = {}) => async (url) => {
+    const page = Number(new URL(url).searchParams.get('page'));
+    calls.push(page);
+    const from = (page - 1) * 100;
+    const n = Math.max(0, Math.min(100, total - from));
+    const data = Array.from({ length: n }, (_, i) => ({ reference: ref(1000 + from + i), amount: 100000, paid_at: '2026-12-05T10:00:00Z' }));
+    return { ok: true, status: 200, text: async () => '', json: async () => ({ data, meta: withMeta ? { total } : {} }) };
+  };
+  const ownKeyTables = (extra = {}) => ({
+    re_org_settings: [{ organization_id: ORG_A, paystack_secret_key_encrypted: encrypt('sk_own_test') }],
+    re_installment_schedule: [],
+    // One recorded Paystack payment whose reference is NOT among the generated transactions.
+    re_payments: [{ id: 'pa1', organization_id: ORG_A, method: 'paystack', paystack_reference: ref(1), amount: 1000, paid_at: '2026-12-05T10:00:00Z', voided_at: null }],
+    re_reconciliation_runs: [], re_reconciliation_items: [], re_tasks: [], re_client_errors: [],
+    ...extra,
+  });
+  const NOW = new Date('2026-12-09T06:00:00Z');
+
+  async function scenario(mod, total, { withMeta = true } = {}) {
+    const savedFetch = global.fetch;
+    const calls = [];
+    global.fetch = pagedFetch(total, calls, { withMeta });
+    clientErrors.resetServerErrorState();
+    const tables = ownKeyTables();
+    try {
+      const out = await quietLogs(() => withStore(tables, () => mod.runScheduledForOrg(ORG_A, { now: NOW }), taskUniques));
+      return { out, tables, calls };
+    } finally { global.fetch = savedFetch; }
+  }
+  const notFoundTasks = (tables) => tables.re_tasks.filter((t) => /not found at Paystack/.test(t.title));
+
+  await testAsync('a COMPLETE list that lacks a recorded payment files the "not found at Paystack" task (the control for the truncation test)', async () => {
+    const { out, tables } = await scenario(recon, 50);
+    assert.strictEqual(out.truncated, false);
+    assert.strictEqual(notFoundTasks(tables).length, 1);
+    assert.strictEqual(tables.re_client_errors.length, 0, 'no warning when nothing was cut');
+  });
+
+  await testAsync('a TRUNCATED list never produces a "not found at Paystack" task: the payment is marked unverified, listed, and warned about', async () => {
+    const { out, tables, calls } = await scenario(recon, 2500);
+    assert.strictEqual(out.truncated, true);
+    assert.strictEqual(calls.length, recon.MAX_PAYSTACK_PAGES, 'it read the pages up to the cap and no more');
+    assert.strictEqual(notFoundTasks(tables).length, 0, 'absence from a partial list is not evidence');
+    // Facts that ARE in the list still become tasks (capped per run).
+    assert.strictEqual(tables.re_tasks.filter((t) => /is not recorded in Archta/.test(t.title)).length, recon.MAX_TASKS_PER_RUN);
+    // The unverified payment is still on the stored run, with the reason, and the flag is not a column.
+    const item = tables.re_reconciliation_items.find((i) => i.payment_id === 'pa1');
+    assert.strictEqual(item.status, 'unmatched');
+    assert.strictEqual(item.notes, recon.UNVERIFIED_NOTE);
+    assert.ok(tables.re_reconciliation_items.every((i) => !('unverified' in i)));
+    // The visible warning: the server-errors feed.
+    assert.strictEqual(tables.re_client_errors.length, 1);
+    const w = tables.re_client_errors[0];
+    assert.strictEqual(w.app, 'server');
+    assert.strictEqual(w.screen, 'JOB reconciliation');
+    assert.ok(/^warning: .*read only 2000 of 2500/.test(w.message), w.message);
+    assert.ok(!/sk_/.test(JSON.stringify(w)), 'no key material in the feed');
+  });
+
+  await testAsync('MUTATION: a matcher that ignores the truncation files the false "not found" task — the test above fails on it', async () => {
+    const mutant = loadMutantOf('../services/reconciliationService', [['matchByReference(archtaPayments || [], providerScoped, { truncated })', 'matchByReference(archtaPayments || [], providerScoped, { truncated: false })']]);
+    const { tables } = await scenario(mutant, 2500);
+    assert.ok(notFoundTasks(tables).length > 0, 'the mutant files it — the real code does not');
+  });
+
+  await testAsync('MUTATION: with the truncation warning removed, no row reaches the feed — the test above fails on it', async () => {
+    const mutant = loadMutantOf('../services/reconciliationService', [['if (result.truncated) await warnTruncated({ ...result, periodStart, periodEnd });', '']]);
+    const { out, tables } = await scenario(mutant, 2500);
+    assert.strictEqual(out.truncated, true, 'the mutant still knows it was cut');
+    assert.strictEqual(tables.re_client_errors.length, 0, 'but says nothing — the real code files one warning');
+  });
+
+  test('taskForItem refuses an unverified item, whether it still carries the flag or came back from the database without it', () => {
+    const base = { status: 'unmatched', payment_id: 'p', provider_reference: ref(1), archta_amount: 1000, provider_amount: null };
+    assert.strictEqual(recon.taskForItem({ ...base, unverified: true, notes: 'x' }), null);
+    assert.strictEqual(recon.taskForItem({ ...base, notes: recon.UNVERIFIED_NOTE }), null);
+    assert.strictEqual(recon.taskForItem({ ...base, notes: 'No matching Paystack transaction found for this reference in the given period.' }).kind, 'missing_at_paystack');
+  });
+
+  test('matchByReference: only a payment ABSENT from a truncated list is unverified; matches, mismatches and unrecorded transactions stay facts', () => {
+    const archta = [{ id: 'a', amount: 10, paystack_reference: 'REINST-a' }, { id: 'b', amount: 10, paystack_reference: 'REINST-b' }, { id: 'c', amount: 10, paystack_reference: 'REINST-c' }];
+    const provider = [{ reference: 'REINST-a', amount: 10 }, { reference: 'REINST-b', amount: 99 }, { reference: 'REINST-z', amount: 5 }];
+    const byId = (items) => Object.fromEntries(items.map((i) => [i.payment_id || i.provider_reference, i]));
+    const cut = byId(recon.matchByReference(archta, provider, { truncated: true }));
+    assert.strictEqual(cut.a.status, 'matched');
+    assert.strictEqual(cut.b.status, 'mismatched');
+    assert.strictEqual(cut.c.unverified, true);
+    assert.strictEqual(cut['REINST-z'].status, 'unmatched');
+    assert.ok(!cut['REINST-z'].unverified, 'a transaction Paystack HAS is a fact whatever the cut');
+    const whole = byId(recon.matchByReference(archta, provider));
+    assert.ok(!whole.c.unverified && /No matching Paystack/.test(whole.c.notes));
+  });
+
+  await testAsync('the page cap boundary: exactly the cap is complete, one more is truncated; a list with no total is followed while pages are full', async () => {
+    const run = async (total, opts) => {
+      const calls = [];
+      const savedFetch = global.fetch; global.fetch = pagedFetch(total, calls, opts);
+      clientErrors.resetServerErrorState();
+      try {
+        return await quietLogs(() => withStore(ownKeyTables(), () => recon.runPaystackReconciliation(ORG_A, { periodStart: '2026-12-02', periodEnd: '2026-12-08' })));
+      } finally { global.fetch = savedFetch; }
+    };
+    const exact = await run(recon.MAX_PAYSTACK_PAGES * 100);
+    assert.strictEqual(exact.truncated, false);
+    assert.strictEqual(exact.paystack_read, 2000);
+    const over = await run(recon.MAX_PAYSTACK_PAGES * 100 + 1);
+    assert.strictEqual(over.truncated, true);
+    assert.strictEqual(over.paystack_reported_total, 2001);
+    // No meta.total: used to stop after page 1 and call a 250-transaction list complete.
+    const noTotal = await run(250, { withMeta: false });
+    assert.strictEqual(noTotal.paystack_read, 250);
+    assert.strictEqual(noTotal.truncated, false);
+    const noTotalCut = await run(5000, { withMeta: false });
+    assert.strictEqual(noTotalCut.truncated, true);
+    assert.strictEqual(noTotalCut.paystack_reported_total, null);
+  });
+
+  // Three workspaces on the PLATFORM key.
+  const platformTables = () => ({
+    re_org_settings: [],
+    re_installment_schedule: [{ id: U(1), organization_id: ORG_A }, { id: U(2), organization_id: ORG_B }, { id: U(3), organization_id: ORG_C }],
+    re_payments: [], re_reconciliation_runs: [], re_reconciliation_items: [], re_tasks: [], re_client_errors: [],
+  });
+  const smallList = [{ reference: ref(1), amount: 100000, paid_at: '2026-12-05T10:00:00Z' }, { reference: ref(2), amount: 200000, paid_at: '2026-12-05T10:00:00Z' }];
+
+  async function sharedRun(mod, { total = 2, useCache = true } = {}) {
+    const savedFetch = global.fetch; const savedKey = env.paystack.secretKey;
+    env.paystack.secretKey = 'sk_platform_test';
+    const calls = [];
+    global.fetch = total === 2
+      ? async (url) => { calls.push(url); return { ok: true, status: 200, text: async () => '', json: async () => ({ data: smallList, meta: { total: 2 } }) }; }
+      : pagedFetch(total, calls);
+    clientErrors.resetServerErrorState();
+    const tables = platformTables();
+    try {
+      const cache = mod.createTransactionCache();
+      const outs = await quietLogs(() => withStore(tables, () => Promise.all([ORG_A, ORG_B, ORG_C].map((o) =>
+        mod.runScheduledForOrg(o, { now: NOW, transactionCache: useCache ? cache : null }))), taskUniques));
+      return { outs, calls, cache, tables };
+    } finally { global.fetch = savedFetch; env.paystack.secretKey = savedKey; }
+  }
+
+  await testAsync('three workspaces on the platform key read Paystack ONCE between them, each still scoped to its own payments', async () => {
+    const { outs, calls, cache, tables } = await sharedRun(recon);
+    assert.strictEqual(calls.length, 1, `one page fetched, not three: ${calls.length}`);
+    assert.deepStrictEqual({ ...cache.stats }, { fetches: 1, hits: 2 });
+    assert.ok(outs.every((o) => o.skipped === false));
+    // Scoping is unchanged: A's run holds A's transaction only.
+    const refsOf = (org) => tables.re_reconciliation_items.filter((i) => i.organization_id === org).map((i) => i.provider_reference);
+    assert.deepStrictEqual(refsOf(ORG_A), [ref(1)]);
+    assert.deepStrictEqual(refsOf(ORG_B), [ref(2)]);
+    assert.deepStrictEqual(refsOf(ORG_C), []);
+  });
+
+  await testAsync('without the shared cache each workspace reads again (so the test above can tell)', async () => {
+    const { calls } = await sharedRun(recon, { useCache: false });
+    assert.strictEqual(calls.length, 3);
+  });
+
+  await testAsync('MUTATION: a cache that never hits reads three times — the sharing test fails on it', async () => {
+    const mutant = loadMutantOf('../services/reconciliationService', [['if (hit) { stats.hits += 1; return hit.promise; }', 'if (false) { stats.hits += 1; return hit.promise; }']]);
+    const { calls } = await sharedRun(mutant);
+    assert.strictEqual(calls.length, 3);
+  });
+
+  await testAsync('a list cut short is read once and warned about ONCE however many workspaces share it, and recorded on the cache', async () => {
+    const { calls, cache, tables, outs } = await sharedRun(recon, { total: 2500 });
+    assert.strictEqual(calls.length, recon.MAX_PAYSTACK_PAGES, 'one read of 20 pages, not three');
+    assert.strictEqual(cache.truncations.length, 1);
+    assert.deepStrictEqual(cache.truncations[0], { period_start: '2026-12-02', period_end: '2026-12-08', read: 2000, reported_total: 2500 });
+    assert.strictEqual(tables.re_client_errors.length, 1);
+    assert.ok(outs.every((o) => o.truncated === true));
+  });
+
+  await testAsync('createTransactionCache keys by key AND period, and shares a failed read rather than retrying it per workspace', async () => {
+    const savedFetch = global.fetch;
+    let n = 0;
+    global.fetch = async () => { n += 1; return { ok: false, status: 500, text: async () => 'down', json: async () => ({}) }; };
+    try {
+      const cache = recon.createTransactionCache();
+      const results = await quietLogs(() => Promise.allSettled([1, 2, 3].map(() => cache.get('sk_a', '2026-12-01', '2026-12-07'))));
+      assert.ok(results.every((r) => r.status === 'rejected' && /Paystack 500/.test(r.reason.message)));
+      assert.strictEqual(n, 1, 'one request for three workspaces');
+      await quietLogs(() => Promise.allSettled([cache.get('sk_b', '2026-12-01', '2026-12-07'), cache.get('sk_a', '2026-12-02', '2026-12-08')]));
+      assert.strictEqual(n, 3, 'another key and another period are their own reads');
+    } finally { global.fetch = savedFetch; }
+  });
+
+  await testAsync('the whole daily job: three workspaces on the platform key make one Paystack request', async () => {
+    const calls = [];
+    const counting = async (url) => { calls.push(url); return emptyPaystack(); };
+    const { row } = await morning(() => require('../jobs/daily'), { fetchStub: counting });
+    assert.strictEqual(calls.length, 1, `not one request per workspace: ${calls.length}`);
+    assert.ok(!row.errors.some((e) => e.type === 'paystack_truncated'));
+  });
+
+  await testAsync('the whole daily job: a cut-short Paystack list is on the run record AND in the feed, and does not mark the workspaces as failed', async () => {
+    // The feed drops a warning it has already filed in the last 10 minutes, and an earlier test
+    // files the same words when "today" is 9 Dec 2026 (the same seven-day window).
+    clientErrors.resetServerErrorState();
+    const calls = [];
+    const { row, tables } = await morning(() => require('../jobs/daily'), { fetchStub: pagedFetch(2500, calls) });
+    assert.strictEqual(calls.length, recon.MAX_PAYSTACK_PAGES);
+    const cut = row.errors.find((e) => e.type === 'paystack_truncated');
+    assert.ok(cut, JSON.stringify(row.errors));
+    assert.deepStrictEqual([cut.read, cut.reported_total, cut.workspaces_affected], [2000, 2500, 3]);
+    assert.strictEqual(tables.re_client_errors.filter((r) => r.screen === 'JOB reconciliation').length, 1);
+    assert.deepStrictEqual(row.errors.find((e) => e.type === 'workspaces').failed_ids.slice().sort(), ['o2', 'o3'], 'only the two real failures');
+  });
+
+  await testAsync('reportJobWarning: same table and dedupe as a request error, scrubbed, never throws', async () => {
+    clientErrors.resetServerErrorState();
+    const tables = { re_client_errors: [] };
+    await withStore(tables, async () => {
+      assert.deepStrictEqual(await clientErrors.reportJobWarning('reconciliation', 'cut for buyer@example.com 12345678901'), { recorded: true });
+      assert.deepStrictEqual(await clientErrors.reportJobWarning('reconciliation', 'cut for buyer@example.com 12345678901'), { recorded: false, reason: 'duplicate' });
+    });
+    assert.strictEqual(tables.re_client_errors.length, 1);
+    assert.ok(!/buyer@example|12345678901/.test(tables.re_client_errors[0].message));
+    const savedFrom = raw.from;
+    raw.from = () => { throw new Error('db down'); };
+    try {
+      clientErrors.resetServerErrorState();
+      const out = await quietLogs(() => clientErrors.reportJobWarning('x', 'y'));
+      assert.deepStrictEqual(out, { recorded: false, reason: 'failed' });
+    } finally { raw.from = savedFrom; }
+  });
+
+  // ── Item 5: the hourly jobs do not overlap ─────────────────────────────────
+  test('the two hourly jobs are scheduled with noOverlap; the daily and evening jobs are as they were', () => {
+    const plan = Object.fromEntries(daily.buildSchedule().map((j) => [j.key, j]));
+    assert.strictEqual(plan.scheduledMessages.options.noOverlap, true);
+    assert.strictEqual(plan.scheduledCampaigns.options.noOverlap, true);
+    assert.strictEqual(plan.daily.options.noOverlap, undefined);
+    assert.strictEqual(plan.evening.options.noOverlap, undefined);
+    for (const job of Object.values(plan)) {
+      assert.strictEqual(job.options.timezone, 'Africa/Lagos', job.key);
+      assert.strictEqual(typeof job.handler, 'function');
+    }
+    assert.strictEqual(plan.scheduledMessages.expression, env.cron.scheduledMessagesSchedule);
+  });
+
+  // node-cron decides "still running" from the promise its callback returns, so
+  // this runs the handler under the real scheduler: a slow job, a tick every
+  // second, and a count of how many times it STARTED.
+  async function startsUnderCron(makeHandlerFn, options) {
+    let starts = 0;
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const tables = { re_cron_runs: [] };
+    const task = await withStore(tables, async () => {
+      const handler = makeHandlerFn('overlap_probe', async () => { starts += 1; await gate; }, '[probe]');
+      const t = cronLib.schedule('* * * * * *', handler, options);
+      const began = Date.now();
+      while (starts === 0 && Date.now() - began < 4000) await wait(50);
+      await wait(2300); // two more ticks while the first run is still going
+      return t;
+    });
+    const counted = starts;
+    release();
+    await wait(150);
+    task.stop();
+    return counted;
+  }
+
+  await testAsync('under real node-cron a tick that finds the last run still going is skipped with noOverlap, and runs without it', async () => {
+    const withGuard = await quietLogs(() => startsUnderCron(daily.makeHandler, { timezone: 'Africa/Lagos', noOverlap: true }));
+    assert.strictEqual(withGuard, 1, 'later ticks were skipped');
+    const without = await quietLogs(() => startsUnderCron(daily.makeHandler, { timezone: 'Africa/Lagos' }));
+    assert.ok(without >= 2, `without the option it overlaps (started ${without}x)`);
+  });
+
+  await testAsync('MUTATION: a handler that does not RETURN the run makes noOverlap do nothing — the test above fails on it', async () => {
+    const mutant = loadMutantOf('../jobs/daily', [[
+      "return () => recordedRun(jobName, fn).catch((err) => console.error(`${tag} failed:`, err.message));",
+      "return () => { recordedRun(jobName, fn).catch((err) => console.error(`${tag} failed:`, err.message)); };",
+    ]]);
+    const counted = await quietLogs(() => startsUnderCron(mutant.makeHandler, { timezone: 'Africa/Lagos', noOverlap: true }));
+    assert.ok(counted >= 2, `the option is set but the run is invisible to the scheduler (started ${counted}x)`);
+  });
+
+  // ── npm test reaches every suite ───────────────────────────────────────────
+  test('npm test runs syntax, logic AND schema through the runner, not a && chain that stops at the first failure', () => {
+    const pkg = JSON.parse(nodeFs.readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8'));
+    assert.strictEqual(pkg.scripts.test, 'node scripts/run-tests.js');
+    assert.ok(!/&&/.test(pkg.scripts.test));
+    const { SUITES } = require('../../scripts/run-tests');
+    assert.deepStrictEqual(SUITES.map(([name]) => name), ['syntax', 'logic', 'funnel', 'velocity', 'schema']);
+    for (const [, file] of SUITES) assert.ok(nodeFs.existsSync(path.join(__dirname, '..', '..', file)), file);
+    assert.strictEqual(pkg.scripts['test:schema'], 'node src/test/schema.test.js', 'each suite is still runnable alone');
+  });
+
+  test('the runner runs the suites AFTER a failing one, reports which failed, and a clean run reports none', () => {
+    const os = require('os');
+    const { runSuites } = require('../../scripts/run-tests');
+    const dir = nodeFs.mkdtempSync(path.join(os.tmpdir(), 'run-tests-'));
+    try {
+      const mark = path.join(dir, 'ran.txt');
+      const write = (name, code) => { const f = path.join(dir, name); nodeFs.writeFileSync(f, code); return f; };
+      const fails = write('fails.js', 'process.exit(1);');
+      const crash = write('crash.js', 'throw new Error("boom");');
+      const later = write('later.js', `require('fs').appendFileSync(${JSON.stringify(mark)}, 'later;');`);
+      const results = runSuites([['one', fails], ['two', crash], ['three', later]], { stdio: 'ignore', log: () => {} });
+      assert.deepStrictEqual(results.map((r) => [r.name, r.failed]), [['one', true], ['two', true], ['three', false]]);
+      assert.strictEqual(nodeFs.readFileSync(mark, 'utf8'), 'later;', 'the suite after two failures still ran');
+      const clean = runSuites([['three', later]], { stdio: 'ignore', log: () => {} });
+      assert.ok(clean.every((r) => !r.failed));
+      const missing = runSuites([['gone', path.join(dir, 'nope.js')]], { stdio: 'ignore', log: () => {} });
+      assert.strictEqual(missing[0].failed, true, 'a suite that cannot run is a failure, not a pass');
+    } finally { nodeFs.rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+async function runPdfPoolTests() {
+  section('PDF pool — shared browser, concurrency cap, timeouts, crash retry, idle close, fallback');
+  const nodeFs = require('fs');
+  const Module = require('module');
+  const { PdfRenderPool, createPdfPool, renderHtmlToPdf, _getDefaultPool, _resetDefaultPool } = require('../services/pdfAdapter');
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const quiet = { idleMs: 0, queueTimeoutMs: 2000, renderTimeoutMs: 2000, maxRendersPerBrowser: 100000 };
+
+  // The same source as the real module, with one expression swapped, so a test
+  // can be proven to FAIL when the behaviour it guards is removed.
+  function loadMutatedAdapter(from, to) {
+    const file = require.resolve('../services/pdfAdapter');
+    const src = nodeFs.readFileSync(file, 'utf8');
+    assert.ok(src.includes(from), `mutation target not found in pdfAdapter.js: ${from}`);
+    const m = new Module(file, module);
+    m.filename = file;
+    m.paths = Module._nodeModulePaths(path.dirname(file));
+    m._compile(src.replace(from, to), file);
+    return m.exports;
+  }
+
+  async function capScenario(Pool, cap, n) {
+    const fake = makePdfFake({ pdfMs: 15 });
+    const pool = new Pool({ ...quiet, maxConcurrent: cap, launch: fake.launch });
+    const out = await Promise.all(Array.from({ length: n }, (_, i) => pool.render(`doc${i}`)));
+    await pool.close();
+    return { peak: fake.state.peakOpen, out, launches: fake.state.browsers.length, open: fake.state.openPages.size };
+  }
+
+  await testAsync('the cap holds: 12 renders against a cap of 3 never have more than 3 pages open, on one browser', async () => {
+    const r = await capScenario(PdfRenderPool, 3, 12);
+    assert.strictEqual(r.peak, 3, `peak open pages ${r.peak}`);
+    assert.strictEqual(r.launches, 1);
+    assert.strictEqual(r.out.length, 12);
+    assert.strictEqual(r.open, 0);
+  });
+
+  await testAsync('the cap is configurable and the default is 3', async () => {
+    assert.strictEqual((await capScenario(PdfRenderPool, 1, 5)).peak, 1);
+    assert.strictEqual((await capScenario(PdfRenderPool, 5, 20)).peak, 5);
+    assert.strictEqual(new PdfRenderPool().maxConcurrent, 3);
+  });
+
+  await testAsync('MUTATION: with the cap check removed, the cap test fails (it can tell the difference)', async () => {
+    const Mutant = loadMutatedAdapter('if (this._active < this.maxConcurrent) {', 'if (true) {').PdfRenderPool;
+    const r = await capScenario(Mutant, 3, 12);
+    assert.ok(r.peak > 3, `the mutated pool still held the cap (peak ${r.peak}), so the cap test proves nothing`);
+  });
+
+  await testAsync('MUTATION: with page.close() removed, the leak check fails', async () => {
+    const Mutant = loadMutatedAdapter('await page.close().catch(() => {});', '/* removed */').PdfRenderPool;
+    const fake = makePdfFake();
+    const pool = new Mutant({ ...quiet, launch: fake.launch });
+    await Promise.all(Array.from({ length: 6 }, (_, i) => pool.render(`doc${i}`)));
+    assert.ok(fake.state.openPages.size > 0, 'the mutated pool closed its pages anyway');
+  });
+
+  await testAsync('a render that waits too long for a slot fails with PDF_QUEUE_TIMEOUT, and the stuck one cannot block the rest for ever', async () => {
+    const fake = makePdfFake();
+    const pool = new PdfRenderPool({ ...quiet, maxConcurrent: 1, queueTimeoutMs: 40, renderTimeoutMs: 250, launch: fake.launch });
+    const stuck = pool.render('HANG-1').catch((e) => e);
+    await wait(5);
+    const waiter = await pool.render('doc-waiting').then(() => null, (e) => e);
+    assert.ok(waiter && waiter.code === 'PDF_QUEUE_TIMEOUT', `waiter got ${waiter && waiter.code}`);
+    assert.strictEqual(pool._queue.length, 0, 'the timed-out waiter is removed from the queue');
+    const stuckErr = await stuck;
+    assert.strictEqual(stuckErr.code, 'PDF_RENDER_TIMEOUT');
+    // The slot came back: the next receipt renders, on a fresh browser.
+    const buf = await pool.render('doc-after');
+    assert.ok(buf.toString().startsWith('pdf:'));
+    assert.strictEqual(pool._active, 0);
+    assert.strictEqual(fake.state.openPages.size, 0);
+    await pool.close();
+  });
+
+  await testAsync('a timed-out render rejects like any PDF failure (a plain Error), closes its page and retires the wedged browser', async () => {
+    const fake = makePdfFake();
+    const pool = new PdfRenderPool({ ...quiet, renderTimeoutMs: 30, launch: fake.launch });
+    const err = await pool.render('HANG-2').then(() => null, (e) => e);
+    assert.ok(err instanceof Error && err.code === 'PDF_RENDER_TIMEOUT', String(err));
+    await wait(10);
+    assert.strictEqual(fake.state.openPages.size, 0);
+    assert.strictEqual(fake.state.browsers[0].closed, true, 'the wedged browser is closed');
+    assert.strictEqual(pool.stats.renderTimeouts, 1);
+    // …and it is not retried (a stuck document would only stick again).
+    assert.strictEqual(fake.state.browsers.length, 1);
+    await pool.render('doc-ok');
+    assert.strictEqual(fake.state.browsers.length, 2);
+    await pool.close();
+  });
+
+  await testAsync('a render that fails for its own reasons is rejected as before, not retried, and its page is closed', async () => {
+    const fake = makePdfFake();
+    const pool = new PdfRenderPool({ ...quiet, launch: fake.launch });
+    const err = await pool.render('FAIL-1').then(() => null, (e) => e);
+    assert.strictEqual(err.message, 'bad template');
+    assert.strictEqual(pool.stats.retries, 0);
+    assert.strictEqual(fake.state.openPages.size, 0);
+    assert.strictEqual(fake.state.browsers.length, 1);
+    await pool.close();
+  });
+
+  await testAsync('a browser that crashes mid-render: the render is retried ONCE on a fresh browser and succeeds', async () => {
+    const fake = makePdfFake({ crashBudget: 1 });
+    const pool = new PdfRenderPool({ ...quiet, launch: fake.launch });
+    const buf = await pool.render('CRASH-1');
+    assert.strictEqual(buf.toString(), 'pdf:b2:CRASH-1');
+    assert.strictEqual(fake.state.browsers.length, 2);
+    assert.strictEqual(pool.stats.crashes, 1);
+    assert.strictEqual(pool.stats.retries, 1);
+    await wait(10);
+    assert.strictEqual(fake.state.openPages.size, 0);
+    await pool.close();
+  });
+
+  await testAsync('a crash that takes down several renders at once costs ONE relaunch, and all of them are retried', async () => {
+    const fake = makePdfFake({ crashBudget: 1, pdfMs: 30 });
+    const pool = new PdfRenderPool({ ...quiet, launch: fake.launch });
+    const out = await Promise.all(['CRASH-a', 'doc-b', 'doc-c'].map((h) => pool.render(h)));
+    assert.deepStrictEqual(out.map((b) => b.toString()), ['pdf:b2:CRASH-a', 'pdf:b2:doc-b', 'pdf:b2:doc-c']);
+    assert.strictEqual(fake.state.browsers.length, 2, 'one fresh browser, not one per failed render');
+    await pool.close();
+  });
+
+  await testAsync('two crashes in a row fail the render (one retry, not a loop) and leave no page or slot behind', async () => {
+    const fake = makePdfFake({ crashBudget: 2 });
+    const pool = new PdfRenderPool({ ...quiet, launch: fake.launch });
+    const err = await pool.render('CRASH-2').then(() => null, (e) => e);
+    assert.ok(err && /Target closed/.test(err.message), String(err));
+    assert.strictEqual(fake.state.browsers.length, 2);
+    assert.strictEqual(pool._active, 0);
+    await wait(10);
+    assert.strictEqual(fake.state.openPages.size, 0);
+    // Both dead browsers are closed — the one the retry ran on as well.
+    assert.deepStrictEqual(fake.state.browsers.map((b) => b.closed), [true, true]);
+    // The pool is still usable afterwards.
+    assert.ok((await pool.render('doc-after')).toString().startsWith('pdf:b3'));
+    await pool.close();
+  });
+
+  await testAsync('idle close: the browser closes after the idle period and the next render relaunches', async () => {
+    const fake = makePdfFake();
+    const pool = new PdfRenderPool({ ...quiet, idleMs: 30, launch: fake.launch });
+    await pool.render('doc-1');
+    assert.strictEqual(fake.state.browsers[0].closed, false, 'still warm right after a render');
+    await wait(100);
+    assert.strictEqual(fake.state.browsers[0].closed, true);
+    assert.strictEqual(pool.stats.idleCloses, 1);
+    await pool.render('doc-2');
+    assert.strictEqual(fake.state.browsers.length, 2);
+    assert.strictEqual(fake.state.browsers[1].closed, false);
+    await pool.close();
+  });
+
+  await testAsync('idle close never fires under a render in progress, and a new render cancels a pending one', async () => {
+    const fake = makePdfFake({ pdfMs: 80 });
+    const pool = new PdfRenderPool({ ...quiet, idleMs: 30, launch: fake.launch });
+    const buf = await pool.render('doc-long');
+    assert.ok(buf.toString().startsWith('pdf:b1'), 'a render longer than the idle period still finished on its own browser');
+    await wait(15);
+    await pool.render('doc-again');
+    assert.strictEqual(fake.state.browsers.length, 1, 'rendering again inside the idle window reuses the browser');
+    await pool.close();
+  });
+
+  await testAsync('a browser that disconnects while idle is replaced on the next render', async () => {
+    const fake = makePdfFake();
+    const pool = new PdfRenderPool({ ...quiet, launch: fake.launch });
+    await pool.render('doc-1');
+    fake.state.browsers[0].crash();
+    assert.ok((await pool.render('doc-2')).toString().startsWith('pdf:b2'));
+    assert.strictEqual(pool.stats.crashes, 0, 'nothing was retried: the dead browser was never handed out');
+    await pool.close();
+  });
+
+  await testAsync('the browser is replaced after maxRendersPerBrowser renders, and the old one is closed', async () => {
+    const fake = makePdfFake();
+    const pool = new PdfRenderPool({ ...quiet, maxRendersPerBrowser: 4, launch: fake.launch });
+    for (let i = 0; i < 10; i++) await pool.render(`doc${i}`);
+    await wait(10);
+    assert.strictEqual(fake.state.browsers.length, 3);
+    assert.deepStrictEqual(fake.state.browsers.map((b) => b.closed), [true, true, false]);
+    await pool.close();
+  });
+
+  await testAsync('fallback: if the shared browser cannot start, the render runs on a one-off browser, which is closed after', async () => {
+    const dead = makePdfFake({ launchFails: true });
+    const backup = makePdfFake();
+    const pool = new PdfRenderPool({ ...quiet, launch: dead.launch, fallbackLaunch: backup.launch });
+    const buf = await pool.render('doc-1');
+    assert.ok(buf.toString().startsWith('pdf:b1'));
+    assert.strictEqual(pool.stats.fallbacks, 1);
+    assert.strictEqual(backup.state.browsers[0].closed, true);
+    assert.strictEqual(backup.state.openPages.size, 0);
+  });
+
+  await testAsync('fallback: with nowhere to fall back to, or the one-off launch failing too, the render rejects with the launch error', async () => {
+    const dead = makePdfFake({ launchFails: true });
+    const noFallback = new PdfRenderPool({ ...quiet, launch: dead.launch, fallback: false });
+    const e1 = await noFallback.render('doc').then(() => null, (e) => e);
+    assert.strictEqual(e1.message, 'chromium could not start');
+    const bothDead = new PdfRenderPool({ ...quiet, launch: dead.launch, fallbackLaunch: dead.launch });
+    const e2 = await bothDead.render('doc').then(() => null, (e) => e);
+    assert.strictEqual(e2.message, 'chromium could not start');
+    assert.strictEqual(bothDead._active, 0, 'the slot is released even when nothing could render');
+  });
+
+  await testAsync('fallback: a crash whose retry cannot relaunch falls back to a one-off browser', async () => {
+    let n = 0;
+    const real = makePdfFake({ crashBudget: 1 });
+    const backup = makePdfFake();
+    const launch = async () => { n += 1; if (n > 1) throw new Error('chromium could not start'); return real.launch(); };
+    const pool = new PdfRenderPool({ ...quiet, launch, fallbackLaunch: backup.launch });
+    const buf = await pool.render('CRASH-1');
+    assert.ok(buf.toString().startsWith('pdf:b1'));
+    assert.strictEqual(backup.state.browsers.length, 1);
+    await pool.close();
+  });
+
+  await testAsync('no page, slot or timer leaks across 3000 renders that succeed, fail, hang and crash', async () => {
+    const fake = makePdfFake({ pdfMs: 1, crashBudget: 12 });
+    const pool = new PdfRenderPool({
+      ...quiet, maxConcurrent: 3, queueTimeoutMs: 60_000, renderTimeoutMs: 25, maxRendersPerBrowser: 500, launch: fake.launch,
+    });
+    const kinds = { ok: 0, fail: 0, hang: 0, crash: 0 };
+    const jobs = [];
+    for (let i = 0; i < 3000; i++) {
+      let html = `doc${i}`;
+      if (i % 251 === 7) html = `CRASH-${i}`;
+      else if (i % 61 === 3) html = `HANG-${i}`;
+      else if (i % 7 === 5) html = `FAIL-${i}`;
+      jobs.push(pool.render(html).then(() => { kinds.ok += 1; }, (e) => {
+        if (e.code === 'PDF_RENDER_TIMEOUT') kinds.hang += 1; else if (e.message === 'bad template') kinds.fail += 1; else kinds.crash += 1;
+      }));
+    }
+    await Promise.all(jobs);
+    await wait(30);
+    assert.ok(kinds.ok > 2000 && kinds.fail > 300 && kinds.hang > 30, JSON.stringify(kinds));
+    assert.strictEqual(fake.state.openPages.size, 0, `${fake.state.openPages.size} page(s) left open`);
+    assert.strictEqual(pool.stats.pagesOpen, 0);
+    assert.strictEqual(pool._active, 0);
+    assert.strictEqual(pool._queue.length, 0);
+    const stillOpen = fake.state.browsers.filter((b) => !b.closed);
+    assert.ok(stillOpen.length <= 1, `${stillOpen.length} browsers left running`);
+    await pool.close();
+    assert.ok(fake.state.browsers.every((b) => b.closed), 'every browser the pool ever launched is closed');
+  });
+
+  await testAsync('createPdfPool keeps its contract: no browser until the first render, one browser for many renders, close() safe to repeat', async () => {
+    const scoped = createPdfPool();
+    assert.ok(scoped instanceof PdfRenderPool);
+    assert.strictEqual(scoped.idleMs, 0, 'a scoped pool has no idle timer; its owner closes it');
+    assert.strictEqual(scoped._fallbackLaunch, null, 'and never falls back: launch failure is reported, as before');
+    assert.strictEqual(scoped._launching, null);
+    await scoped.close(); await scoped.close();
+
+    const fake = makePdfFake();
+    const pool = new PdfRenderPool({ ...quiet, launch: fake.launch });
+    await Promise.all(Array.from({ length: 7 }, (_, i) => pool.render(`d${i}`)));
+    assert.strictEqual(fake.state.browsers.length, 1);
+    await pool.close(); await pool.close();
+    assert.strictEqual(fake.state.browsers[0].closed, true);
+    await pool.render('after-close');
+    assert.strictEqual(fake.state.browsers.length, 2, 'a render after close() starts a fresh browser');
+    await pool.close();
+  });
+
+  await testAsync('renderHtmlToPdf: no pool → the shared default pool; an explicit pool → that pool and not the default', async () => {
+    _resetDefaultPool();
+    const calls = [];
+    const shared = _getDefaultPool();
+    shared.render = async (html) => { calls.push(['shared', html]); return Buffer.from('s'); };
+    const mine = { render: async (html) => { calls.push(['mine', html]); return Buffer.from('m'); } };
+    assert.strictEqual((await renderHtmlToPdf('a')).toString(), 's');
+    assert.strictEqual((await renderHtmlToPdf('b', { pool: mine })).toString(), 'm');
+    assert.strictEqual((await renderHtmlToPdf('c', {})).toString(), 's');
+    assert.deepStrictEqual(calls, [['shared', 'a'], ['mine', 'b'], ['shared', 'c']]);
+    _resetDefaultPool();
+  });
+
+  test('PDF_* settings: valid numbers are used; zero, negative, empty and junk fall back to the defaults', () => {
+    const read = (vars) => JSON.parse(execFileSync(process.execPath, ['-e', 'process.stdout.write(JSON.stringify(require("./src/config/env").pdf))'], {
+      cwd: path.join(__dirname, '..', '..'),
+      env: { ...process.env, DOTENV_CONFIG_PATH: 'no-such-file', PDF_POOL: '', PDF_MAX_CONCURRENT: '', PDF_QUEUE_TIMEOUT_MS: '', PDF_RENDER_TIMEOUT_MS: '', PDF_IDLE_MS: '', PDF_MAX_RENDERS_PER_BROWSER: '', ...vars },
+    }).toString());
+    const d = read({});
+    assert.deepStrictEqual(
+      [d.pooled, d.maxConcurrent, d.queueTimeoutMs, d.renderTimeoutMs, d.idleMs, d.maxRendersPerBrowser],
+      [true, 3, 60000, 45000, 60000, 200]
+    );
+    const set = read({ PDF_MAX_CONCURRENT: '5', PDF_IDLE_MS: '1500', PDF_POOL: 'false' });
+    assert.strictEqual(set.maxConcurrent, 5);
+    assert.strictEqual(set.idleMs, 1500);
+    assert.strictEqual(set.pooled, false);
+    for (const bad of ['0', '-2', 'abc']) assert.strictEqual(read({ PDF_MAX_CONCURRENT: bad }).maxConcurrent, 3, `PDF_MAX_CONCURRENT=${bad}`);
+  });
+}
+
 (async () => {
   // Each of these swaps supabaseAdmin.from for the duration of its own
   // suite and restores it afterward (see each function's own withFake*
@@ -11963,6 +13126,10 @@ async function runPaymentStressTests() {
   await runLagosMoneyFollowUpTests();
   await runPaymentStressTests();
   await runCorsFrontendTests();
+  await runPdfPoolTests();
+  await runCronHardeningTests();
+  await runPhoneTests();
+  await require('./whatsapp.logic').run({ assert, test, testAsync, section, withFakeStore });
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

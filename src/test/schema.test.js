@@ -48,7 +48,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql', '113_sales_funnel_foundation.sql', '114_phone_normalisation.sql', '115_whatsapp_automation_consent.sql', '116_sales_funnel_decisions.sql', '117_sales_velocity.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -96,7 +96,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql', '113_sales_funnel_foundation.sql', '114_phone_normalisation.sql', '115_whatsapp_automation_consent.sql', '116_sales_funnel_decisions.sql', '117_sales_velocity.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -2149,6 +2149,21 @@ function check(name, cond, detail) {
   const [{ orgs_processed: orgsProcessed }] = await q(
     `select orgs_processed from re_cron_runs where id = $1`, [cronRunId]);
   check('a cron run records how many orgs it processed once finished', orgsProcessed === 3);
+
+  // jobs/daily.js writes structured entries (failed workspaces, a cut-short
+  // Paystack list) beside the plain-string messages older runs hold.
+  const structuredErrors = [
+    'boom',
+    { type: 'workspaces', total: 3, succeeded: 1, failed: 2, failed_ids: ['a', 'b'], failed_steps: { a: ['brief'], b: ['agent:sales'] } },
+    { type: 'paystack_truncated', read: 2000, reported_total: 2500, workspaces_affected: 3 },
+  ];
+  await q(`update re_cron_runs set errors = $2::jsonb where id = $1`, [cronRunId, JSON.stringify(structuredErrors)]);
+  const [{ errors: readBack }] = await q(`select errors from re_cron_runs where id = $1`, [cronRunId]);
+  // jsonb does not keep key order, so compare the content, not the text.
+  const canonical = (v) => (Array.isArray(v) ? v.map(canonical)
+    : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical(v[k])])) : v);
+  check('re_cron_runs.errors holds structured failure entries and reads them back intact',
+    JSON.stringify(canonical(readBack)) === JSON.stringify(canonical(structuredErrors)), JSON.stringify(readBack));
 
   // ── 041: buyer blacklist (SECTION 7) ─────────────────────────────────────
   const customerCols041 = await colsOf('re_customers');
@@ -4552,68 +4567,133 @@ function check(name, cond, detail) {
                                 has_table_privilege('service_role', 'public.re_payment_stress_snapshots', 'insert') as i`))[0];
     check('108: service_role still has select and insert on the snapshots and still no update, delete or truncate', tp.s && tp.i && !tp.u && !tp.d && !tp.t, JSON.stringify(tp));
 
-    // ── The policy, on real rows ──
+    // ── The policy, on real rows — with the date FAKED ──
+    // The rows seeded here sit at offsets from "today", and some offsets land on the
+    // same day on some weekdays. So the scenario does not take today from the calendar:
+    // it sets it (PGlite reads now() from JavaScript's clock) and runs once for each
+    // day of a week, inside a transaction that is rolled back.
     const org = '99999999-9999-4999-8999-999999999108';
     const otherOrg = '99999999-9999-4999-8999-999999999208';
-    const mkBuyer = async (o, n) => (await q(`insert into re_customers (organization_id, full_name, email, phone) values ($1,$2,$3,'0803000108') returning id`, [o, `Prune ${n}`, `p108-${n}@example.com`]))[0].id;
-    const A = await mkBuyer(org, 'a');
-    const B = await mkBuyer(org, 'b');
-    const Z = await mkBuyer(otherOrg, 'z');
-    const [{ t: T }] = await q(`select to_char((now() at time zone 'Africa/Lagos')::date, 'YYYY-MM-DD') as t`);
     const day = async (expr) => (await q(`select to_char((${expr})::date, 'YYYY-MM-DD') as d`))[0].d;
-    const oldMonday = await day(`date_trunc('week', date '${T}' - 120)`);          // a week that ended well before the daily window
-    const edgeMonday = await day(`date_trunc('week', date '${T}' - 90)`);          // the week that CONTAINS the window's first day
-    const floor24 = await day(`date '${T}' - interval '24 months'`);
-    const add = (d, n) => day(`date '${d}' + ${n}`);
-    const put = (o, c, d) => q(`insert into re_payment_stress_snapshots (organization_id, customer_id, generated_on, category, points) values ($1,$2,$3,'watch',1)`, [o, c, d]);
-    const rowsOf = async (c) => (await q(`select to_char(generated_on, 'YYYY-MM-DD') as d from re_payment_stress_snapshots where customer_id = $1 order by 1`, [c])).map((r) => r.d);
+    // A call that must fail, undone, so the transaction it sits in survives.
+    const refusal = async (sql, args) => {
+      await db.exec('savepoint refused');
+      try {
+        await db.exec('set local role service_role');
+        await q(sql, args);
+        return null;
+      } catch (err) { return err; } finally { await db.exec('rollback to savepoint refused'); }
+    };
 
-    const keepTop = await add(oldMonday, 4);
-    const seedA = [T, await day(`date '${T}' - 30`), await day(`date '${T}' - 90`),   // the daily window, ends included
-      oldMonday, await add(oldMonday, 2), keepTop,                                       // an entirely old week: keep Friday
-      edgeMonday, await add(edgeMonday, 1),                                              // a straddling week: keep both
-      floor24,                                                                           // exactly 24 months: kept
-      await add(floor24, -1), await day(`date '${T}' - interval '25 months'`)];          // older: deleted
-    for (const d of seedA) await put(org, A, d);
-    for (const d of [await add(oldMonday, 1), await add(oldMonday, 3)]) await put(org, B, d);   // same week, another buyer
-    for (const d of [oldMonday, await add(oldMonday, 5)]) await put(otherOrg, Z, d);            // same week, another workspace
+    const scenario = async () => {
+      const results = [];
+      const note = (name, ok, detail) => results.push({ name, ok: Boolean(ok), detail });
+      await db.exec('delete from re_payment_stress_snapshots');   // rolled back with the rest
+      const mkBuyer = async (o, n) => (await q(`insert into re_customers (organization_id, full_name, email, phone) values ($1,$2,$3,'0803000108') returning id`, [o, `Prune ${n}`, `p108-${n}@example.com`]))[0].id;
+      const A = await mkBuyer(org, 'a');
+      const B = await mkBuyer(org, 'b');
+      const Z = await mkBuyer(otherOrg, 'z');
+      const T = await day(`(now() at time zone 'Africa/Lagos')`);
+      const oldMonday = await day(`date_trunc('week', date '${T}' - 120)`);          // a week that ended well before the daily window
+      const edgeMonday = await day(`date_trunc('week', date '${T}' - 90)`);          // the week that CONTAINS the window's first day
+      const floor24 = await day(`date '${T}' - interval '24 months'`);
+      const add = (d, n) => day(`date '${d}' + ${n}`);
+      const put = (o, c, d) => q(`insert into re_payment_stress_snapshots (organization_id, customer_id, generated_on, category, points) values ($1,$2,$3,'watch',1)`, [o, c, d]);
+      const rowsOf = async (c) => (await q(`select to_char(generated_on, 'YYYY-MM-DD') as d from re_payment_stress_snapshots where customer_id = $1 order by 1`, [c])).map((r) => r.d);
 
-    // Refusals first (nothing may change).
-    const before = (await q(`select count(*)::int as n from re_payment_stress_snapshots`))[0].n;
-    const far = await errorOf(() => asService(() => q(`select re_prune_payment_stress_snapshots(($1::date + 2)) as r`, [T])));
-    const farBack = await errorOf(() => asService(() => q(`select re_prune_payment_stress_snapshots(($1::date - 2)) as r`, [T])));
-    const nul = await errorOf(() => asService(() => q(`select re_prune_payment_stress_snapshots(null) as r`)));
-    const year2040 = await errorOf(() => asService(() => q(`select re_prune_payment_stress_snapshots('2040-01-01') as r`)));
-    check('108: a date two days from the database\'s own Lagos date is refused (22023), forwards and back',
-      far && far.code === '22023' && farBack && farBack.code === '22023', `${far && far.code} ${farBack && farBack.code}`);
-    check('108: null and a date in 2040 are refused (22023) — a leaked key cannot expire history by lying about the date',
-      nul && nul.code === '22023' && year2040 && year2040.code === '22023', `${nul && nul.code} ${year2040 && year2040.code}`);
-    check('108: …and a refused call deleted nothing', (await q(`select count(*)::int as n from re_payment_stress_snapshots`))[0].n === before);
+      const keepTop = await add(oldMonday, 4);
+      // A Set: when the window's first day is a Monday or a Tuesday, one of the two
+      // straddling-week rows IS that day.
+      const seedA = new Set([T, await day(`date '${T}' - 30`), await day(`date '${T}' - 90`),   // the daily window, ends included
+        oldMonday, await add(oldMonday, 2), keepTop,                                              // an entirely old week: keep Friday
+        edgeMonday, await add(edgeMonday, 1),                                                     // a straddling week: keep both
+        floor24,                                                                                  // exactly 24 months: kept
+        await add(floor24, -1), await day(`date '${T}' - interval '25 months'`)]);                // older: deleted
+      for (const d of seedA) await put(org, A, d);
+      for (const d of [await add(oldMonday, 1), await add(oldMonday, 3)]) await put(org, B, d);   // same week, another buyer
+      for (const d of [oldMonday, await add(oldMonday, 5)]) await put(otherOrg, Z, d);            // same week, another workspace
 
-    // The real run, as service_role (which has no delete of its own).
-    const [{ r: first }] = await asService(() => q(`select re_prune_payment_stress_snapshots($1::date) as r`, [T]));
-    check('108: it reports 2 expired (25 months, and the day before the 24-month line) and 4 thinned (A 2, B 1, Z 1)',
-      first.expired === 2 && first.thinned === 4, JSON.stringify(first));
-    check('108: …and reports the two boundaries it used', first.daily_from === (await day(`date '${T}' - 90`)) && first.expiry_before === floor24, JSON.stringify(first));
-    const aLeft = await rowsOf(A);
-    const aWant = [T, await day(`date '${T}' - 30`), await day(`date '${T}' - 90`), keepTop, edgeMonday, await add(edgeMonday, 1), floor24].sort();
-    check('108: buyer A keeps every daily row in the last 90 days (both ends), the last row of the fully-old week, both rows of the straddling week and the row exactly 24 months old',
-      JSON.stringify(aLeft) === JSON.stringify(aWant), `${aLeft.join(',')} vs ${aWant.join(',')}`);
-    check('108: …the older rows are gone: the fully-old week\'s other two, the day before the line, and 25 months',
-      !aLeft.includes(oldMonday) && !aLeft.includes(await add(oldMonday, 2)) && !aLeft.includes(await add(floor24, -1)));
-    check('108: weeks are thinned per buyer: B keeps its own last row of the week, whatever A had',
-      JSON.stringify(await rowsOf(B)) === JSON.stringify([await add(oldMonday, 3)]), (await rowsOf(B)).join(','));
-    check('108: …and per workspace: Z (another organisation, the same week) keeps its own last row',
-      JSON.stringify(await rowsOf(Z)) === JSON.stringify([await add(oldMonday, 5)]), (await rowsOf(Z)).join(','));
-    const [{ r: second }] = await asService(() => q(`select re_prune_payment_stress_snapshots($1::date) as r`, [T]));
-    check('108: a second run deletes nothing — it converges', second.expired === 0 && second.thinned === 0, JSON.stringify(second));
-    const [{ r: tomorrow }] = await asService(() => q(`select re_prune_payment_stress_snapshots(($1::date + 1)) as r`, [T]));
-    check('108: a caller one day ahead (clock skew near midnight) is accepted', tomorrow && typeof tomorrow.expired === 'number', JSON.stringify(tomorrow));
+      // Refusals first (nothing may change).
+      const before = (await q(`select count(*)::int as n from re_payment_stress_snapshots`))[0].n;
+      const far = await refusal(`select re_prune_payment_stress_snapshots(($1::date + 2)) as r`, [T]);
+      const farBack = await refusal(`select re_prune_payment_stress_snapshots(($1::date - 2)) as r`, [T]);
+      const nul = await refusal(`select re_prune_payment_stress_snapshots(null) as r`);
+      const year2040 = await refusal(`select re_prune_payment_stress_snapshots('2040-01-01') as r`);
+      note('a date two days from the database\'s own Lagos date is refused (22023), forwards and back',
+        far?.code === '22023' && farBack?.code === '22023', `${far?.code} ${farBack?.code}`);
+      note('null and a date in 2040 are refused (22023) — a leaked key cannot expire history by lying about the date',
+        nul?.code === '22023' && year2040?.code === '22023', `${nul?.code} ${year2040?.code}`);
+      note('…and a refused call deleted nothing', (await q(`select count(*)::int as n from re_payment_stress_snapshots`))[0].n === before);
+
+      // The real run, as service_role (which has no delete of its own).
+      const [{ r: first }] = await asService(() => q(`select re_prune_payment_stress_snapshots($1::date) as r`, [T]));
+      note('it reports 2 expired (25 months, and the day before the 24-month line) and 4 thinned (A 2, B 1, Z 1)',
+        first.expired === 2 && first.thinned === 4, JSON.stringify(first));
+      note('…and reports the two boundaries it used', first.daily_from === (await day(`date '${T}' - 90`)) && first.expiry_before === floor24, JSON.stringify(first));
+      const aLeft = await rowsOf(A);
+      const aWant = [...new Set([T, await day(`date '${T}' - 30`), await day(`date '${T}' - 90`), keepTop, edgeMonday, await add(edgeMonday, 1), floor24])].sort();
+      note('buyer A keeps every daily row in the last 90 days (both ends), the last row of the fully-old week, both rows of the straddling week and the row exactly 24 months old',
+        JSON.stringify(aLeft) === JSON.stringify(aWant), `${aLeft.join(',')} vs ${aWant.join(',')}`);
+      note('…the older rows are gone: the fully-old week\'s other two, the day before the line, and 25 months',
+        !aLeft.includes(oldMonday) && !aLeft.includes(await add(oldMonday, 2)) && !aLeft.includes(await add(floor24, -1)));
+      const bLeft = await rowsOf(B);
+      note('weeks are thinned per buyer: B keeps its own last row of the week, whatever A had',
+        JSON.stringify(bLeft) === JSON.stringify([await add(oldMonday, 3)]), bLeft.join(','));
+      const zLeft = await rowsOf(Z);
+      note('…and per workspace: Z (another organisation, the same week) keeps its own last row',
+        JSON.stringify(zLeft) === JSON.stringify([await add(oldMonday, 5)]), zLeft.join(','));
+      const [{ r: second }] = await asService(() => q(`select re_prune_payment_stress_snapshots($1::date) as r`, [T]));
+      note('a second run deletes nothing — it converges', second.expired === 0 && second.thinned === 0, JSON.stringify(second));
+      const [{ r: tomorrow }] = await asService(() => q(`select re_prune_payment_stress_snapshots(($1::date + 1)) as r`, [T]));
+      note('a caller one day ahead (clock skew near midnight) is accepted', tomorrow && typeof tomorrow.expired === 'number', JSON.stringify(tomorrow));
+      return results;
+    };
+
+    // Runs the scenario with today set to `date` (noon in Lagos), then undoes everything.
+    const onDate = async (date, mutate) => {
+      const realNow = Date.now;
+      const offset = Date.parse(`${date}T11:00:00Z`) - realNow();
+      Date.now = () => realNow() + offset;
+      try {
+        await db.exec('begin');
+        try {
+          if (mutate) await mutate();
+          const seen = await day(`(now() at time zone 'Africa/Lagos')`);
+          if (seen !== date) throw new Error(`the faked date did not take: the database says ${seen}, not ${date}`);
+          return await scenario();
+        } finally { await db.exec('rollback'); }
+      } finally { Date.now = realNow; }
+    };
+    // 1 to 7 March 2027 is a Monday to a Sunday.
+    const week = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((name, i) => ({ name, date: `2027-03-0${i + 1}` }));
+    const runs = [];
+    for (const d of week) runs.push({ ...d, results: await onDate(d.date) });
+    for (const [i, { name }] of runs[0].results.entries()) {
+      const failed = runs.filter((r) => !r.results[i].ok);
+      check(`108: (every weekday) ${name}`, failed.length === 0, failed.map((r) => `${r.name} ${r.date}: ${r.results[i].detail}`).join(' | '));
+    }
+
+    // ── Mutation: break the policy and the scenario must say so, whatever the weekday ──
+    const mutant = (from, to) => async () => {
+      const [{ def }] = await q(`select pg_get_functiondef('${FN}'::regprocedure) as def`);
+      if (!def.includes(from)) throw new Error(`mutation target not found: ${from}`);
+      await db.exec(def.replace(from, to));
+    };
+    for (const [what, mutate] of [
+      ['keeping the week\'s FIRST snapshot instead of its last', mutant('order by generated_on desc', 'order by generated_on asc')],
+      ['expiring the row that is exactly 24 months old', mutant('generated_on < expiry_floor', 'generated_on <= expiry_floor')],
+    ]) {
+      const missed = [];
+      for (const d of week) if ((await onDate(d.date, mutate)).every((r) => r.ok)) missed.push(d.name);
+      check(`108 mutation: ${what} is caught on every weekday`, missed.length === 0, `not caught on ${missed.join(', ')}`);
+    }
+    check('108: …and the mutations were rolled back (the function is the migration\'s again)',
+      (await onDate(week[0].date)).every((r) => r.ok));
 
     // The function is a hole in "no delete" only as wide as its body: service_role still cannot delete directly.
     const direct = await errorOf(() => asService(() => q(`delete from re_payment_stress_snapshots where organization_id = $1`, [org])));
     check('108: a direct DELETE as service_role is still refused (42501) — pruning did not loosen the table', direct && direct.code === '42501', direct && direct.message);
-    const anonCall = await errorOf(async () => { await db.exec('set role anon'); try { await q(`select re_prune_payment_stress_snapshots($1::date)`, [T]); } finally { await db.exec('reset role'); } });
+    const anonCall = await errorOf(async () => { await db.exec('set role anon'); try { await q(`select re_prune_payment_stress_snapshots((now() at time zone 'Africa/Lagos')::date)`); } finally { await db.exec('reset role'); } });
     check('108: anon calling it is refused (42501)', anonCall && anonCall.code === '42501', anonCall && anonCall.message);
 
     // ── The migration's own self-check ──
@@ -5089,6 +5169,715 @@ function check(name, cond, detail) {
     check('112: applied repeatedly, it is registered in the migrations ledger exactly once', ledger112 === 1, String(ledger112));
   }
 
+  // ── 113: the sales funnel foundation (inquiries, stage events, status history) ──
+  {
+    const FILE113 = '113_sales_funnel_foundation.sql';
+    const sql113 = fs.readFileSync(`${M}/${FILE113}`, 'utf8');
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const NEW_TABLES = ['re_inquiries', 're_inquiry_stage_events', 're_unit_status_events', 're_reservation_status_events'];
+    const X = crypto.randomUUID();
+    const Y = crypto.randomUUID();
+    const mkUser = async (tag) => (await q(`insert into users (email) values ($1) returning id`, [`f113-${tag}-${crypto.randomUUID()}@example.com`]))[0].id;
+    const uCreator = await mkUser('c');
+    const uRepX = await mkUser('rx');
+    const uRepY = await mkUser('ry');
+    const repX = (await q(`insert into re_sales_reps (organization_id, user_id) values ($1,$2) returning id`, [X, uRepX]))[0].id;
+    const repY = (await q(`insert into re_sales_reps (organization_id, user_id) values ($1,$2) returning id`, [Y, uRepY]))[0].id;
+    const mkProject = async (org, name) => (await q(`insert into re_projects (organization_id, name) values ($1,$2) returning id`, [org, name]))[0].id;
+    const mkBuyer = async (org, name) => (await q(`insert into re_customers (organization_id, full_name, phone) values ($1,$2,'08031230000') returning id`, [org, name]))[0].id;
+    const pX1 = await mkProject(X, 'Funnel Estate One');
+    const pX2 = await mkProject(X, 'Funnel Estate Two');
+    const pY = await mkProject(Y, 'Other Workspace Estate');
+    const cX1 = await mkBuyer(X, 'Funnel Buyer One');
+    const cX2 = await mkBuyer(X, 'Funnel Buyer Two');
+    const cY = await mkBuyer(Y, 'Other Workspace Buyer');
+    const addInquiry = (org, customer, project, extra = {}) => q(
+      `insert into re_inquiries (organization_id, customer_id, project_id, source, assigned_rep_id, created_by_user_id, notice_given_at)
+       values ($1,$2,$3,$4,$5,$6, now()) returning *`,
+      [org, customer, project, extra.source || 'referral', extra.rep || null, uCreator]).then((r) => r[0]);
+    const events = (inq) => q(`select stage_key, voided_at, void_reason, loss_reason, source from re_inquiry_stage_events where inquiry_id = $1 order by entered_at, recorded_at, stage_key`, [inq]);
+    const addEvent = (org, inq, stage, extra = {}) => q(
+      `insert into re_inquiry_stage_events (organization_id, inquiry_id, stage_key, entered_at, loss_reason, objection, recorded_by_user_id)
+       values ($1,$2,$3, coalesce($4::timestamptz, now()), $5, $6, $7) returning id`,
+      [org, inq, stage, extra.at || null, extra.loss || null, extra.objection || null, uCreator]).then((r) => r[0].id);
+    const pointer = async (inq) => (await q(`select status, current_stage, last_stage_at from re_inquiries where id = $1`, [inq]))[0];
+    const errCode = async (fn) => ((await errorOf(fn))?.message || '');
+
+    // ── The shape the code reads ──
+    const colsInq = await colsOf('re_inquiries');
+    check('113: re_inquiries has the columns the inquiry service reads and writes',
+      ['customer_id', 'project_id', 'interest_unit_type', 'interest_bedrooms', 'source', 'assigned_rep_id', 'created_by_user_id', 'inquired_at',
+        'status', 'current_stage', 'last_stage_at', 'notice_given_at', 'notice_given_by_user_id', 'voided_at', 'void_reason', 'voided_by_user_id'].every((c) => colsInq.includes(c)), colsInq.join(','));
+    const colsEv = await colsOf('re_inquiry_stage_events');
+    check('113: re_inquiry_stage_events carries the stage, when it happened, who recorded it, the coded loss reason and objection',
+      ['inquiry_id', 'stage_key', 'entered_at', 'recorded_at', 'recorded_by_user_id', 'source', 'loss_reason', 'objection', 'voided_at', 'void_reason'].every((c) => colsEv.includes(c)), colsEv.join(','));
+    check('113: neither table has a free-text column (nothing personal in a row that is never removed)',
+      ![...colsInq, ...colsEv].some((c) => /^(notes?|comment|description|text|message|reason_text)$/.test(c)));
+    const colsRes = await colsOf('re_reservations');
+    check('113: re_reservations gained inquiry_id and created_via; re_org_settings gained funnel_stage_config',
+      colsRes.includes('inquiry_id') && colsRes.includes('created_via') && (await colsOf('re_org_settings')).includes('funnel_stage_config'));
+
+    // ── An inquiry, its first event, and the pointer ──
+    const i1 = await addInquiry(X, cX1, pX1, { rep: repX });
+    const ev1 = await events(i1.id);
+    check('113: logging an inquiry writes its "inquiry" stage event in the same statement (they cannot disagree)',
+      ev1.length === 1 && ev1[0].stage_key === 'inquiry' && ev1[0].source === 'staff', JSON.stringify(ev1));
+    check('113: a new inquiry is open at the inquiry stage', i1.status === 'open' && i1.current_stage === 'inquiry');
+
+    check('113: one open inquiry per person per project — a second for the same project is refused',
+      (await errorOf(() => addInquiry(X, cX1, pX1)))?.code === '23505');
+    check('113: …a different project is allowed', !(await errorOf(() => addInquiry(X, cX1, pX2))));
+    const iNull = await addInquiry(X, cX2, null);
+    check('113: …and "no project yet" counts as one project of its own',
+      (await errorOf(() => addInquiry(X, cX2, null)))?.code === '23505' && iNull.status === 'open');
+
+    // ── Tenant isolation: nothing crosses a workspace ──
+    check('113: an inquiry cannot name a buyer from another workspace', /INQUIRY_CUSTOMER_NOT_IN_ORG/.test(await errCode(() => addInquiry(X, cY, null))));
+    check('113: …nor a project from another workspace', /INQUIRY_PROJECT_NOT_IN_ORG/.test(await errCode(() => addInquiry(X, cX2, pY))));
+    check('113: …nor a sales rep from another workspace', /INQUIRY_REP_NOT_IN_ORG/.test(await errCode(() => addInquiry(X, cX2, pX2, { rep: repY }))));
+    check('113: …and re-pointing an existing inquiry at another workspace\'s buyer is refused too',
+      // Refused twice over: migrations/116 freezes customer_id, and fires first.
+      /INQUIRY_CUSTOMER_NOT_IN_ORG|INQUIRY_FACTS_FROZEN/.test(await errCode(() => q(`update re_inquiries set customer_id = $1 where id = $2`, [cY, i1.id]))));
+    check('113: a stage event cannot be written into a different workspace from its inquiry',
+      /INQUIRY_EVENT_NOT_IN_ORG/.test(await errCode(() => addEvent(Y, i1.id, 'qualified'))));
+
+    // ── Stages, loss, and the derived pointer ──
+    const evQ = await addEvent(X, i1.id, 'qualified', { at: new Date(Date.now() - 3 * 86400000).toISOString(), objection: 'price' });
+    let p = await pointer(i1.id);
+    check('113: recording "qualified" moves the pointer', p.current_stage === 'qualified' && p.status === 'open', JSON.stringify(p));
+    check('113: the same stage cannot be live twice', (await errorOf(() => addEvent(X, i1.id, 'qualified')))?.code === '23505');
+    check('113: a loss needs a coded reason, and a reason only belongs to a loss',
+      (await errorOf(() => addEvent(X, i1.id, 'lost')))?.code === '23514'
+      && (await errorOf(() => addEvent(X, i1.id, 'inspection', { loss: 'price_too_high' })))?.code === '23514');
+    check('113: a loss reason or objection outside the controlled list is refused',
+      (await errorOf(() => addEvent(X, i1.id, 'lost', { loss: 'because' })))?.code === '23514'
+      && (await errorOf(() => addEvent(X, i1.id, 'inspection', { objection: 'vibes' })))?.code === '23514');
+    const evLost = await addEvent(X, i1.id, 'lost', { loss: 'price_too_high', objection: 'price' });
+    p = await pointer(i1.id);
+    check('113: a loss closes the inquiry; the stage it reached is kept', p.status === 'lost' && p.current_stage === 'qualified', JSON.stringify(p));
+    const iNew = await addInquiry(X, cX1, pX1);
+    check('113: a person whose inquiry is lost can open a new one for the same project (the open-only index)', iNew.status === 'open');
+
+    const reopenBlocked = await errorOf(() => q(`update re_inquiry_stage_events set voided_at = now(), void_reason = 'entered_in_error' where id = $1`, [evLost]));
+    check('113: voiding a loss while the person has another open inquiry for that project is refused (23505), and nothing half-happens',
+      reopenBlocked?.code === '23505' && (await pointer(i1.id)).status === 'lost'
+      && (await q(`select voided_at from re_inquiry_stage_events where id = $1`, [evLost]))[0].voided_at === null);
+    await q(`update re_inquiries set voided_at = now(), void_reason = 'duplicate' where id = $1`, [iNew.id]);
+    await q(`update re_inquiry_stage_events set voided_at = now(), void_reason = 'entered_in_error' where id = $1`, [evLost]);
+    p = await pointer(i1.id);
+    check('113: once that is out of the way, voiding the loss reopens the inquiry at the stage it had reached',
+      p.status === 'open' && p.current_stage === 'qualified', JSON.stringify(p));
+    check('113: the voided loss stays on record, marked voided, with its reason',
+      (await events(i1.id)).some((e) => e.stage_key === 'lost' && e.voided_at && e.void_reason === 'entered_in_error'));
+    await q(`update re_inquiry_stage_events set voided_at = now(), void_reason = 'wrong_stage' where id = $1`, [evQ]);
+    p = await pointer(i1.id);
+    check('113: voiding "qualified" puts the pointer back to "inquiry"', p.current_stage === 'inquiry', JSON.stringify(p));
+
+    // ── Events are facts: only a void may be written ──
+    for (const [what, sql] of [
+      ['when it happened', `update re_inquiry_stage_events set entered_at = entered_at - interval '1 day' where id = $1`],
+      ['its stage', `update re_inquiry_stage_events set stage_key = 'inspection' where id = $1`],
+      ['who recorded it', `update re_inquiry_stage_events set recorded_by_user_id = null where id = $1`],
+      ['which inquiry it belongs to', `update re_inquiry_stage_events set inquiry_id = '${iNull.id}' where id = $1`],
+      ['its objection', `update re_inquiry_stage_events set objection = 'timing' where id = $1`],
+      ['its workspace (outside a workspace move)', `update re_inquiry_stage_events set organization_id = '${Y}' where id = $1`],
+    ]) {
+      check(`113: an event's ${what} cannot be edited`, /INQUIRY_EVENT_IMMUTABLE|NOT_IN_ORG/.test(await errCode(() => q(sql, [evQ]))));
+    }
+    check('113: a void is one-way — it cannot be undone or re-reasoned',
+      /ALREADY_VOIDED/.test(await errCode(() => q(`update re_inquiry_stage_events set voided_at = null, void_reason = null where id = $1`, [evQ])))
+      && /ALREADY_VOIDED/.test(await errCode(() => q(`update re_inquiry_stage_events set void_reason = 'duplicate' where id = $1`, [evQ]))));
+    // Deleting a person must not be blocked by the history they wrote: the keys are ON DELETE SET NULL, and
+    // the database's own SET NULL reaches the immutability guard as an UPDATE. (Found on staging: the admin
+    // user delete returned 500 INQUIRY_EVENT_IMMUTABLE for anyone who had ever recorded a stage.)
+    const [{ id: goneUser }] = await q(`insert into users (email, full_name) values ('gone-113@example.com','Gone') returning id`);
+    const [{ id: goneCust }] = await q(`insert into re_customers (organization_id, full_name) values ($1,'Gone Buyer') returning id`, [X]);
+    const [{ id: goneInq }] = await q(`insert into re_inquiries (organization_id, customer_id, created_by_user_id, notice_given_at) values ($1,$2,$3, now()) returning id`, [X, goneCust, goneUser]);
+    const [{ id: goneEv }] = await q(`insert into re_inquiry_stage_events (organization_id, inquiry_id, stage_key, entered_at, recorded_by_user_id) values ($1,$2,'qualified', now(), $3) returning id`, [X, goneInq, goneUser]);
+    await q(`update re_inquiry_stage_events set voided_at = now(), void_reason = 'wrong_stage', voided_by_user_id = $2 where id = $1`, [goneEv, goneUser]);
+    check('113: an event cannot have its recorder nulled by hand while that person still exists',
+      /INQUIRY_EVENT_IMMUTABLE/.test(await errCode(() => q(`update re_inquiry_stage_events set recorded_by_user_id = null where id = $1`, [goneEv]))));
+    const goneErr = await errorOf(() => q(`delete from users where id = $1`, [goneUser]));
+    check('113: a user who recorded and voided stages can be deleted', goneErr === null, goneErr && goneErr.message);
+    const goneRows = await q(`select stage_key, recorded_by_user_id, voided_at, void_reason, voided_by_user_id, entered_at from re_inquiry_stage_events where inquiry_id = $1 order by recorded_at, stage_key`, [goneInq]);
+    check('113: …the history stays, every fact intact, with the person\'s reference cleared',
+      goneRows.length === 2 && goneRows.every((r) => r.recorded_by_user_id === null && r.voided_by_user_id === null)
+      && goneRows.some((r) => r.stage_key === 'qualified' && r.void_reason === 'wrong_stage' && r.voided_at)
+      && goneRows.some((r) => r.stage_key === 'inquiry' && r.voided_at === null), JSON.stringify(goneRows));
+    check('113: …and the inquiry keeps its creator cleared, not its facts',
+      (await q(`select created_by_user_id, customer_id from re_inquiries where id = $1`, [goneInq]))[0].created_by_user_id === null);
+    const evOpen = await addEvent(X, iNull.id, 'qualified');
+    check('113: a void needs both a time and a reason (a half-void is refused by the CHECK)',
+      (await errorOf(() => q(`update re_inquiry_stage_events set voided_at = now() where id = $1`, [evOpen])))?.code === '23514');
+    check('113: an event cannot be dated in the future, and neither can an inquiry',
+      (await errorOf(() => addEvent(X, iNull.id, 'inspection', { at: new Date(Date.now() + 3 * 86400000).toISOString() })))?.code === '23514'
+      && (await errorOf(() => q(`insert into re_inquiries (organization_id, customer_id, inquired_at, notice_given_at) values ($1,$2, now() + interval '2 days', now())`, [X, cX2])))?.code === '23514');
+    check('113: the privacy-notice attestation is required (NOT NULL)',
+      (await errorOf(() => q(`insert into re_inquiries (organization_id, customer_id) values ($1,$2)`, [X, cX2])))?.code === '23502');
+
+    // ── A reservation's inquiry: same person, same workspace, not voided ──
+    const unit = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,'F-1',9000000,'available') returning id`, [X, pX1]))[0].id;
+    const unit2 = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,'F-2',9000000,'available') returning id`, [X, pX1]))[0].id;
+    check('113: a reservation cannot link an inquiry that belongs to another person',
+      /RESERVATION_INQUIRY_MISMATCH/.test(await errCode(() => q(`insert into re_reservations (organization_id, unit_id, customer_id, inquiry_id) values ($1,$2,$3,$4)`, [X, unit, cX2, i1.id]))));
+    const resLinked = (await q(`insert into re_reservations (organization_id, unit_id, customer_id, inquiry_id) values ($1,$2,$3,$4) returning id, created_via, inquiry_id`, [X, unit, cX1, i1.id]))[0];
+    check('113: a reservation for the same person links, and a reservation made now reads created_via = "app"',
+      resLinked.inquiry_id === i1.id && resLinked.created_via === 'app', JSON.stringify(resLinked));
+    check('113: created_via only allows app, import or unknown',
+      (await errorOf(() => q(`update re_reservations set created_via = 'magic' where id = $1`, [resLinked.id])))?.code === '23514');
+
+    // ── Status history written by the database ──
+    const unitEvents = async (id) => q(`select change_kind, from_status, to_status, source from re_unit_status_events where unit_id = $1 order by changed_at, seq`, [id]);
+    check('113: a new unit records its first status',
+      JSON.stringify((await unitEvents(unit2)).map((e) => [e.change_kind, e.from_status, e.to_status])) === JSON.stringify([['status', null, 'available']]));
+    check('113: both history tables carry an identity seq, so two changes in one transaction still have a deterministic order',
+      (await colsOf('re_unit_status_events')).includes('seq') && (await colsOf('re_reservation_status_events')).includes('seq')
+      && (await q(`select is_identity from information_schema.columns where table_name = 're_unit_status_events' and column_name = 'seq'`))[0].is_identity === 'YES');
+    await q(`update re_units set status = 'reserved' where id = $1`, [unit2]);
+    await q(`update re_units set status = 'sold' where id = $1`, [unit2]);
+    await q(`update re_units set list_price = 9500000 where id = $1`, [unit2]);
+    await q(`update re_units set deleted_at = now() where id = $1`, [unit2]);
+    await q(`update re_units set deleted_at = null where id = $1`, [unit2]);
+    const ue = await unitEvents(unit2);
+    check('113: every unit status change, deletion and restore is recorded with its from and to — and a price edit is not',
+      JSON.stringify(ue.map((e) => [e.change_kind, e.from_status, e.to_status])) === JSON.stringify([
+        ['status', null, 'available'], ['status', 'available', 'reserved'], ['status', 'reserved', 'sold'],
+        ['deleted', 'sold', 'sold'], ['restored', 'sold', 'sold']]), JSON.stringify(ue));
+    const rEv = async (id) => q(`select change_kind, from_status, to_status from re_reservation_status_events where reservation_id = $1 order by changed_at, seq`, [id]);
+    await q(`update re_reservations set status = 'completed' where id = $1`, [resLinked.id]);
+    await q(`update re_reservations set status = 'cancelled' where id = $1`, [resLinked.id]);
+    await q(`update re_reservations set deleted_at = now() where id = $1`, [resLinked.id]);
+    await q(`update re_reservations set deleted_at = null where id = $1`, [resLinked.id]);
+    const re = await rEv(resLinked.id);
+    check('113: a reservation\'s creation, each status change, deletion and restore are recorded (cancel and reactivate are visible)',
+      re.length === 5 && re[0].change_kind === 'status' && re[0].from_status === null && re[1].to_status === 'completed' && re[2].to_status === 'cancelled'
+      && re[3].change_kind === 'deleted' && re[4].change_kind === 'restored', JSON.stringify(re));
+
+    // Backfill: re-applying stamps a 'backfill' row for a live unit with NO history, and nothing else.
+    const hole = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,'F-3',1,'available') returning id`, [X, pX1]))[0].id;
+    await q(`delete from re_unit_status_events where unit_id = $1`, [hole]);
+    const beforeCount = (await q(`select count(*)::int as n from re_unit_status_events`))[0].n;
+    await q(`update re_reservations set created_via = 'import' where id = $1`, [resLinked.id]);
+    await db.exec(sql113);
+    const holeEvents = await unitEvents(hole);
+    check('113: re-applying backfills one honest "backfill" row for a live unit with no history, and adds nothing else',
+      holeEvents.length === 1 && holeEvents[0].source === 'backfill' && (await q(`select count(*)::int as n from re_unit_status_events`))[0].n === beforeCount + 1);
+    check('113: re-applying does not reclassify a reservation already marked "import" (created_via is backfilled once)',
+      (await q(`select created_via from re_reservations where id = $1`, [resLinked.id]))[0].created_via === 'import');
+    check('113: re-applying does not duplicate the first-stage event',
+      (await events(i1.id)).filter((e) => e.stage_key === 'inquiry').length === 1);
+
+    // ── Privileges: as service_role, the role the API connects as ──
+    const priv = async (role, table, kind) => (await q(`select has_table_privilege($1, $2, $3) as ok`, [role, `public.${table}`, kind]))[0].ok;
+    for (const t of ['re_inquiries', 're_inquiry_stage_events']) {
+      check(`113: ${t} — service_role can select, insert and update (a void is an update) but not delete or truncate`,
+        (await priv('service_role', t, 'select')) && (await priv('service_role', t, 'insert')) && (await priv('service_role', t, 'update'))
+        && !(await priv('service_role', t, 'delete')) && !(await priv('service_role', t, 'truncate')));
+    }
+    for (const t of ['re_unit_status_events', 're_reservation_status_events']) {
+      check(`113: ${t} — service_role can select and insert, and cannot update, delete or truncate`,
+        (await priv('service_role', t, 'select')) && (await priv('service_role', t, 'insert'))
+        && !(await priv('service_role', t, 'update')) && !(await priv('service_role', t, 'delete')) && !(await priv('service_role', t, 'truncate')));
+    }
+    const anonAuth = [];
+    for (const t of NEW_TABLES) for (const r of ['anon', 'authenticated']) for (const k of ['select', 'insert', 'update', 'delete']) anonAuth.push(await priv(r, t, k));
+    check('113: anon and authenticated can read or write none of the four', anonAuth.every((v) => v === false));
+    check('113: all four have row-level security enabled',
+      (await q(`select count(*)::int as n from pg_class where relname = any($1) and relrowsecurity`, [NEW_TABLES]))[0].n === 4);
+    const delTry = await errorOf(() => asService(() => q(`delete from re_inquiries where id = $1`, [iNull.id])));
+    check('113: the API role really is refused a DELETE on re_inquiries (42501)', delTry?.code === '42501', delTry && delTry.message);
+    const updTry = await errorOf(() => asService(() => q(`update re_unit_status_events set to_status = 'x'`)));
+    check('113: …and any UPDATE on a status-history table', updTry?.code === '42501', updTry && updTry.message);
+    const voidAsApi = await errorOf(() => asService(() => q(`update re_inquiries set voided_at = now(), void_reason = 'duplicate' where id = $1`, [iNull.id])));
+    check('113: …while a void (an UPDATE) still works as the API role', !voidAsApi, voidAsApi && voidAsApi.message);
+
+    // ── Erasure: the replaced functions, run as service_role ──
+    const E = crypto.randomUUID();
+    const eProject = await mkProject(E, 'Erasure Funnel Estate');
+    const mkBuyerE = async (name, phone) => (await q(`insert into re_customers (organization_id, full_name, phone, email) values ($1,$2,$3,$4) returning id`, [E, name, phone, `${name.split(' ')[0].toLowerCase()}@example.com`]))[0].id;
+    const prospect = await mkBuyerE('Prospect Nobody', '08030001111');
+    const payer = await mkBuyerE('Payer Somebody', '08030002222');
+    const bystander = await mkBuyerE('By Stander', '08030003333');
+    const inqP = (await addInquiry(E, prospect, eProject)).id;
+    const inqPay = (await addInquiry(E, payer, eProject)).id;
+    const inqBy = (await addInquiry(E, bystander, eProject)).id;
+    await addEvent(E, inqP, 'qualified');
+    await addEvent(E, inqPay, 'qualified');
+    await addEvent(E, inqBy, 'qualified');
+    const eUnit = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,'E-1',5000000,'reserved') returning id`, [E, eProject]))[0].id;
+    const eRes = (await q(`insert into re_reservations (organization_id, unit_id, customer_id, inquiry_id) values ($1,$2,$3,$4) returning id`, [E, eUnit, payer, inqPay]))[0].id;
+    const ePlan = (await q(`insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date) values ($1,$2,1000000,2,'2026-01-01') returning id`, [E, eRes]))[0].id;
+    const eSched = (await q(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due) values ($1,$2,1,'2026-02-01',500000) returning id`, [E, ePlan]))[0].id;
+    await q(`insert into re_payments (organization_id, schedule_id, amount, method, payer_name) values ($1,$2,500000,'bank_transfer','Payer Somebody')`, [E, eSched]);
+    const evCount = async (inq) => (await q(`select count(*)::int as n from re_inquiry_stage_events where inquiry_id = $1`, [inq]))[0].n;
+    const inqCount = async (cust) => (await q(`select count(*)::int as n from re_inquiries where customer_id = $1`, [cust]))[0].n;
+
+    const [{ r: prev }] = await asService(() => q(`select re_buyer_scrub_preview($1,$2) as r`, [E, prospect]));
+    check('113: the erasure preview counts the buyer\'s inquiries and their stage history, and changes nothing',
+      prev && prev.inquiries === 1 && prev.inquiry_stage_events === 2 && (await inqCount(prospect)) === 1 && (await evCount(inqP)) === 2, JSON.stringify(prev));
+    const [{ r: hard }] = await asService(() => q(`select re_hard_delete_buyer($1,$2) as r`, [E, prospect]));
+    check('113: hard-deleting a buyer with no money deletes their inquiries and every stage event under them, and says so',
+      (await inqCount(prospect)) === 0 && (await evCount(inqP)) === 0 && JSON.stringify(hard).includes('re_inquiries'), JSON.stringify(hard));
+    const [{ r: part }] = await asService(() => q(`select re_erase_buyer_partial($1,$2,'2031-06-30') as r`, [E, payer]));
+    check('113: partial erasure of a buyer who paid deletes their inquiries and events too, and reports the counts',
+      (await inqCount(payer)) === 0 && (await evCount(inqPay)) === 0 && JSON.stringify(part).includes('inquiries'), JSON.stringify(part));
+    const resAfter = (await q(`select id, inquiry_id from re_reservations where id = $1`, [eRes]))[0];
+    check('113: …but the reservation and its payment stay (a financial record), merely unlinked from the inquiry',
+      resAfter && resAfter.inquiry_id === null && (await q(`select count(*)::int as n from re_payments where schedule_id = $1`, [eSched]))[0].n === 1);
+    check('113: another buyer\'s inquiry in the same workspace is untouched by either erasure',
+      (await inqCount(bystander)) === 1 && (await evCount(inqBy)) === 2);
+
+    // ── The four replaced functions: nothing the previous definition handled has been dropped ──
+    {
+      const strip = (s) => s.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+      const tableNames = new Set((await q(`select table_name from information_schema.tables where table_schema = 'public'`)).map((r) => r.table_name));
+      const files = fs.readdirSync(M).filter((f) => /^\d+_.*\.sql$/.test(f)).sort();
+      const bodyOf = (text, fn) => {
+        const start = text.search(new RegExp(`create or replace function ${fn}\\s*\\(`, 'i'));
+        if (start < 0) return null;
+        const end = text.indexOf('\n$$;', start);
+        return strip(text.slice(start, end < 0 ? undefined : end));
+      };
+      const refs = (body) => new Set([...body.matchAll(/\bre_[a-z0-9_]+\b/g)].map((m) => m[0]).filter((n) => tableNames.has(n)));
+      const expectedAdded = {
+        admin_wipe_organization: NEW_TABLES,
+        re_erase_buyer_partial: ['re_inquiries', 're_inquiry_stage_events'],
+        re_buyer_scrub_preview: ['re_inquiries', 're_inquiry_stage_events'],
+        re_hard_delete_buyer: ['re_inquiries'],
+      };
+      for (const [fn, added] of Object.entries(expectedAdded)) {
+        const prior = files.filter((f) => parseInt(f, 10) < 113).reverse().find((f) => bodyOf(fs.readFileSync(`${M}/${f}`, 'utf8'), fn));
+        const before = prior ? refs(bodyOf(fs.readFileSync(`${M}/${prior}`, 'utf8'), fn)) : null;
+        const after = refs(bodyOf(sql113, fn));
+        const dropped = before ? [...before].filter((t) => !after.has(t)) : ['(no earlier definition found)'];
+        const gained = before ? [...after].filter((t) => !before.has(t)).sort() : [];
+        check(`113: ${fn} — every table the latest earlier definition (${prior}) handled is still handled`, dropped.length === 0, dropped.join(', '));
+        check(`113: ${fn} — the only tables it newly handles are ${added.join(', ')}`,
+          JSON.stringify(gained) === JSON.stringify([...added].sort()), gained.join(', '));
+      }
+      for (const sig of ['admin_wipe_organization(uuid)', 're_erase_buyer_partial(uuid,uuid,date)', 're_buyer_scrub_preview(uuid,uuid)', 're_hard_delete_buyer(uuid,uuid)']) {
+        const [{ ok, definer, anon, auth }] = await q(
+          `select has_function_privilege('service_role', $1, 'execute') as ok,
+                  (select prosecdef from pg_proc where oid = $1::regprocedure) as definer,
+                  has_function_privilege('anon', $1, 'execute') as anon,
+                  has_function_privilege('authenticated', $1, 'execute') as auth`, [sig]);
+        check(`113: ${sig} is still SECURITY DEFINER, executable by service_role and by nobody else`, ok && definer && !anon && !auth, JSON.stringify({ ok, definer, anon, auth }));
+      }
+    }
+
+    // ── The wipe: nothing is left for a workspace anywhere ──
+    const wipeOut = (await asService(() => q(`select admin_wipe_organization($1) as r`, [X])))[0].r;
+    const leftNew = [];
+    for (const t of NEW_TABLES) if ((await q(`select 1 from ${t} where organization_id = $1`, [X])).length) leftNew.push(t);
+    check('113: wiping a workspace clears its inquiries, stage events and both status-history tables', leftNew.length === 0 && wipeOut && typeof wipeOut === 'object', leftNew.join(', '));
+
+    const ledger113 = (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE113]))[0].n;
+    check('113: registered in the migrations ledger exactly once, however many times it is applied', ledger113 === 1, String(ledger113));
+  }
+
+  // ── 116: the decisions on batch A (frozen facts, anonymous inquiries, budget) ──
+  {
+    const FILE116 = '116_sales_funnel_decisions.sql';
+    const sql113 = fs.readFileSync(`${M}/113_sales_funnel_foundation.sql`, 'utf8');
+    const sql116 = fs.readFileSync(`${M}/${FILE116}`, 'utf8');
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const errCode = async (fn) => ((await errorOf(fn))?.message || '');
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const one = async (sql, args) => (await q(sql, args))[0];
+    const publicTables = (await q(`select table_name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by 1`)).map((r) => r.table_name);
+    const countAll = async () => {
+      const out = {};
+      for (const t of publicTables) out[t] = (await one(`select count(*)::int as n from "${t}"`)).n;
+      return out;
+    };
+
+    // One buyer with one inquiry carrying everything that should survive, and either
+    // nothing financial (hard delete) or a paid installment (partial erasure).
+    const fixture = async (withMoney) => {
+      const org = crypto.randomUUID();
+      const tag = org.slice(0, 8);
+      const user = (await one(`insert into users (email) values ($1) returning id`, [`f116-${tag}@example.com`])).id;
+      const rep = (await one(`insert into re_sales_reps (organization_id, user_id) values ($1,$2) returning id`, [org, user])).id;
+      const project = (await one(`insert into re_projects (organization_id, name) values ($1,'116 Estate') returning id`, [org])).id;
+      const customer = (await one(`insert into re_customers (organization_id, full_name, phone, email) values ($1,$2,'08031230000',$3) returning id`,
+        [org, `Onesixteen ${tag}`, `buyer-${tag}@example.com`])).id;
+      const inquiryId = (await one(
+        `insert into re_inquiries (organization_id, customer_id, project_id, source, assigned_rep_id, created_by_user_id, notice_given_at,
+                                   budget, interest_unit_type, interest_unit_type_key, interest_bedrooms)
+         values ($1,$2,$3,'phone_call',$4,$5, now(), 45000000, 'Terrace Duplex', 'terrace duplex', 3) returning id`,
+        [org, customer, project, rep, user])).id;
+      await q(`insert into re_inquiry_stage_events (organization_id, inquiry_id, stage_key, entered_at, objection) values ($1,$2,'qualified', now(), 'price')`, [org, inquiryId]);
+      await q(`insert into re_inquiry_stage_events (organization_id, inquiry_id, stage_key, entered_at, loss_reason) values ($1,$2,'lost', now(), 'not_ready')`, [org, inquiryId]);
+      let reservation = null;
+      if (withMoney) {
+        const unit = (await one(`insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,'S-1',5000000,'reserved') returning id`, [org, project])).id;
+        reservation = (await one(`insert into re_reservations (organization_id, unit_id, customer_id, inquiry_id) values ($1,$2,$3,$4) returning id`, [org, unit, customer, inquiryId])).id;
+        const plan = (await one(`insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date) values ($1,$2,1000000,2,'2026-01-01') returning id`, [org, reservation])).id;
+        const sched = (await one(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due) values ($1,$2,1,'2026-02-01',500000) returning id`, [org, plan])).id;
+        await q(`insert into re_payments (organization_id, schedule_id, amount, method) values ($1,$2,500000,'bank_transfer')`, [org, sched]);
+      }
+      return { org, user, rep, project, customer, inquiryId, reservation };
+    };
+    const hardDelete = (f) => asService(() => one(`select re_hard_delete_buyer($1,$2) as r`, [f.org, f.customer])).then((r) => r.r);
+    const partialErase = (f) => asService(() => one(`select re_erase_buyer_partial($1,$2,'2031-06-30') as r`, [f.org, f.customer])).then((r) => r.r);
+    const deltaOf = async (withMoney, erase) => {
+      const f = await fixture(withMoney);
+      const before = await countAll();
+      await erase(f);
+      const after = await countAll();
+      return Object.fromEntries(publicTables.map((t) => [t, after[t] - before[t]]).filter(([, d]) => d !== 0));
+    };
+
+    // ── Every table, before and after: what the erasure removes under 113 and under 116 ──
+    await db.exec(sql113);   // 113's functions — the definitions 116 starts from
+    const before = { hard: await deltaOf(false, hardDelete), partial: await deltaOf(true, partialErase) };
+    check('116: (baseline) under 113 both erasures removed the inquiry and its stage history',
+      before.hard.re_inquiries === -1 && before.hard.re_inquiry_stage_events === -3
+      && before.partial.re_inquiries === -1 && before.partial.re_inquiry_stage_events === -3, JSON.stringify(before));
+    await db.exec(sql116);
+    await db.exec(sql116);
+    const after = { hard: await deltaOf(false, hardDelete), partial: await deltaOf(true, partialErase) };
+    for (const mode of ['hard', 'partial']) {
+      const without = (d) => JSON.stringify(Object.entries(d).filter(([t]) => t !== 're_inquiries' && t !== 're_inquiry_stage_events').sort());
+      check(`116: ${mode} erasure — every other table gains and loses exactly what it did before`,
+        without(before[mode]) === without(after[mode]), `before ${without(before[mode])} after ${without(after[mode])}`);
+      check(`116: ${mode} erasure — the inquiry and its stage history are now kept`,
+        !after[mode].re_inquiries && !after[mode].re_inquiry_stage_events, JSON.stringify(after[mode]));
+    }
+
+    // ── …and in the function text: nothing the previous definition handled is silently gone ──
+    {
+      const strip = (s) => s.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+      const bodyOf = (text, fn) => {
+        const start = text.search(new RegExp(`create or replace function ${fn}\\s*\\(`, 'i'));
+        if (start < 0) return null;
+        const end = text.indexOf('\n$$;', start);
+        return strip(text.slice(start, end < 0 ? undefined : end));
+      };
+      const known = new Set(publicTables);
+      // A call to the helper counts as handling what the helper handles.
+      const refs = (body, sql) => {
+        const all = /\bre_anonymise_inquiries\s*\(/.test(body) ? `${body}\n${bodyOf(sql, 're_anonymise_inquiries')}` : body;
+        return new Set([...all.matchAll(/\bre_[a-z0-9_]+\b/g)].map((m) => m[0]).filter((n) => known.has(n)));
+      };
+      const retained = {   // deliberately no longer touched: the rows stay
+        re_erase_buyer_partial: ['re_inquiry_stage_events'],
+        re_buyer_scrub_preview: ['re_inquiry_stage_events'],
+        re_hard_delete_buyer: [],
+        re_inquiry_guard: [],
+      };
+      for (const [fn, expected] of Object.entries(retained)) {
+        const was = refs(bodyOf(sql113, fn), sql113);
+        const now = refs(bodyOf(sql116, fn), sql116);
+        const dropped = [...was].filter((t) => !now.has(t)).sort();
+        const gained = [...now].filter((t) => !was.has(t));
+        check(`116: ${fn} — starts from 113's definition: drops only ${expected.join(', ') || 'nothing'} and takes on no new table`,
+          JSON.stringify(dropped) === JSON.stringify(expected) && gained.length === 0, `dropped ${dropped}; gained ${gained}`);
+      }
+      const between = fs.readdirSync(M).filter((f) => parseInt(f, 10) > 113 && parseInt(f, 10) < 116);
+      const redefined = between.filter((f) => Object.keys(retained).some((fn) => bodyOf(fs.readFileSync(`${M}/${f}`, 'utf8'), fn)));
+      check('116: no migration between 113 and 116 redefines those functions (113 really is the latest)', between.length >= 2 && redefined.length === 0, redefined.join(', '));
+    }
+
+    // ── What is left after each erasure ──
+    const row = (id) => one(`select * from re_inquiries where id = $1`, [id]);
+    const eventsOf = (id) => q(`select stage_key, loss_reason, objection, entered_at from re_inquiry_stage_events where inquiry_id = $1 order by recorded_at, stage_key`, [id]);
+    const P = await fixture(true);
+    const pRow = await row(P.inquiryId);
+    const pEvents = await eventsOf(P.inquiryId);
+    const [{ r: preview }] = await asService(() => q(`select re_buyer_scrub_preview($1,$2) as r`, [P.org, P.customer]));
+    check('116: the preview says how many inquiries will be anonymised, no longer counts their history, and changes nothing',
+      preview.inquiries_anonymised === 1 && preview.inquiries === undefined && preview.inquiry_stage_events === undefined
+      && (await row(P.inquiryId)).customer_id === P.customer && (await row(P.inquiryId)).anonymised_at === null, JSON.stringify(preview));
+    const part = await partialErase(P);
+    const gone = await row(P.inquiryId);
+    check('116: partial erasure removes the person and the typed text from the inquiry, and says so',
+      part.scrubbed.inquiries_anonymised === 1 && gone.customer_id === null && gone.anonymised_at !== null && gone.interest_unit_type === null, JSON.stringify({ part, gone }));
+    const kept = ['project_id', 'source', 'assigned_rep_id', 'inquired_at', 'last_stage_at', 'status', 'current_stage', 'notice_given_at',
+      'interest_unit_type_key', 'interest_bedrooms', 'budget'];
+    check('116: …and keeps source, project, stage dates, rep, budget and the normalised unit type unchanged',
+      kept.every((c) => String(gone[c]) === String(pRow[c])), kept.filter((c) => String(gone[c]) !== String(pRow[c])).join(', '));
+    check('116: …the stage history is untouched, loss reason and objection codes included',
+      JSON.stringify(await eventsOf(P.inquiryId)) === JSON.stringify(pEvents) && pEvents.length === 3);
+    check('116: …and the reservation (a financial record) still points at its now-anonymous inquiry',
+      (await one(`select inquiry_id from re_reservations where id = $1`, [P.reservation])).inquiry_id === P.inquiryId);
+    const H = await fixture(false);
+    const hard = await hardDelete(H);
+    const hGone = await row(H.inquiryId);
+    check('116: a hard delete removes the person entirely and leaves their inquiry anonymous, with its history',
+      hard.anonymised.re_inquiries === 1 && hGone && hGone.customer_id === null && hGone.anonymised_at !== null
+      && (await eventsOf(H.inquiryId)).length === 3
+      && (await q(`select 1 from re_customers where id = $1`, [H.customer])).length === 0, JSON.stringify(hard));
+    // The rep or the project of an anonymous row can still be removed (ON DELETE SET NULL reaches the guard).
+    const repGone = await errorOf(() => q(`delete from re_sales_reps where id = $1`, [H.rep]));
+    check('116: deleting the rep named on an anonymous inquiry is not blocked by it', !repGone && (await row(H.inquiryId)).assigned_rep_id === null, repGone && repGone.message);
+
+    // ── The frozen facts ──
+    const F = await fixture(false);
+    const other = (await one(`insert into re_customers (organization_id, full_name) values ($1,'Other Person') returning id`, [F.org])).id;
+    for (const [what, sql, args] of [
+      ['when they asked', `update re_inquiries set inquired_at = inquired_at - interval '1 day' where id = $1`, [F.inquiryId]],
+      ['when they were given the privacy notice', `update re_inquiries set notice_given_at = now() - interval '1 day' where id = $1`, [F.inquiryId]],
+      ['who the person is', `update re_inquiries set customer_id = $2 where id = $1`, [F.inquiryId, other]],
+      ['who the person is, by removing them outside an erasure', `update re_inquiries set customer_id = null, anonymised_at = now(), interest_unit_type = null where id = $1`, [F.inquiryId]],
+    ]) {
+      const asApi = await errCode(() => asService(() => q(sql, args)));
+      const asOwner = await errCode(() => q(sql, args));
+      check(`116: ${what} cannot be changed, by the API role or anyone else`,
+        /INQUIRY_FACTS_FROZEN/.test(asApi) && /INQUIRY_FACTS_FROZEN/.test(asOwner), `${asApi} | ${asOwner}`);
+    }
+    // The API role can set the flag itself; that alone must not open the door.
+    const flagAsApi = async () => {
+      await db.exec('begin');
+      try {
+        await db.exec('set local role service_role');
+        await q(`select set_config('archta.inquiry_erasure', 'on', true)`);
+        return await errorOf(() => q(`update re_inquiries set customer_id = null, anonymised_at = now(), interest_unit_type = null where id = $1`, [F.inquiryId]));
+      } finally { await db.exec('rollback'); }
+    };
+    const flagged = await flagAsApi();
+    check('116: …not even with the erasure flag set by hand, as the API role', /INQUIRY_FACTS_FROZEN/.test(flagged?.message || ''), flagged ? flagged.message : 'the update went through');
+    check('116: an anonymised inquiry cannot be given a person again, or have its anonymisation undone or re-dated',
+      /INQUIRY_FACTS_FROZEN/.test(await errCode(() => q(`update re_inquiries set customer_id = $2, anonymised_at = null where id = $1`, [P.inquiryId, P.customer])))
+      && /INQUIRY_FACTS_FROZEN/.test(await errCode(() => q(`update re_inquiries set anonymised_at = now() + interval '1 second' where id = $1`, [P.inquiryId]))));
+    const ordinary = await errorOf(() => asService(async () => {
+      await q(`update re_inquiries set source = 'walk_in', project_id = null, budget = 50000000 where id = $1`, [F.inquiryId]);
+      await q(`update re_inquiries set voided_at = now(), void_reason = 'duplicate' where id = $1`, [F.inquiryId]);
+    }));
+    check('116: ordinary changes (source, project, budget, a void) still work as the API role', !ordinary, ordinary && ordinary.message);
+    const scrubbed = await errorOf(() => q(`select re_buyer_scrub($1,$2)`, [F.org, F.customer]));
+    check('116: the text scrub runs as before and leaves the inquiry\'s frozen facts alone',
+      !scrubbed && (await row(F.inquiryId)).customer_id === F.customer, scrubbed && scrubbed.message);
+    const helper = await errorOf(() => asService(() => q(`select re_anonymise_inquiries($1,$2)`, [F.org, F.customer])));
+    check('116: the anonymise helper cannot be called on its own, service_role included (42501)', helper?.code === '42501', helper ? helper.message : 'it ran');
+
+    // ── Mutation: weaken the trigger and the probe above must notice ──
+    await q(`create or replace function re_inquiry_freeze() returns trigger language plpgsql as $f$
+             begin
+               if coalesce(current_setting('archta.inquiry_erasure', true), '') = 'on' then return new; end if;
+               raise exception 'INQUIRY_FACTS_FROZEN' using errcode = 'P0001';
+             end $f$`);
+    const weakened = await flagAsApi();
+    check('116 mutation: a trigger that trusted the flag alone would let the API role strip a person — and the probe catches it', weakened === null, weakened && weakened.message);
+    await db.exec(sql116);
+    check('116 mutation: re-applying 116 restores the refusal', /INQUIRY_FACTS_FROZEN/.test((await flagAsApi())?.message || ''));
+
+    // ── The solo-to-team move still moves inquiries, anonymous ones included ──
+    const solo = (await one(`insert into users (email) values ($1) returning id`, [`f116-move-${crypto.randomUUID()}@example.com`])).id;
+    const moveCust = (await one(`insert into re_customers (organization_id, full_name) values ($1,'Moving Person') returning id`, [solo])).id;
+    const goneCust = (await one(`insert into re_customers (organization_id, full_name) values ($1,'Leaving Person') returning id`, [solo])).id;
+    const mk = async (cust) => (await one(`insert into re_inquiries (organization_id, customer_id, notice_given_at) values ($1,$2, now()) returning id`, [solo, cust])).id;
+    const moving = await mk(moveCust);
+    const anonymous = await mk(goneCust);
+    await asService(() => q(`select re_hard_delete_buyer($1,$2)`, [solo, goneCust]));
+    const moveErr = await errorOf(() => asService(() => q(`select re_convert_solo_to_team($1,'116 move',null)`, [solo])));
+    const movedRows = await q(`select id, organization_id, customer_id from re_inquiries where id = any($1)`, [[moving, anonymous]]);
+    check('116: the solo→team conversion still moves a live and an anonymous inquiry',
+      !moveErr && movedRows.length === 2 && movedRows.every((r) => r.organization_id !== solo)
+      && movedRows.find((r) => r.id === moving).customer_id === moveCust && movedRows.find((r) => r.id === anonymous).customer_id === null,
+      moveErr ? moveErr.message : JSON.stringify(movedRows));
+
+    // ── Constraints ──
+    const C = await fixture(false);
+    const refused = async (sql, args) => (await errorOf(() => q(sql, args)))?.code === '23514';
+    check('116: a budget must be above zero',
+      (await refused(`update re_inquiries set budget = 0 where id = $1`, [C.inquiryId])) && (await refused(`update re_inquiries set budget = -1 where id = $1`, [C.inquiryId])));
+    check('116: "no person" and "anonymised" can only come together, and an anonymous row holds no typed text',
+      (await refused(`update re_inquiries set anonymised_at = now() where id = $1`, [C.inquiryId]))
+      && (await refused(`insert into re_inquiries (organization_id, notice_given_at) values ($1, now())`, [C.org]))
+      && (await refused(`insert into re_inquiries (organization_id, notice_given_at, anonymised_at, interest_unit_type) values ($1, now(), now(), 'Duplex')`, [C.org])));
+    check('116: phone_call is a source; an unlisted one is still refused',
+      (await one(`select source from re_inquiries where id = $1`, [C.inquiryId])).source === 'phone_call'
+      && (await refused(`update re_inquiries set source = 'billboard' where id = $1`, [C.inquiryId])));
+    await q(`insert into re_org_settings (organization_id, funnel_min_initial_percent) values ($1, 12.5)`, [C.org]);
+    check('116: the minimum initial payment is an amount or a percentage, never both, never zero, never above 100%',
+      (await refused(`update re_org_settings set funnel_min_initial_amount = 100000 where organization_id = $1`, [C.org]))
+      && (await refused(`update re_org_settings set funnel_min_initial_percent = 101 where organization_id = $1`, [C.org]))
+      && (await refused(`update re_org_settings set funnel_min_initial_percent = 0 where organization_id = $1`, [C.org]))
+      && (await refused(`update re_org_settings set funnel_min_initial_percent = null, funnel_min_initial_amount = 0 where organization_id = $1`, [C.org])));
+
+    // ── Rows logged before 116 get their normalised unit type ──
+    await q(`insert into re_units (organization_id, project_id, unit_number, unit_type, list_price, status) values ($1,$2,'T-1','Terrace  Duplex ',1,'available')`, [C.org, C.project]);
+    const oldRow = async (cust, text) => (await one(`insert into re_inquiries (organization_id, customer_id, notice_given_at, interest_unit_type) values ($1,$2, now(), $3) returning id`, [C.org, cust, text])).id;
+    const c2 = (await one(`insert into re_customers (organization_id, full_name) values ($1,'Old Two') returning id`, [C.org])).id;
+    const c3 = (await one(`insert into re_customers (organization_id, full_name) values ($1,'Old Three') returning id`, [C.org])).id;
+    const known = await oldRow(c2, '  terrace DUPLEX');
+    const unknown = await oldRow(c3, 'Penthouse');
+    await db.exec(sql116);
+    check('116: an earlier inquiry is matched to the workspace\'s unit type where it has one, and marked "other" where it does not — the typed text is kept',
+      (await row(known)).interest_unit_type_key === 'terrace duplex' && (await row(known)).interest_unit_type === '  terrace DUPLEX'
+      && (await row(unknown)).interest_unit_type_key === 'other');
+
+    // ── Privileges and the verification file ──
+    const priv = async (role, kind) => (await one(`select has_table_privilege($1, 'public.re_inquiries', $2) as ok`, [role, kind])).ok;
+    check('116: re_inquiries — still select, insert and update for service_role, no delete or truncate',
+      (await priv('service_role', 'select')) && (await priv('service_role', 'insert')) && (await priv('service_role', 'update'))
+      && !(await priv('service_role', 'delete')) && !(await priv('service_role', 'truncate')));
+    const verify = await q(fs.readFileSync(`${M}/../scripts/one-off/2026-12-116-verify.sql`, 'utf8'));
+    check('116: the read-only verification query reports every check true',
+      verify.length === 15 && verify.every((r) => r.ok === true), verify.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    const ledger116 = (await one(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE116])).n;
+    check('116: registered in the migrations ledger exactly once, however many times it is applied', ledger116 === 1, String(ledger116));
+
+    // ── 117: sales velocity, batch B — nested here to reuse the erasure fixtures ──
+    {
+      const FILE117 = '117_sales_velocity.sql';
+      const sql117 = fs.readFileSync(`${M}/${FILE117}`, 'utf8');
+      const VT = ['re_velocity_snapshots', 're_velocity_recommendations', 're_velocity_decisions', 're_velocity_narrations'];
+      const ERASURE_FNS = ['re_buyer_scrub', 're_buyer_scrub_preview', 're_erase_buyer_partial', 're_hard_delete_buyer',
+        're_anonymise_buyer', 're_anonymise_inquiries', 're_inquiry_guard', 're_inquiry_freeze'];
+      const erasureDefs = async () => (await q(
+        `select proname, pg_get_functiondef(oid) as def from pg_proc where pronamespace = 'public'::regnamespace and proname = any($1) order by proname, oid`,
+        [ERASURE_FNS])).map((r) => `${r.proname}\n${r.def}`).join('\n');
+
+      const defsBefore = await erasureDefs();
+      const eraseBefore = { hard: await deltaOf(false, hardDelete), partial: await deltaOf(true, partialErase) };
+      const applied = await errorOf(async () => { await db.exec(sql117); await db.exec(sql117); });
+      check('117: applies, and applies again (the 116 checks above had put 113\'s functions back first)', !applied, applied && applied.message);
+      check('117: it redefines no erasure or scrub function — 116\'s remain the latest', defsBefore.length > 1000 && (await erasureDefs()) === defsBefore);
+      const eraseAfter = { hard: await deltaOf(false, hardDelete), partial: await deltaOf(true, partialErase) };
+      for (const mode of ['hard', 'partial']) {
+        const flat = (d) => JSON.stringify(Object.entries(d).sort());
+        check(`117: ${mode} erasure — every table gains and loses exactly what it did before`, flat(eraseBefore[mode]) === flat(eraseAfter[mode]),
+          `before ${flat(eraseBefore[mode])} after ${flat(eraseAfter[mode])}`);
+      }
+
+      // ── One row in each, written as the application writes them ──
+      const snapshotRow = (org, kind, start, end, on) => one(
+        `insert into re_velocity_snapshots (organization_id, kind, period_start, period_end, generated_on, model_version, data)
+         values ($1,$2,$3,$4,$5,1,'{}') returning id`, [org, kind, start, end, on]);
+      const recRow = (org, key) => one(
+        `insert into re_velocity_recommendations (organization_id, rec_key, rec_type, reliability, period_start, period_end, raised_on, model_version, source)
+         values ($1,$2,'bottleneck','low','2026-01-01','2026-03-31','2026-04-01',1,'assess') returning id`, [org, key]);
+      const decisionRow = (org, rec) => one(
+        `insert into re_velocity_decisions (organization_id, recommendation_id, decision, reason_code, decided_by)
+         values ($1,$2,'deferred','waiting_for_data',$3) returning id`, [org, rec, crypto.randomUUID()]);
+      const fill = async (org) => {
+        const snap = (await snapshotRow(org, 'daily', '2026-01-01', '2026-03-31', '2026-04-01')).id;
+        const rec = (await recRow(org, 'bottleneck:inspection>reservation')).id;
+        await decisionRow(org, rec);
+        await q(`insert into re_velocity_narrations (organization_id, snapshot_id, status, body, lagos_day) values ($1,$2,'ok','Plain words.','2026-04-01')`, [org, snap]);
+        return { snap, rec };
+      };
+      const rowsOf = async (t, org) => (await one(`select count(*)::int as n from ${t} where organization_id = $1`, [org])).n;
+
+      const W = await fixture(true);
+      let w = null;
+      const written = await errorOf(() => asService(async () => { w = await fill(W.org); }));
+      check('117: service_role can write and read all four', !written && (await Promise.all(VT.map((t) => rowsOf(t, W.org)))).every((n) => n === 1), written && written.message);
+      for (const t of VT) {
+        const u = await errorOf(() => asService(() => q(`update ${t} set organization_id = organization_id where organization_id = $1`, [W.org])));
+        const d = await errorOf(() => asService(() => q(`delete from ${t} where organization_id = $1`, [W.org])));
+        const tr = await errorOf(() => asService(() => q(`truncate ${t}`)));
+        check(`117: ${t}: UPDATE, DELETE and TRUNCATE as service_role are refused (42501)`,
+          u?.code === '42501' && d?.code === '42501' && tr?.code === '42501', `${u?.code} ${d?.code} ${tr?.code}`);
+        const held = (await q(
+          `select r, p from unnest(array['anon','authenticated','public']) r, unnest(array['SELECT','INSERT','UPDATE','DELETE','TRUNCATE']) p
+            where has_table_privilege(r, $1, p)`, [`public.${t}`]));
+        check(`117: ${t}: the browser roles hold nothing`, held.length === 0, JSON.stringify(held));
+      }
+
+      await partialErase(W);
+      check('117: erasing a buyer leaves the four velocity tables as they were — they hold nothing about a person',
+        (await Promise.all(VT.map((t) => rowsOf(t, W.org)))).every((n) => n === 1));
+      const personal = await q(
+        `select table_name, column_name from information_schema.columns where table_schema = 'public' and table_name = any($1)
+           and column_name in ('customer_id','inquiry_id','reservation_id','full_name','phone','email')`, [VT]);
+      check('117: none of the four has a column that points at a buyer or an inquiry', personal.length === 0, JSON.stringify(personal));
+
+      // ── What the database refuses ──
+      const code = async (fn) => (await errorOf(fn))?.code;
+      check('117: a second snapshot for the same period, and a second recommendation on the same day, are refused (23505)',
+        (await code(() => snapshotRow(W.org, 'daily', '2026-01-01', '2026-03-31', '2026-04-02'))) === '23505'
+        && (await code(() => recRow(W.org, 'bottleneck:inspection>reservation'))) === '23505');
+      check('117: unlisted values are refused — kind, type, reliability, decision, reason',
+        (await code(() => snapshotRow(W.org, 'weekly', '2025-01-01', '2025-03-31', '2025-04-01'))) === '23514'
+        && (await code(() => q(`insert into re_velocity_recommendations (organization_id, rec_key, rec_type, reliability, period_start, period_end, raised_on, model_version, source)
+              values ($1,'x','cause_found','low','2026-01-01','2026-03-31','2026-04-01',1,'assess')`, [W.org]))) === '23514'
+        && (await code(() => q(`insert into re_velocity_recommendations (organization_id, rec_key, rec_type, reliability, period_start, period_end, raised_on, model_version, source)
+              values ($1,'y','bottleneck','insufficient','2026-01-01','2026-03-31','2026-04-01',1,'assess')`, [W.org]))) === '23514'
+        && (await code(() => q(`insert into re_velocity_decisions (organization_id, recommendation_id, decision, reason_code, decided_by) values ($1,$2,'ignored','disagree',$3)`, [W.org, w?.rec, crypto.randomUUID()]))) === '23514'
+        && (await code(() => q(`insert into re_velocity_decisions (organization_id, recommendation_id, decision, reason_code, decided_by) values ($1,$2,'dismissed','the buyer said so',$3)`, [W.org, w?.rec, crypto.randomUUID()]))) === '23514');
+      check('117: a narration has a body exactly when it succeeded',
+        (await code(() => q(`insert into re_velocity_narrations (organization_id, snapshot_id, status, lagos_day) values ($1,$2,'ok','2026-04-01')`, [W.org, w?.snap]))) === '23514'
+        && (await code(() => q(`insert into re_velocity_narrations (organization_id, snapshot_id, status, body, lagos_day) values ($1,$2,'failed','text','2026-04-01')`, [W.org, w?.snap]))) === '23514');
+      const X = await fixture(false);
+      const crossed = await errCode(() => asService(() => decisionRow(X.org, w?.rec)));
+      check('117: a decision cannot be attached to another workspace\'s recommendation', /VELOCITY_DECISION_NOT_IN_ORG/.test(crossed), crossed);
+
+      // ── The two functions ──
+      const E = await fixture(false);
+      const emptyOrg = crypto.randomUUID();
+      const ids = (await asService(() => q(`select organization_id from re_velocity_org_ids()`))).map((r) => r.organization_id);
+      check('117: the job is given the workspaces that have inquiries or units, each once, and no other',
+        ids.includes(E.org) && ids.includes(W.org) && !ids.includes(emptyOrg) && new Set(ids).size === ids.length);
+      const fnHeld = await q(
+        `select r, f from unnest(array['anon','authenticated']) r,
+           unnest(array['public.re_velocity_org_ids()','public.re_prune_velocity_snapshots(date)']) f where has_function_privilege(r, f, 'EXECUTE')`);
+      check('117: anon and authenticated cannot execute either function', fnHeld.length === 0, JSON.stringify(fnHeld));
+
+      // Snapshot pruning, with dates computed by the database so no weekday changes the outcome.
+      const P = crypto.randomUUID();
+      const { today, monday } = await one(
+        `select (now() at time zone 'Africa/Lagos')::date::text as today,
+                date_trunc('week', (now() at time zone 'Africa/Lagos')::date - 150)::date::text as monday`);
+      const addRow = async (label, kind, on) => {
+        const { id } = await one(
+          `insert into re_velocity_snapshots (organization_id, kind, period_start, period_end, generated_on, model_version, data)
+           values ($1,$2, $3::date - 89, $3::date - 1, $3::date, 1, jsonb_build_object('label', $4::text)) returning id`, [P, kind, on, label]);
+        return id;
+      };
+      const day = async (expr, arg) => (await one(`select (${expr})::text as d`, [arg])).d;
+      await addRow('recent', 'daily', await day(`$1::date - 10`, today));
+      await addRow('old_week_earlier', 'daily', monday);
+      await addRow('old_week_later', 'daily', await day(`$1::date + 2`, monday));
+      await addRow('old_alone', 'daily', await day(`$1::date - 56`, monday));
+      await addRow('old_month_a', 'month', await day(`$1::date + 1`, monday));
+      await addRow('old_month_b', 'month', await day(`$1::date + 3`, monday));
+      await addRow('expired_daily', 'daily', await day(`$1::date - 800`, today));
+      await addRow('expired_month', 'month', await day(`$1::date - 820`, today));
+      const wrongDay = await code(() => asService(() => q(`select re_prune_velocity_snapshots($1::date - 3)`, [today])));
+      check('117: pruning refuses a date that is not today in Lagos (22023)', wrongDay === '22023', String(wrongDay));
+      await asService(() => q(`select re_prune_velocity_snapshots($1)`, [today]));
+      const left = (await q(`select data->>'label' as l from re_velocity_snapshots where organization_id = $1 order by 1`, [P])).map((r) => r.l);
+      check('117: pruning keeps recent days and month rows, thins an old week to its last day, and drops anything past 24 months',
+        JSON.stringify(left) === JSON.stringify(['old_alone', 'old_month_a', 'old_month_b', 'old_week_later', 'recent']), JSON.stringify(left));
+
+      // ── The wipe ──
+      const wipeBody = (text) => {
+        const start = text.search(/create or replace function admin_wipe_organization\s*\(/i);
+        return text.slice(start, text.indexOf('\n$$;', start)).replace(/--[^\n]*/g, '');
+      };
+      const namesIn = (text) => new Set([...wipeBody(text).matchAll(/\b(?:re_[a-z0-9_]+|team_members|teams)\b/g)].map((m) => m[0]));
+      const was = namesIn(sql113);
+      const now = namesIn(sql117);
+      const between = fs.readdirSync(M).filter((f) => parseInt(f, 10) > 113 && parseInt(f, 10) < 117)
+        .filter((f) => /create or replace function admin_wipe_organization/i.test(fs.readFileSync(`${M}/${f}`, 'utf8')));
+      check('117: the wipe starts from 113\'s definition (the latest): drops nothing and adds only the four velocity tables',
+        between.length === 0 && [...was].every((t) => now.has(t))
+        && JSON.stringify([...now].filter((t) => !was.has(t)).sort()) === JSON.stringify([...VT].sort()), [...now].filter((t) => !was.has(t)).join(', '));
+      const V = await fixture(false);
+      await fill(V.org);
+      const [{ r: wiped }] = await asService(() => q(`select admin_wipe_organization($1) as r`, [V.org]));
+      check('117: the wipe removes every velocity row of its own workspace, and says how many',
+        VT.every((t) => wiped[t] === 1) && (await Promise.all(VT.map((t) => rowsOf(t, V.org)))).every((n) => n === 0), JSON.stringify(wiped));
+      check('117: …and none of another workspace\'s', (await Promise.all(VT.map((t) => rowsOf(t, W.org)))).every((n) => n === 1));
+
+      const verify117 = await q(fs.readFileSync(`${M}/../scripts/one-off/2026-12-117-verify.sql`, 'utf8'));
+      check('117: the read-only verification query reports every check true',
+        verify117.length === 16 && verify117.every((r) => r.ok === true), verify117.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+      const ledger117 = (await one(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE117])).n;
+      check('117: registered in the migrations ledger exactly once', ledger117 === 1, String(ledger117));
+    }
+  }
+
   // ── The guard: every table in public is chosen, not inherited ───────────────
   // A new table gets the platform's default (everything, to service_role) unless
   // somebody decides otherwise. So every table must be named in exactly one list:
@@ -5132,8 +5921,10 @@ function check(name, cond, detail) {
     check('107 guard: every classified table exists (a renamed or dropped table is removed from the lists)', gone.length === 0, gone.join(', '));
     const overlap = DELETABLE.filter((t) => APPEND_ONLY_TABLES.includes(t) || IMMUTABLE_TABLES.includes(t));
     check('107 guard: no table is both append-only and deletable', overlap.length === 0, overlap.join(', '));
-    check('107 guard: the append-only list is the twenty tables 107 and 112 revoke, and the immutable list names the snapshots',
-      APPEND_ONLY_TABLES.length === 20 && new Set(APPEND_ONLY_TABLES).size === 20 && IMMUTABLE_TABLES.join() === 're_payment_stress_snapshots');
+    check('107 guard: the append-only list is the twenty-two tables 107, 112 and 113 revoke, and the immutable list names the snapshots, the two status-event tables and 117\'s four',
+      APPEND_ONLY_TABLES.length === 22 && new Set(APPEND_ONLY_TABLES).size === 22
+        && IMMUTABLE_TABLES.join() === 're_payment_stress_snapshots,re_unit_status_events,re_reservation_status_events,'
+          + 're_velocity_snapshots,re_velocity_recommendations,re_velocity_decisions,re_velocity_narrations');
     for (const t of IMMUTABLE_TABLES) {
       const r = (await q(`select has_table_privilege('service_role', $1, 'update') or has_table_privilege('service_role', $1, 'delete') or has_table_privilege('service_role', $1, 'truncate') as any`, [`public.${t}`]))[0];
       check(`107 guard: ${t} (immutable) refuses update, delete and truncate`, r.any === false);
@@ -5154,6 +5945,307 @@ function check(name, cond, detail) {
     const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'services', 'groupService.js'), 'utf8');
     check('093: groupService embeds users through the user_id constraint, never bare users(…) on grants',
       src.includes('users!re_branch_access_grants_user_id_fkey(') && !/re_branch_access_grants'\)\s*\.select\([^)]*[\s,]users\(/.test(src));
+  }
+
+  // ── Phone numbers (migrations/114) ──────────────────────────────────────
+  // frontend/phone.js is the one reader; public.re_phone_parse is its SQL twin, used by
+  // the trigger and by the one-off backfill scripts. They must never disagree.
+  {
+    const phone = require('../utils/phone');
+    const state = (p) => ({
+      kind: p.kind,
+      digits: p.valid ? p.digits : null,
+      reason: p.valid ? null : p.reason,
+    });
+
+    // Fixed cases first: every shape the product has met, valid and not.
+    const fixed = [
+      '08031234567', '8031234567', '+2348031234567', '234 803 123 4567', '234(0)803 123 4567', '2340803 1234567',
+      '002348031234567', '0803 123 4567', '(0803) 123-4567', '+234 (0)803 123 4567', '+2340803123456',
+      '234803123456', '23480312345678', '2346031234567', '06031234567', '0803123456', '080312345678',
+      'abc', 'call me', '0803 123 4567 ext 2', '', '   ', null, '()', '(0)', '+', '++2348031234567', '08+031234567',
+      '+44 7700 900123', '+44 (0)7700 900123', '+44(0)7700900123', '0044 (0) 7700 900123', '+1 (555) 123-4567',
+      '447700900123', '70312345678', '90312345678', '1234567890', '9031234567', '+80312345678', '+44 12',
+      '+441234567890123456', '+0803123456', '0803.123.4567', '0803/123/4567', '234', '0', '00', '000',
+      '\u00a00803 123 4567', '0803\u00a0123\u00a04567', '+234\t803 123 4567', '+ 44 7700 900123',
+    ];
+    // Then a seeded fuzz over the alphabet people actually type, so a rule changed on one side
+    // only is caught by an input nobody thought to write down.
+    let seed = 20261212;
+    const rnd = (n) => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed % n; };
+    const alphabet = '0123456789012345678901234567890123456789 ()-+./x';
+    const heads = ['', '+', '00', '0', '234', '+234', '0234', '+44', '+1', '0044', '234(0)', '+44(0)'];
+    const fuzz = [];
+    for (let i = 0; i < 4000; i++) {
+      let t = heads[rnd(heads.length)];
+      const len = rnd(17);
+      for (let j = 0; j < len; j++) t += alphabet[rnd(alphabet.length)];
+      fuzz.push(t);
+    }
+    const all = fixed.concat(fuzz);
+    const rows = await q(
+      `select i, (re_phone_parse(v)).kind as kind, (re_phone_parse(v)).digits as digits, (re_phone_parse(v)).reason as reason
+         from unnest($1::text[]) with ordinality as t(v, i) order by i`, [all]);
+    let disagreements = [];
+    rows.forEach((r, idx) => {
+      const js = state(phone.parsePhone(all[idx]));
+      const sql = { kind: r.kind, digits: r.digits || null, reason: r.kind === 'empty' ? null : (r.reason || null) };
+      if (js.kind === 'empty') js.reason = null;
+      if (JSON.stringify(js) !== JSON.stringify(sql)) disagreements.push({ input: all[idx], js, sql });
+    });
+    check(`114: re_phone_parse agrees with frontend/phone.js on ${all.length} inputs`, disagreements.length === 0,
+      JSON.stringify(disagreements.slice(0, 3)));
+
+    // The trigger derives both columns, whatever the application wrote.
+    const org = '00000000-0000-0000-0000-0000000000a1';
+    const ins = async (p, extra = '') => (await q(
+      `insert into re_customers (organization_id, full_name, phone ${extra ? ', ' + extra.split('=')[0] : ''})
+       values ($1, 'Phone Buyer', $2 ${extra ? ', ' + extra.split('=')[1] : ''})
+       returning id, phone, phone_e164, phone_status`, [org, p]))[0];
+
+    let r = await ins('0803 123 4567');
+    check('114: a new buyer typed "0803 123 4567" keeps it as entered and gets +2348031234567 / valid_ng',
+      r.phone === '0803 123 4567' && r.phone_e164 === '+2348031234567' && r.phone_status === 'valid_ng', JSON.stringify(r));
+    r = await ins('+44 (0)7700 900123');
+    check('114: an international number is stored as international_unverified', r.phone_e164 === '+447700900123' && r.phone_status === 'international_unverified', JSON.stringify(r));
+    r = await ins('2348031234567890');
+    check('114: an invalid number is kept as entered, has no normal form, and is flagged invalid',
+      r.phone === '2348031234567890' && r.phone_e164 === null && r.phone_status === 'invalid', JSON.stringify(r));
+    r = await ins(null);
+    check('114: no number means no status', r.phone_e164 === null && r.phone_status === null, JSON.stringify(r));
+    r = await ins('   ');
+    check('114: a blank number means no status', r.phone_e164 === null && r.phone_status === null, JSON.stringify(r));
+
+    r = await ins('0803 123 4567', "phone_e164='+999'");
+    check('114: a value the application writes into phone_e164 is overwritten by the derived one', r.phone_e164 === '+2348031234567', JSON.stringify(r));
+
+    // Editing the number re-derives; clearing it clears both.
+    const [one] = await q(`select id from re_customers where phone = '0803 123 4567' limit 1`);
+    await q(`update re_customers set phone = '+234 805 000 1111' where id = $1`, [one.id]);
+    r = (await q(`select phone, phone_e164, phone_status from re_customers where id = $1`, [one.id]))[0];
+    check('114: editing the number re-derives both columns', r.phone === '+234 805 000 1111' && r.phone_e164 === '+2348050001111' && r.phone_status === 'valid_ng', JSON.stringify(r));
+    await q(`update re_customers set phone = null where id = $1`, [one.id]);
+    r = (await q(`select phone_e164, phone_status from re_customers where id = $1`, [one.id]))[0];
+    check('114: clearing the number clears both columns', r.phone_e164 === null && r.phone_status === null, JSON.stringify(r));
+
+    // Anonymising: no normalised copy of a number outlives it.
+    const a = await ins('08031230000');
+    await q(`update re_customers set anonymised_at = now(), phone = '08031230000' where id = $1`, [a.id]);
+    r = (await q(`select phone_e164, phone_status from re_customers where id = $1`, [a.id]))[0];
+    check('114: an anonymised buyer keeps neither a normalised number nor a status', r.phone_e164 === null && r.phone_status === null, JSON.stringify(r));
+
+    // The database refuses a status or a normal form the reader could never produce.
+    let refused = '';
+    try { await q(`update re_customers set phone_status = 'maybe' where id = $1`, [a.id]); } catch (e) { refused = e.message; }
+    check('114: phone_status accepts only the three states', /re_customers_phone_status_check/.test(refused), refused);
+
+    // Same buyer, however the number was typed: the normal form is what duplicate detection compares.
+    const x = await ins('0803 123 4567');
+    const y = await ins('+234 803 123 4567');
+    check('114: "0803 123 4567" and "+234 803 123 4567" carry the same normal form', x.phone_e164 === y.phone_e164 && x.phone_e164 === '+2348031234567', `${x.phone_e164} ${y.phone_e164}`);
+  }
+
+  // ── The one-off phone backfill (scripts/one-off/2026-12-phone-normalise-*.sql) ──
+  // Run from the files themselves, against buyers that look like production's: rows from before
+  // migration 114 (no derived columns), several workspaces, a soft-deleted buyer, an anonymised
+  // one, a blank number, an invalid one, an international one.
+  {
+    const fs = require('fs');
+    const dir = require('path').join(__dirname, '../../scripts/one-off');
+    const file = (n) => fs.readFileSync(require('path').join(dir, n), 'utf8');
+    const PLACEHOLDER = 'PASTE-THE-TOKEN-FROM-STEP-1-HERE';
+    const preview = file('2026-12-phone-normalise-1-preview.sql');
+    const apply = file('2026-12-phone-normalise-2-apply.sql');
+    const verify = file('2026-12-phone-normalise-3-verify.sql');
+
+    const orgA = '00000000-0000-0000-0000-0000000000b1';
+    const orgB = '00000000-0000-0000-0000-0000000000b2';
+    const legacy = [
+      [orgA, 'A valid', '0803 123 4567'], [orgA, 'A same number, other spelling', '+234 803 123 4567'],
+      [orgA, 'A invalid 13', '2348031234567890'], [orgA, 'A intl', '+44 (0)7700 900123'],
+      [orgA, 'A blank', '  '], [orgB, 'B valid', '08051112222'], [orgB, 'B letters', 'call me'],
+    ];
+    for (const [o, n, ph] of legacy) {
+      await q(`insert into re_customers (organization_id, full_name, phone) values ($1, $2, $3)`, [o, n, ph]);
+    }
+    await q(`insert into re_customers (organization_id, full_name, phone, deleted_at) values ($1, 'A soft-deleted', '09011112222', now())`, [orgA]);
+    await q(`insert into re_customers (organization_id, full_name, phone, anonymised_at) values ($1, 'B anonymised', '08033334444', now())`, [orgB]);
+    // Make them look like rows that existed before migration 114: no derived columns.
+    await q(`update re_customers set phone_e164 = null, phone_status = null where organization_id in ($1, $2)`, [orgA, orgB]);
+    const before = await q(`select id, organization_id, phone from re_customers where organization_id in ($1, $2) order by id`, [orgA, orgB]);
+
+    const prev = (await db.query(preview)).rows;
+    const tokenRow = prev.find((r) => r.section === 'TOKEN');
+    check('phone backfill step 1: reads, changes nothing, and prints a token',
+      tokenRow && /^[0-9a-f]{12}$/.test(tokenRow.detail)
+        && (await q(`select count(*)::int as n from re_customers where phone_status is not null and organization_id in ($1, $2)`, [orgA, orgB]))[0].n === 0, JSON.stringify(tokenRow));
+    const invalidRows = prev.filter((r) => r.section === 'INVALID');
+    check('phone backfill step 1: lists every invalid number masked to its last four digits, never whole',
+      invalidRows.length >= 3 && invalidRows.every((r) => /••••\d{0,4}$/.test(r.item) && !/\d{5,}/.test(r.item.replace(/^[0-9a-f]{8}\s+buyer\s+[0-9a-f]{8}/, ''))), JSON.stringify(invalidRows.slice(0, 2)));
+    check('phone backfill step 1: a number spelled two ways in one workspace is reported as shared',
+      prev.some((r) => r.section === 'SHARED' && r.item.startsWith(orgA.slice(0, 8)) && Number(r.n) === 2), JSON.stringify(prev.filter((r) => r.section === 'SHARED')));
+
+    const run = async (sql) => { try { await db.exec(sql); return ''; } catch (e) { return e.message; } };
+
+    let msg = await run(apply);
+    check('phone backfill step 2: refuses to run until the step 1 token has been pasted', /step 1 has not been run/.test(msg), msg);
+    msg = await run(apply.replace(PLACEHOLDER, 'deadbeef0000'));
+    check('phone backfill step 2: refuses a token that does not match the data', /changed since step 1/.test(msg), msg);
+    check('phone backfill step 2: a refusal changes nothing',
+      (await q(`select count(*)::int as n from re_customers where phone_status is not null and organization_id in ($1, $2)`, [orgA, orgB]))[0].n === 0);
+
+    msg = await run(apply.replace(PLACEHOLDER, tokenRow.detail));
+    check('phone backfill step 2: runs with the right token', msg === '', msg);
+    const after = await q(`select id, organization_id, phone from re_customers where organization_id in ($1, $2) order by id`, [orgA, orgB]);
+    check('phone backfill: the original phone and the workspace of every buyer are exactly as they were',
+      JSON.stringify(before) === JSON.stringify(after));
+    const st = await q(`select full_name, organization_id, phone_e164, phone_status from re_customers where organization_id in ($1, $2)`, [orgA, orgB]);
+    const by = (n) => st.find((r) => r.full_name === n);
+    check('phone backfill: valid, international, invalid and soft-deleted buyers get the right state',
+      by('A valid').phone_status === 'valid_ng' && by('A valid').phone_e164 === '+2348031234567'
+      && by('A same number, other spelling').phone_e164 === '+2348031234567'
+      && by('A intl').phone_status === 'international_unverified' && by('A intl').phone_e164 === '+447700900123'
+      && by('A invalid 13').phone_status === 'invalid' && by('A invalid 13').phone_e164 === null
+      && by('B letters').phone_status === 'invalid' && by('B valid').phone_e164 === '+2348051112222'
+      && by('A soft-deleted').phone_status === 'valid_ng', JSON.stringify(st));
+    check('phone backfill: a blank number and an anonymised buyer are left without a state',
+      by('A blank').phone_status === null && by('B anonymised').phone_status === null && by('B anonymised').phone_e164 === null);
+    check('phone backfill: the same number in two workspaces stays two separate rows, each in its own workspace',
+      (await q(`select count(*)::int as n from re_customers where phone_e164 = '+2348031234567' and organization_id = $1`, [orgB]))[0].n === 0);
+
+    msg = await run(apply.replace(PLACEHOLDER, tokenRow.detail));
+    check('phone backfill step 2: is safe to run twice (the second run changes nothing)', msg === '', msg);
+    const second = await q(`select full_name, phone_e164, phone_status from re_customers where organization_id in ($1, $2) order by full_name`, [orgA, orgB]);
+    check('phone backfill step 2: the second run leaves every row as the first left it',
+      JSON.stringify(second) === JSON.stringify(st.map((r) => ({ full_name: r.full_name, phone_e164: r.phone_e164, phone_status: r.phone_status })).sort((a, b) => (a.full_name < b.full_name ? -1 : 1))));
+
+    const ver = (await db.query(verify.replace(PLACEHOLDER, tokenRow.detail))).rows;
+    check('phone backfill step 3: every check passes', ver.length >= 6 && ver.every((r) => r.ok === true), JSON.stringify(ver.filter((r) => r.ok !== true)));
+
+    // And it notices a broken state rather than rubber-stamping it.
+    await q(`update re_customers set phone_status = 'valid_ng' where full_name = 'A invalid 13'`);
+    const broken = (await db.query(verify.replace(PLACEHOLDER, tokenRow.detail))).rows;
+    check('phone backfill step 3: fails when a stored state disagrees with its number', broken.some((r) => r.ok === false));
+    // A number edited after step 1 makes step 2 refuse until step 1 is run again.
+    await q(`update re_customers set phone = '08099998888' where full_name = 'A valid'`);
+    msg = await run(apply.replace(PLACEHOLDER, tokenRow.detail));
+    check('phone backfill step 2: refuses once a number has changed since step 1', /changed since step 1/.test(msg), msg);
+    // Leave no trace for the tests after this one.
+    await q(`delete from re_customers where organization_id in ($1, $2)`, [orgA, orgB]);
+  }
+
+
+  // ── 115: WhatsApp automation off by default, per-buyer consent ──
+  {
+    const FILE115 = '115_whatsapp_automation_consent.sql';
+    const sql115 = fs.readFileSync(`${M}/${FILE115}`, 'utf8');
+    const errorOf = async (fn) => { try { await fn(); return null; } catch (err) { return err; } };
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const org = crypto.randomUUID();
+    const otherOrg = crypto.randomUUID();
+    const mk = async (organization, name, extra = '') => (await q(
+      `insert into re_customers (organization_id, full_name, phone ${extra ? ', ' + extra.cols : ''}) values ($1, $2, '08031230115' ${extra ? ', ' + extra.vals : ''}) returning id`,
+      [organization, name]))[0].id;
+    const row = async (id) => (await q(`select * from re_customers where id = $1`, [id]))[0];
+
+    // Defaults: nobody is consented, no workspace is automated.
+    const fresh = await mk(org, 'Consent Default');
+    const f = await row(fresh);
+    check('115: a new buyer is "not_recorded", with no method, note, recorder or date',
+      f.whatsapp_consent_status === 'not_recorded' && !f.whatsapp_consent_method && !f.whatsapp_consent_note
+      && !f.whatsapp_consent_recorded_by && !f.whatsapp_consent_at && f.whatsapp_opt_out === false, JSON.stringify(f));
+    await q(`insert into re_org_settings (organization_id) values ($1)`, [org]);
+    const st = (await q(`select * from re_org_settings where organization_id = $1`, [org]))[0];
+    check('115: a new workspace has automatic WhatsApp sending OFF, no test, no connection change',
+      st.whatsapp_automation_enabled === false && !st.whatsapp_test_succeeded_at && !st.whatsapp_connection_changed_at && !st.whatsapp_automation_enabled_by);
+
+    // Constraints.
+    const badStatus = await errorOf(() => q(`update re_customers set whatsapp_consent_status = 'maybe' where id = $1`, [fresh]));
+    check('115: a status outside granted / not_recorded / withdrawn is refused by the database', badStatus && /check/i.test(badStatus.message), badStatus && badStatus.message);
+    const badMethod = await errorOf(() => q(`update re_customers set whatsapp_consent_method = 'telepathy' where id = $1`, [fresh]));
+    check('115: a consent method outside the list is refused', badMethod && /check/i.test(badMethod.message), badMethod && badMethod.message);
+    const longNote = await errorOf(() => q(`update re_customers set whatsapp_consent_note = $2 where id = $1`, [fresh, 'x'.repeat(301)]));
+    check('115: a consent note over 300 characters is refused', longNote && /check/i.test(longNote.message), longNote && longNote.message);
+    const okMethods = [];
+    for (const m of ['verbal', 'written_form', 'whatsapp_reply', 'email', 'web_form', 'bulk_attestation', 'other']) {
+      const e = await errorOf(() => q(`update re_customers set whatsapp_consent_method = $2 where id = $1`, [fresh, m]));
+      if (!e) okMethods.push(m);
+    }
+    check('115: every method the application offers is accepted', okMethods.length === 7, okMethods.join(','));
+    await q(`update re_customers set whatsapp_consent_method = null where id = $1`, [fresh]);
+
+    // Withdrawn and opt-out are one state, in the database, whichever way it is set.
+    const sync = await mk(org, 'Consent Sync');
+    await q(`update re_customers set whatsapp_opt_out = true where id = $1`, [sync]);
+    let r = await row(sync);
+    check('115: switching opt-out ON makes the status "withdrawn"', r.whatsapp_consent_status === 'withdrawn' && r.whatsapp_opt_out === true);
+    await q(`update re_customers set whatsapp_opt_out = false where id = $1`, [sync]);
+    r = await row(sync);
+    check('115: switching opt-out OFF does not assume consent: the status goes back to "not_recorded"', r.whatsapp_consent_status === 'not_recorded' && r.whatsapp_opt_out === false);
+    await q(`update re_customers set whatsapp_consent_status = 'withdrawn' where id = $1`, [sync]);
+    r = await row(sync);
+    check('115: setting the status to "withdrawn" switches the opt-out flag ON', r.whatsapp_opt_out === true);
+    await q(`update re_customers set whatsapp_consent_status = 'granted', whatsapp_opt_out = false, whatsapp_consent_method = 'verbal' where id = $1`, [sync]);
+    r = await row(sync);
+    check('115: granting consent and clearing the opt-out in one update (what the application does) stays granted',
+      r.whatsapp_consent_status === 'granted' && r.whatsapp_opt_out === false);
+    await q(`update re_customers set whatsapp_opt_out = true where id = $1`, [sync]);
+    r = await row(sync);
+    check('115: a granted buyer who then replies STOP (opt-out on) is withdrawn', r.whatsapp_consent_status === 'withdrawn');
+
+    // Idempotent, and a re-run never undoes what somebody has set since.
+    const preOptOut = await mk(org, 'Opted Out Before 115');
+    await q(`update re_customers set whatsapp_opt_out = true where id = $1`, [preOptOut]);
+    await q(`update re_customers set whatsapp_consent_status = 'not_recorded' where id = $1`, [preOptOut]).catch(() => {});
+    await q(`update re_org_settings set whatsapp_automation_enabled = true where organization_id = $1`, [org]);
+    await q(`update re_customers set whatsapp_consent_status = 'granted', whatsapp_consent_method = 'email' where id = $1`, [fresh]);
+    await db.exec(sql115);
+    check('115: re-running the migration does NOT switch automation off for a workspace that has enabled it',
+      (await q(`select whatsapp_automation_enabled as e from re_org_settings where organization_id = $1`, [org]))[0].e === true);
+    check('115: …nor change a consent status somebody has recorded', (await row(fresh)).whatsapp_consent_status === 'granted');
+    check('115: a buyer who had opted out before the migration reads as withdrawn', (await row(preOptOut)).whatsapp_consent_status === 'withdrawn');
+    await q(`update re_org_settings set whatsapp_automation_enabled = false where organization_id = $1`, [org]);
+
+    // Erasure: the note is personal text and goes; the status is the legal record and stays.
+    const partial = await mk(org, 'Consent Partial Erasure');
+    await q(`update re_customers set whatsapp_consent_status = 'granted', whatsapp_consent_method = 'other', whatsapp_consent_note = 'asked for the Ikoyi plot, call after 6',
+             whatsapp_consent_at = now(), whatsapp_consent_recorded_at = now() where id = $1`, [partial]);
+    const pr = await asService(() => q(`select re_erase_buyer_partial($1, $2, '2020-01-01') as r`, [org, partial]));
+    r = await row(partial);
+    check('115: partial erasure (whichever version of the function is installed) leaves the buyer withdrawn and clears the consent note',
+      pr[0].r.mode === 'partial' && r.whatsapp_opt_out === true && r.whatsapp_consent_status === 'withdrawn' && r.whatsapp_consent_note === null, JSON.stringify(r));
+    check('115: …and keeps how and when consent was once given (a record of the processing, not free text)', r.whatsapp_consent_method === 'other' && r.whatsapp_consent_at !== null);
+    await q(`update re_customers set whatsapp_consent_note = 'typed again after erasure' where id = $1`, [partial]);
+    const anon = await asService(() => q(`select re_anonymise_buyer($1, $2) as r`, [org, partial]));
+    r = await row(partial);
+    check('115: anonymisation clears the consent note and the normalised phone',
+      anon[0].r.mode === 'anonymised' && r.whatsapp_consent_note === null && r.phone_e164 === null && r.phone === null, JSON.stringify(r));
+
+    const hard = await mk(org, 'Consent Hard Delete');
+    await q(`update re_customers set whatsapp_consent_status = 'granted', whatsapp_consent_method = 'verbal', whatsapp_consent_note = 'x' where id = $1`, [hard]);
+    const hr = await asService(() => q(`select re_hard_delete_buyer($1, $2) as r`, [org, hard]));
+    check('115: a buyer with consent columns is hard-deleted without trace', hr[0].r.mode === 'hard_delete' && !(await row(hard)));
+
+    // The workspace wipe still reaches everything (115 adds no table; this proves it adds no obstacle).
+    const wipeOrg = crypto.randomUUID();
+    await mk(wipeOrg, 'Wipe Me');
+    await q(`insert into re_org_settings (organization_id, whatsapp_automation_enabled) values ($1, true)`, [wipeOrg]);
+    const wipeErr = await errorOf(() => asService(() => q(`select admin_wipe_organization($1)`, [wipeOrg])));
+    check('115: admin_wipe_organization clears a workspace holding consent columns and an enabled switch',
+      !wipeErr && (await q(`select count(*)::int as n from re_customers where organization_id = $1`, [wipeOrg]))[0].n === 0
+      && (await q(`select count(*)::int as n from re_org_settings where organization_id = $1`, [wipeOrg]))[0].n === 0, wipeErr && wipeErr.message);
+
+    // Tenant isolation at the SQL level: a conditional update scoped by organization (what the
+    // bulk record does) cannot touch another workspace's buyer even when handed its id.
+    const foreign = await mk(otherOrg, 'Other Workspace Buyer');
+    const touched = await q(
+      `update re_customers set whatsapp_consent_status = 'granted'
+        where id = any($1::uuid[]) and organization_id = $2 and whatsapp_opt_out = false and whatsapp_consent_status = 'not_recorded' returning id`,
+      [[foreign], org]);
+    check('115: the bulk record\'s conditional update, handed another workspace\'s buyer id, changes nothing', touched.length === 0 && (await row(foreign)).whatsapp_consent_status === 'not_recorded');
   }
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

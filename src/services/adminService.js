@@ -623,17 +623,35 @@ async function notificationStats() {
 }
 
 // ── Health ──────────────────────────────────────────────────────────────────
+// The scheduled jobs jobs/daily.js records into re_cron_runs. The newest row
+// overall is nearly always an hourly one, so on its own it hid a bad morning
+// within the hour; each job's own latest run is read separately.
+const CRON_JOB_NAMES = ['daily_brief', 'evening_sweep', 'scheduled_messages', 'scheduled_campaigns'];
+
+async function latestCronRuns() {
+  const results = await Promise.all(CRON_JOB_NAMES.map((name) =>
+    supabaseRaw.from('re_cron_runs').select('*').eq('job_name', name).order('started_at', { ascending: false }).limit(1)));
+  const rows = [];
+  results.forEach(({ data, error }, i) => {
+    if (error) throw error;
+    rows.push({ job_name: CRON_JOB_NAMES[i], run: (data && data[0]) || null });
+  });
+  return rows;
+}
+
 async function health() {
-  const [{ data: lastRun }, { count: openaiCalls }, { count: failedWebhooks }, migrations] = await Promise.all([
+  const [{ data: lastRun }, { count: openaiCalls }, { count: failedWebhooks }, migrations, cronJobs] = await Promise.all([
     supabaseRaw.from('re_cron_runs').select('*').order('started_at', { ascending: false }).limit(1),
     supabaseRaw.from('re_agent_actions').select('id', { count: 'exact', head: true }).gte('created_at', startOfMonth()),
     supabaseRaw.from('re_notifications').select('id', { count: 'exact', head: true })
       .eq('status', 'failed').gte('created_at', sevenDaysAgo()),
     migrationStatus(),
+    latestCronRuns(),
   ]);
 
   return {
     last_cron_run: lastRun?.[0] || null,
+    cron_jobs: cronJobs,
     openai_calls_this_month: openaiCalls || 0,
     failed_webhooks_7d: failedWebhooks || 0,
     migrations,

@@ -30,7 +30,7 @@
 // Bump whenever application JavaScript/CSS changes. The shell is deliberately
 // cache-first for offline use, so leaving this version unchanged can keep an
 // older click handler in front of a deployed fix indefinitely.
-var SHELL_CACHE = 'archta-shell-v19';
+var SHELL_CACHE = 'archta-shell-v26';
 var DATA_CACHE = 'archta-data-v1';
 var CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -39,6 +39,7 @@ var APP_SHELL = [
   './index.html',
   './realestate.css',
   './config.js',
+  './phone.js',
   './realestate.js',
   './offline-queue.js',
   './screens.js',

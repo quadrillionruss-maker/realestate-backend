@@ -422,6 +422,22 @@ const PERMISSIONS = {
   // is a director-level decision, the same tier as a bulk portal-link send
   // just above, not something a rep toggles on their own initiative.
   'customers.whatsappOptOut': DIRECTORS,
+  // Recording that ONE buyer agreed (or no longer agrees) to WhatsApp messages
+  // (re_customers.whatsapp_consent_*). A stored phone number is not consent, so
+  // this is what lets an automated message reach them. Whoever talks to the buyer
+  // can record what the buyer told them; a Sales Executive only for their own
+  // buyers (the route narrows it, created_by_user_id like every other write
+  // there). Moving a buyer OUT of 'withdrawn' is an opt-in reversal and needs
+  // customers.whatsappOptOut as well, checked in whatsappConsentService.
+  'customers.whatsappConsent': ['owner', 'sales_director', 'sales_rep', 'collections'],
+  // The same record for many buyers at once, on a staff attestation that they all
+  // agreed. Director-level, like every other bulk send-adjacent action here.
+  'customers.whatsappConsentBulk': DIRECTORS,
+  // The workspace switch for AUTOMATIC WhatsApp sending, and the test message that
+  // must succeed before it can be switched on. "Owner or admin": this codebase's
+  // admin is the sales director. Connecting the number itself (the credentials)
+  // stays settings.write, owner only.
+  'whatsapp.automation': DIRECTORS,
   // The at-risk list is the collections officer's whole morning. A sales rep
   // sees their own buyers' status on the buyer screen instead.
   'atRisk.read': MONEY_IN,
@@ -518,6 +534,33 @@ const PERMISSIONS = {
   // paymentStress.js). Workspace-wide, so owner and sales director only — never a
   // branch manager (BRANCH_MANAGER_NEVER) and never a toggle.
   'paymentStress.assess': DIRECTORS,
+
+  // ── The sales funnel (Sales Velocity Intelligence) ───────────────────────
+  // Who asked, and where each of them has got to. A pipeline, so the same people as
+  // reservations.create: owner, sales director and Sales Executive. Collections works
+  // the overdue list and Documentation the paperwork; neither is part of selling, so
+  // neither is here (a decision, not an omission). The route narrows a Sales
+  // Executive to inquiries assigned to them or logged by them (salesRepIdsFor — never
+  // sales_rep_id = userId). A branch manager reads their own branch through the base
+  // set and writes through the Buyers and reservations toggle.
+  'inquiries.read': SELLERS,
+  'inquiries.write': SELLERS,
+  // Hand an inquiry to somebody else: changes whose figures it lands in, so directors.
+  'inquiries.assign': DIRECTORS,
+  // Rename the funnel's stages and switch the optional ones off — a workspace setting.
+  'funnel.configure': DIRECTORS,
+  // Sales Velocity: the funnel, inventory and price-band figures. A Sales Executive's funnel is
+  // narrowed to their own inquiries (salesVelocityService); a branch manager reads their one
+  // branch. Collections and Documentation have no part in selling and none here.
+  'salesVelocity.read': SELLERS,
+  // Compare sales reps with one another, and act on what the figures recommend ("Assess now",
+  // accept / dismiss / defer): directors only, never a branch manager whatever the toggles.
+  'salesVelocity.readAgents': DIRECTORS,
+  'salesVelocity.assess': DIRECTORS,
+  // Ask for a person's data to be erased on their behalf (a buyer or prospect who asked
+  // by phone). It only OPENS a request: the owner alone decides and carries it out
+  // (erasure.review). Same people as write the sales book.
+  'erasure.request': SELLERS,
 };
 
 // Maximum workspaces one person may belong to. A product limit, not a
@@ -542,6 +585,7 @@ const BRANCH_MANAGER_BASE = [
   'payments.read', 'payments.schedule', 'promises.read', 'atRisk.read',
   'documents.read', 'tasks.read', 'tasks.write', 'logs.read', 'logs.write',
   'activities.write', 'salesReps.read', 'escrow.read', 'financial.view', 'paymentStress.read',
+  'inquiries.read', 'erasure.request', 'salesVelocity.read',
   'team.read', 'team.workload', 'team.invite', 'team.manageMembers',
 ];
 
@@ -553,10 +597,11 @@ const BRANCH_MANAGER_BASE = [
 const BRANCH_MANAGER_TOGGLES = {
   sales: {
     label: 'Buyers and reservations',
-    hint: 'Add and edit buyers, create reservations and change their status, message buyers, send portal links.',
+    hint: 'Add and edit buyers, log and move inquiries, create reservations and change their status, message buyers, send portal links.',
     default: true,
     actions: ['customers.create', 'customers.update', 'reservations.create', 'reservations.updateStatus',
-      'documents.create', 'customers.portalAccess', 'messages.read', 'messages.write'],
+      'documents.create', 'customers.portalAccess', 'messages.read', 'messages.write',
+      'inquiries.write', 'inquiries.assign', 'customers.whatsappConsent'],
   },
   collections: {
     label: 'Collections',
@@ -616,6 +661,7 @@ const BRANCH_MANAGER_NEVER = new Set([
   'settings.read', 'settings.write', 'settings.transferOwner', 'settings.backup',
   'group.manage', 'workspace.delete', 'approvals.view', 'ai.ask', 'imports.write',
   'campaigns.read', 'campaigns.write', 'campaigns.send', 'customers.bulkPortalLink', 'customers.whatsappOptOut',
+  'customers.whatsappConsentBulk', 'whatsapp.automation',
   'recycle.read', 'recycle.restore', 'recycle.delete', 'documents.bulkGenerate', 'brief.generate',
   // Workspace-wide intelligence reads. analytics.decisionLedger used to be
   // owner-only and so was covered by the computed set above; widening it to
@@ -624,6 +670,10 @@ const BRANCH_MANAGER_NEVER = new Set([
   'contacts.review',
   // Assesses every buyer in the workspace: workspace-wide, like the reads above.
   'paymentStress.assess',
+  // A workspace setting, like settings.write.
+  'funnel.configure',
+  // Comparing reps and deciding recommendations are the directors'.
+  'salesVelocity.readAgents', 'salesVelocity.assess',
 ]);
 
 (function assertBranchManagerWhitelist() {

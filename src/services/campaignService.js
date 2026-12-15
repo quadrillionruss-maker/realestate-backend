@@ -15,6 +15,7 @@
 // honest limit re_notifications' own 'sent' status already carries.
 const { supabaseAdmin } = require('../middleware/orgContext');
 const notify = require('./notificationService');
+const automation = require('./whatsappAutomationService');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const { escapeHtml } = require('../utils/escapeHtml');
 const outcomes = require('./outcomeService');
@@ -205,7 +206,7 @@ async function sendToOne(orgId, campaign, customer) {
   }
 
   return campaign.type === 'whatsapp'
-    ? notify.sendWhatsApp({ orgId, to: customer.phone, body: campaign.message_body, template: 'campaign', relatedType: 're_campaigns', relatedId: campaign.id })
+    ? notify.sendWhatsApp({ orgId, to: customer.phone, body: campaign.message_body, template: 'campaign', relatedType: 're_campaigns', relatedId: campaign.id, initiator: 'automated', customerId: customer.id })
     : notify.sendSms({ orgId, to: customer.phone, body: campaign.message_body, template: 'campaign', relatedType: 're_campaigns', relatedId: campaign.id });
 }
 
@@ -221,6 +222,22 @@ async function send(orgId, campaignId) {
   // ('credit_below') must come back as an ordinary 400 it can be edited out of, not
   // sit at status 'sending' forever with nobody having been messaged.
   validateFilter(campaign.target_filter || {});
+
+  // A WhatsApp campaign is a bulk automated send: it needs WhatsApp connected
+  // and automatic sending switched on, and then reaches only buyers whose
+  // consent is recorded as granted (sendWhatsApp checks each one). Refused HERE,
+  // before the claim below, because a campaign is sent once: letting it "send"
+  // to nobody would leave it marked sent with every recipient skipped and no way
+  // to send it properly afterwards.
+  if (campaign.type === 'whatsapp') {
+    const { token, phoneNumberId } = await notify.resolveWhatsAppCredentials(orgId);
+    if (!token || !phoneNumberId) {
+      throw badRequest('WhatsApp is not connected for this workspace. Connect your own WhatsApp Business number in Settings, or copy the message and send it yourself.');
+    }
+    if (!(await automation.automationEnabled(orgId))) {
+      throw badRequest('Automatic WhatsApp sending is switched off for this workspace (Settings → WhatsApp). You can still copy the message and send it manually.');
+    }
+  }
 
   // AUDIT FIX (F10) — an atomic claim, not just the read-then-check above:
   // two concurrent sends (a double-click, a client retry) could both pass

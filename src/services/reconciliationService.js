@@ -10,8 +10,10 @@
 // Every query here filters organization_id explicitly, same as everywhere
 // else in this product (CLAUDE.md's "Org scoping") — this file has no
 // special exemption just because it reads from an external provider too.
+const crypto = require('crypto');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const env = require('../config/env');
+const { reportJobWarning } = require('./clientErrorService');
 const { resolvePaystackSecretKey, isRealEstateReference, parseInstallmentReference } = require('./paystackService');
 const { lagosToday } = require('./overdueService');
 const { parseCsvToObjects, parseAmount, parseDate } = require('../utils/csv');
@@ -31,9 +33,18 @@ const MAX_PAYSTACK_PAGES = 20; // 20 * 100/page = 2,000 transactions — generou
 // handleRealEstateCharge itself uses, since a workspace's Paystack account
 // can be shared with another product entirely (paystackService.js's own
 // header).
+//
+// Returns { transactions, truncated, read, reportedTotal }. `truncated` is true
+// when the page cap stopped the read while Paystack still reported more
+// transactions than were read (or, when it reports no total at all, while the
+// last page was still full). That is NOT a complete list, and absence from it
+// proves nothing: see matchByReference's `truncated` option and UNVERIFIED_NOTE.
 async function fetchPaystackTransactions(secretKey, periodStart, periodEnd) {
   const results = [];
   let page = 1;
+  let read = 0;
+  let reportedTotal = null;
+  let truncated = false;
   for (;;) {
     const url = `https://api.paystack.co/transaction?perPage=100&page=${page}&status=success`
       + `&from=${encodeURIComponent(periodStart)}&to=${encodeURIComponent(periodEnd)}`;
@@ -52,16 +63,79 @@ async function fetchPaystackTransactions(secretKey, periodStart, periodEnd) {
     }
     const json = await response.json();
     const pageRows = json.data || [];
+    read += pageRows.length;
     for (const txn of pageRows) {
       if (!isRealEstateReference(txn.reference)) continue;
       results.push({ reference: txn.reference, amount: round2(Number(txn.amount) / 100), paid_at: txn.paid_at });
     }
-    const total = Number(json.meta?.total || 0);
-    if (pageRows.length === 0 || page * 100 >= total || page >= MAX_PAYSTACK_PAGES) break;
+    const rawTotal = json.meta && json.meta.total;
+    const totalKnown = rawTotal != null && Number.isFinite(Number(rawTotal));
+    if (totalKnown) reportedTotal = Number(rawTotal);
+    // Whether Paystack has more than this page: by its own total when it gave
+    // one, otherwise by whether the page came back full.
+    const more = pageRows.length > 0 && (totalKnown ? page * 100 < Number(rawTotal) : pageRows.length >= 100);
+    if (!more) break;
+    if (page >= MAX_PAYSTACK_PAGES) { truncated = true; break; }
     page += 1;
   }
-  return results;
+  return { transactions: results, truncated, read, reportedTotal };
 }
+
+// The visible side of a truncation: Render's log, and the admin dashboard's
+// error feed (re_client_errors, app = 'server'). Never throws.
+async function warnTruncated({ read, reportedTotal, periodStart, periodEnd }) {
+  const of = reportedTotal != null ? ` of ${reportedTotal}` : '';
+  const message = `Paystack reconciliation read only ${read}${of} transactions for ${periodStart} to ${periodEnd} `
+    + `(page cap ${MAX_PAYSTACK_PAGES}). Payments beyond the cut are not checked, and no "not found at Paystack" `
+    + 'task is filed for them.';
+  console.warn(`[reconciliation] ${message}`);
+  await reportJobWarning('reconciliation', message).catch(() => {});
+}
+
+// One read of Paystack's list, with the warning when it comes back truncated.
+async function loadTransactions(secretKey, periodStart, periodEnd) {
+  const result = await fetchPaystackTransactions(secretKey, periodStart, periodEnd);
+  if (result.truncated) await warnTruncated({ ...result, periodStart, periodEnd });
+  return result;
+}
+
+// ONE Paystack read per key per run, shared by every workspace that resolves to
+// that key. With the platform key that is every workspace without its own, and
+// the transaction list is the whole account's — so without this each of N
+// workspaces re-downloaded the same list (up to 20 pages each) every morning.
+// The promise is what is cached, so workspaces running at the same moment share
+// one in-flight read rather than starting N. A failed read is shared too: they
+// all talk to the same account, and retrying N times against an outage helps
+// nobody. Keyed by a hash of the key so the secret itself is never a map key
+// that could be logged. Lives for one run; nothing is persisted.
+function createTransactionCache() {
+  const entries = new Map();
+  const truncations = [];
+  const stats = { fetches: 0, hits: 0 };
+  return {
+    get(secretKey, periodStart, periodEnd) {
+      const id = `${crypto.createHash('sha256').update(String(secretKey)).digest('hex')}|${periodStart}|${periodEnd}`;
+      const hit = entries.get(id);
+      if (hit) { stats.hits += 1; return hit.promise; }
+      stats.fetches += 1;
+      const entry = { promise: null };
+      entry.promise = loadTransactions(secretKey, periodStart, periodEnd).then((result) => {
+        if (result.truncated) {
+          truncations.push({ period_start: periodStart, period_end: periodEnd, read: result.read, reported_total: result.reportedTotal });
+        }
+        return result;
+      });
+      entries.set(id, entry);
+      return entry.promise;
+    },
+    truncations,
+    stats,
+  };
+}
+
+// Said on an Archta payment that is absent from a TRUNCATED Paystack list.
+const UNVERIFIED_NOTE = 'Not confirmed missing: Paystack lists more transactions for this period than Archta reads '
+  + 'in one run, so this payment may simply be beyond the part that was read.';
 
 // Exact-reference matching. archtaRows: [{id, amount, paystack_reference}].
 // providerRows: [{reference, amount}]. Every Archta row is visited first
@@ -69,7 +143,14 @@ async function fetchPaystackTransactions(secretKey, periodStart, periodEnd) {
 // then every provider transaction not already claimed becomes its own
 // unmatched item — a transaction Paystack settled that Archta never
 // recorded at all, the discrepancy most worth surfacing.
-function matchByReference(archtaRows, providerRows) {
+//
+// `truncated`: the provider list is a partial read. A payment missing from it is
+// then UNVERIFIED, not "not found" — it is still listed (a run that checked
+// less than everything must not read as clean) but marked `unverified`, which
+// taskForItem refuses to turn into a task. Everything that IS in the list —
+// matches, amount mismatches, a transaction Archta never recorded — is a fact
+// and is reported as usual.
+function matchByReference(archtaRows, providerRows, { truncated = false } = {}) {
   const providerByRef = new Map(providerRows.map((t) => [t.reference, t]));
   const claimedRefs = new Set();
   const items = [];
@@ -80,7 +161,8 @@ function matchByReference(archtaRows, providerRows) {
       items.push({
         payment_id: payment.id, provider_reference: payment.paystack_reference,
         archta_amount: payment.amount, provider_amount: null, status: 'unmatched',
-        notes: 'No matching Paystack transaction found for this reference in the given period.',
+        notes: truncated ? UNVERIFIED_NOTE : 'No matching Paystack transaction found for this reference in the given period.',
+        ...(truncated ? { unverified: true } : {}),
       });
       continue;
     }
@@ -142,14 +224,14 @@ async function scopeToOrg(orgId, providerTxns, archtaPayments) {
   return filterToOrg(providerTxns, owned, new Set(archtaPayments.map((p) => p.paystack_reference)));
 }
 
-async function runPaystackReconciliation(orgId, { periodStart, periodEnd }) {
+async function runPaystackReconciliation(orgId, { periodStart, periodEnd, transactionCache = null }) {
   const secretKey = await resolvePaystackSecretKey(orgId);
   if (!secretKey) {
     throw Object.assign(new Error('No Paystack key configured for this workspace or the platform.'), { statusCode: 503 });
   }
 
   const periodEndExclusive = new Date(Date.parse(`${periodEnd}T00:00:00Z`) + 86_400_000).toISOString();
-  const [{ data: archtaPayments, error }, providerTxns] = await Promise.all([
+  const [{ data: archtaPayments, error }, fetched] = await Promise.all([
     supabaseAdmin.from('re_payments')
       .select('id, amount, paystack_reference, paid_at')
       .eq('organization_id', orgId)
@@ -158,9 +240,12 @@ async function runPaystackReconciliation(orgId, { periodStart, periodEnd }) {
       .is('voided_at', null)
       .gte('paid_at', `${periodStart}T00:00:00Z`)
       .lt('paid_at', periodEndExclusive),
-    fetchPaystackTransactions(secretKey, periodStart, periodEnd),
+    transactionCache
+      ? transactionCache.get(secretKey, periodStart, periodEnd)
+      : loadTransactions(secretKey, periodStart, periodEnd),
   ]);
   if (error) throw error;
+  const { transactions: providerTxns, truncated } = fetched;
 
   // The platform's own Paystack account is shared by every workspace that has
   // not entered its own key, so its transaction list holds OTHER workspaces'
@@ -171,11 +256,14 @@ async function runPaystackReconciliation(orgId, { periodStart, periodEnd }) {
     ? await scopeToOrg(orgId, providerTxns, archtaPayments || [])
     : providerTxns;
 
-  const items = matchByReference(archtaPayments || [], providerScoped);
+  const items = matchByReference(archtaPayments || [], providerScoped, { truncated });
   const archtaTotal = (archtaPayments || []).reduce((s, p) => s + Number(p.amount), 0);
   const providerTotal = providerScoped.reduce((s, t) => s + t.amount, 0);
 
-  return persistRun({ orgId, provider: 'paystack', periodStart, periodEnd, archtaTotal, providerTotal, items });
+  const run = await persistRun({ orgId, provider: 'paystack', periodStart, periodEnd, archtaTotal, providerTotal, items });
+  // Not stored — the run row has no column for it and a migration is not worth
+  // one flag; the items' notes carry the same message for anyone reading later.
+  return { ...run, truncated, paystack_read: fetched.read, paystack_reported_total: fetched.reportedTotal };
 }
 
 // ── Bank transfer (manual CSV) ─────────────────────────────────────────────
@@ -296,7 +384,8 @@ async function persistRun({ orgId, provider, periodStart, periodEnd, archtaTotal
 
   if (items.length) {
     const { error: itemsError } = await supabaseAdmin.from('re_reconciliation_items').insert(
-      items.map((item) => ({ ...item, organization_id: orgId, reconciliation_run_id: run.id }))
+      // `unverified` is a flag for taskForItem, not a column.
+      items.map(({ unverified: _unverified, ...item }) => ({ ...item, organization_id: orgId, reconciliation_run_id: run.id }))
     );
     if (itemsError) throw itemsError;
   }
@@ -362,6 +451,11 @@ const naira = (n) => `₦${Number(n || 0).toLocaleString('en-NG', { minimumFract
 // Pure. null for a matched item.
 function taskForItem(item) {
   if (!item || item.status === 'matched') return null;
+  // Absent from a list that was cut short is not evidence of absence. This is
+  // the only place a "not found at Paystack" task can come from, so it is the
+  // one place that has to refuse. (The note is checked too, so an item read
+  // back from the database — which has no `unverified` flag — is refused alike.)
+  if (item.unverified || item.notes === UNVERIFIED_NOTE) return null;
   const ref = item.provider_reference;
   if (!ref) return null;
   let kind;
@@ -461,14 +555,17 @@ async function fileReconciliationTasks(orgId, items, today) {
 // One workspace. { skipped: true } — silently — when no Paystack key exists
 // for it (its own or the platform's). Throws on a real failure; the caller in
 // jobs/daily.js catches per org.
-async function runScheduledForOrg(orgId, { now = new Date() } = {}) {
+async function runScheduledForOrg(orgId, { now = new Date(), transactionCache = null } = {}) {
   const secretKey = await resolvePaystackSecretKey(orgId);
   if (!secretKey) return { skipped: true, filed: 0 };
 
   const { periodStart, periodEnd, today } = scheduledPeriod(now);
-  const run = await runPaystackReconciliation(orgId, { periodStart, periodEnd });
+  const run = await runPaystackReconciliation(orgId, { periodStart, periodEnd, transactionCache });
   const filed = await fileReconciliationTasks(orgId, run.items || [], today);
-  return { skipped: false, run_id: run.id, matched: run.matched_count, unmatched: run.unmatched_count, filed };
+  return {
+    skipped: false, run_id: run.id, matched: run.matched_count, unmatched: run.unmatched_count, filed,
+    truncated: Boolean(run.truncated),
+  };
 }
 
 module.exports = {
@@ -480,6 +577,9 @@ module.exports = {
   filterToOrg,
   SCHEDULED_LOOKBACK_DAYS,
   MAX_TASKS_PER_RUN,
+  MAX_PAYSTACK_PAGES,
+  UNVERIFIED_NOTE,
+  createTransactionCache,
   runBankTransferReconciliation,
   listRuns,
   getRun,

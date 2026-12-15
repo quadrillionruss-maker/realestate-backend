@@ -205,6 +205,7 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
         template: 'payment_receipt_whatsapp',
         relatedType: 're_payments',
         relatedId: paymentId,
+        initiator: 'automated', customerId: customer.id,
       });
       outcome.buyer_whatsapp = result.status;
     }

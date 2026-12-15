@@ -25,6 +25,7 @@ const portalRoutes = require('./src/routes/portal');
 const signRoutes = require('./src/routes/sign');
 const webhookRoutes = require('./src/routes/webhooks');
 const adminRoutes = require('./src/routes/admin');
+const { shutdownPdfPool } = require('./src/services/pdfAdapter');
 
 const app = express();
 
@@ -343,7 +344,9 @@ const shutdown = (signal) => {
   console.log(`\n${signal} received. Shutting down gracefully...`);
   server.close(() => {
     console.log('Server closed.');
-    process.exit(0);
+    // The shared PDF browser is a child process; close it rather than leave it
+    // to be reaped. Never blocks the exit for long (closeBrowser kills after 5s).
+    shutdownPdfPool().catch(() => {}).finally(() => process.exit(0));
   });
   setTimeout(() => process.exit(1), 10_000).unref();
 };

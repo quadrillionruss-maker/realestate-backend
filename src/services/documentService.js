@@ -496,6 +496,7 @@ async function notifySigningLink(orgId, doc, signingUrl) {
     await notify.sendWhatsApp({
       orgId, to: customer.phone, body: message,
       template: 'document_signing_link', relatedType: 're_documents', relatedId: doc.id,
+      initiator: 'automated', customerId: customer.id,
     });
   }
 }

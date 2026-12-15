@@ -2635,13 +2635,23 @@
 
   // Mirrors src/services/simpleImportService.js — advisory only (the server
   // re-checks every row), but the preview should agree with what it will do.
+  // The phone rules are not written here: frontend/phone.js is the one reader, the
+  // same file the server uses, so the preview cannot say "OK" to a number the import
+  // then refuses.
   function wizardPhone(raw) {
-    var digits = String(raw || '').replace(/[^\d+]/g, '').replace(/^\+/, '');
-    if (!digits) return null;
-    if (digits.indexOf('00') === 0) digits = digits.slice(2);
-    if (digits.indexOf('234') === 0) digits = digits.slice(3);
-    else if (digits.indexOf('0') === 0) digits = digits.slice(1);
-    return /^[789]\d{9}$/.test(digits) ? '234' + digits : null;
+    return window.ArchtaPhone.parsePhone(raw);
+  }
+
+  // The notice under a buyer's contact line: nothing for a good Nigerian number, a plain
+  // note for an international one, a clear warning for one that cannot be used.
+  function phoneNotice(raw) {
+    var p = window.ArchtaPhone.parsePhone(raw);
+    if (p.kind === 'empty') return '';
+    if (!p.valid) {
+      return '<div class="notice warn mt-2" role="alert"><b>This phone number is not valid.</b> ' + esc(p.message) +
+        ' No message, receipt or reminder is sent to it until it is corrected.</div>';
+    }
+    return p.verified ? '' : '<p class="page-sub mt-2">International number, not verified.</p>';
   }
 
   function wizardPrice(raw) {
@@ -2657,9 +2667,9 @@
       if (!t(rec.full_name)) return { error: 'Missing required field: name' };
       if (!t(rec.phone)) return { error: 'Missing required field: phone' };
       var phone = wizardPhone(rec.phone);
-      if (!phone) return { error: 'Invalid phone format' };
+      if (!phone.valid) return { error: 'Invalid phone number: ' + phone.message };
       if (t(rec.email) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t(rec.email))) return { error: 'Invalid email' };
-      return { key: phone };
+      return { key: phone.digits, note: phone.verified ? null : 'International, not verified' };
     }
     if (!t(rec.unit_number)) return { error: 'Missing required field: unit number' };
     if (!t(rec.list_price)) return { error: 'Missing required field: price' };
@@ -2741,12 +2751,13 @@
           if (seen[v.key]) v = { error: 'Duplicate of an earlier row' };
           else seen[v.key] = true;
         }
-        return { rec: rec, error: v.error || null };
+        return { rec: rec, error: v.error || null, note: v.error ? null : (v.note || null) };
       });
       var reasons = {};
       results.forEach(function (r) { if (r.error) reasons[r.error] = (reasons[r.error] || 0) + 1; });
       var failCount = results.filter(function (r) { return r.error; }).length;
-      return { results: results, failCount: failCount, validCount: results.length - failCount, reasons: reasons };
+      var intlCount = results.filter(function (r) { return r.note; }).length;
+      return { results: results, failCount: failCount, validCount: results.length - failCount, reasons: reasons, intlCount: intlCount };
     }
 
     async function runImport() {
@@ -2909,6 +2920,7 @@
       return '<div class="notice ' + (c.failCount ? (failPct > 20 ? '' : 'warn') : 'ok') + ' wz-summary">' +
           '<b>' + c.validCount + '</b> of ' + total + ' rows ready to import' +
           (c.failCount ? '; <b>' + c.failCount + '</b> will be skipped.' : '.') +
+          (c.intlCount ? ' <b>' + c.intlCount + '</b> ' + (c.intlCount === 1 ? 'is an international number' : 'are international numbers') + ' (not verified).' : '') +
           (reasons.length ? '<ul class="wz-reasons">' + reasons.map(function (r) {
             return '<li>' + esc(r) + ': ' + c.reasons[r] + '</li>';
           }).join('') + '</ul>' : '') +
@@ -2924,7 +2936,7 @@
           c.results.slice(0, 10).map(function (r, i) {
             return '<tr class="' + (r.error ? 'is-bad' : '') + '"><td class="muted">' + (i + 1) + '</td>' +
               fields.map(function (f) { return '<td>' + esc(r.rec[f.key]) + '</td>'; }).join('') +
-              '<td>' + (r.error ? '<span class="wz-bad">' + esc(r.error) + '</span>' : '<span class="wz-ok">OK</span>') + '</td></tr>';
+              '<td>' + (r.error ? '<span class="wz-bad">' + esc(r.error) + '</span>' : '<span class="wz-ok">OK</span>' + (r.note ? ' <span class="page-sub">' + esc(r.note) + '</span>' : '')) + '</td></tr>';
           }).join('') +
         '</tbody></table></div>' +
         (total > 10 ? '<p class="page-sub mt-1">Showing the first 10 of ' + total + ' rows.</p>' : '');
@@ -3085,6 +3097,7 @@
       var canExportSelected = R.can('reports.export');
       var canBulkWaive = R.can('payments.waive');
       var canBulkPortalLink = R.can('customers.bulkPortalLink');
+      var canBulkConsent = R.can('customers.whatsappConsentBulk');
       var canBlacklist = R.can('customers.blacklist');
 
       function selectedIds() { return Object.keys(selected).filter(function (id) { return selected[id]; }); }
@@ -3156,6 +3169,7 @@
                   '<button class="btn-quiet" id="btn-bulk-whatsapp">Send WhatsApp</button>' +
                   (canExportSelected ? '<button class="btn-quiet" id="btn-bulk-export">Export selected</button>' : '') +
                   (canBulkPortalLink ? '<button class="btn-quiet" id="btn-bulk-portal">Send portal link</button>' : '') +
+                  (canBulkConsent ? '<button class="btn-quiet" id="btn-bulk-consent">Record WhatsApp consent</button>' : '') +
                   (canBulkWaive ? '<button class="btn danger" id="btn-bulk-waive">Bulk waive next overdue</button>' : '') +
                   '<button class="btn-quiet" id="btn-bulk-clear">Clear</button>' +
                 '</div>' +
@@ -3308,6 +3322,13 @@
             (result.skipped_no_email ? ', ' + result.skipped_no_email + ' skipped (no email)' : '') + '.', 'ok');
         });
 
+        R.onClick(view, '#btn-bulk-consent', async function () {
+          await bulkConsentModal(selectedIds(), function () {
+            selected = {};
+            renderPage();
+          });
+        });
+
         R.onClick(view, '#btn-bulk-waive', async function () {
           await bulkWaiveModal(selectedIds(), function () {
             selected = {};
@@ -3432,6 +3453,11 @@
         var result = await R.offlineQueue.submitOrQueue('new_buyer', '/customers', v);
         close();
         toast(result.queued ? 'No connection — buyer saved and will sync automatically.' : 'Buyer added.', 'ok');
+        // Saved either way — a rep with the buyer in front of them must not lose the record —
+        // but a number that cannot be used is said out loud, while they can still correct it.
+        if (v.phone && !window.ArchtaPhone.parsePhone(v.phone).valid) {
+          toast('That phone number is not valid, so no messages will be sent to it. Open the buyer to correct it.', 'err');
+        }
         if (!result.queued) R.reload();
       },
     });
@@ -3669,6 +3695,7 @@
         '<div class="mt-2"><div class="meter"><i data-w="' + pct + '"></i></div>' +
         '<div class="page-sub">' + pct + '% of the plan settled</div></div>' +
 
+        phoneNotice(c.phone) +
         '<div class="btn-row mt-2">' +
           (c.phone ? '<a class="btn-quiet" href="tel:' + esc(c.phone) + '" data-customer-id="' + esc(c.id) + '" data-customer-name="' + esc(c.full_name) + '">Call</a>' : '') +
           (R.waLink(c.phone) ? '<a class="btn-quiet" target="_blank" rel="noopener" href="' + esc(R.waLink(c.phone)) + '">WhatsApp</a>' : '') +
@@ -3690,16 +3717,17 @@
                 ? '<button class="btn-quiet" id="d-unblacklist">Unblacklist</button>'
                 : '<button class="btn-quiet" id="d-blacklist">Blacklist buyer</button>')
             : '') +
-          // AUDIT FIX (NF2) — the only product path to this used to be the
-          // buyer themselves texting STOP/START; a request made by phone or
-          // email had nowhere to go except a direct, unaudited database
-          // write. Director-tier, same as the blacklist toggle beside it.
-          (R.can('customers.whatsappOptOut')
-            ? '<button class="btn-quiet" id="d-wa-optout">' +
-                (c.whatsapp_opt_out ? 'Re-subscribe to WhatsApp' : 'Opt out of WhatsApp') +
-              '</button>'
+          // WhatsApp consent used to be an opt-out button here (AUDIT FIX NF2). It is now
+          // the "WhatsApp messages" block below: consent is recorded per buyer, with how,
+          // when and by whom, and withdrawn is the same state as the old opt-out.
+          // A buyer who asks, by phone or in person, for their data to be erased. This only
+          // opens a request for the OWNER to decide; nothing is erased by this click.
+          (R.can('erasure.request')
+            ? '<button class="btn-quiet" id="d-erasure-request">Request data erasure</button>'
             : '') +
         '</div>' +
+
+        '<div id="d-wa-consent"></div>' +
 
         // Escrow (migrations/096) — filled in below once the panel is up.
         '<div id="d-escrow"></div>' +
@@ -3936,20 +3964,19 @@
         openCustomer(id);
       });
 
-      R.onClick(panel.body, '#d-wa-optout', async function () {
-        var optingOut = !c.whatsapp_opt_out;
+      R.onClick(panel.body, '#d-erasure-request', async function () {
         var confirmed = await R.confirm({
-          title: (optingOut ? 'Opt out ' : 'Re-subscribe ') + c.full_name + '?',
-          message: optingOut
-            ? 'They will stop receiving payment reminders, receipts and campaign messages over WhatsApp.'
-            : 'They will start receiving automated WhatsApp messages again.',
-          confirmLabel: optingOut ? 'Opt out' : 'Re-subscribe',
+          title: 'Request erasure of ' + c.full_name + '\'s data?',
+          message: 'This asks the owner to review the request. Nothing is erased until the owner approves it and carries it out, ' +
+            'and records the law requires us to keep (payments, receipts, letters) are not removed.',
+          confirmLabel: 'Send request',
         });
         if (!confirmed) return;
-        await api.patch('/customers/' + c.id, { whatsapp_opt_out: optingOut });
-        toast(c.full_name + (optingOut ? ' opted out of WhatsApp.' : ' re-subscribed to WhatsApp.'), 'ok');
-        openCustomer(id);
+        await api.post('/customers/' + c.id + '/erasure-request', {});
+        toast('Erasure request sent to the owner.', 'ok');
       });
+
+      loadWhatsAppConsent(panel.body, c, function () { openCustomer(id); });
 
       R.onClick(panel.body, '[data-pay]', async function (button) {
         panel.close();
@@ -5170,7 +5197,17 @@
         formSection('Buyer',
           '<div class="field"><label for="r-customer">Buyer</label>' +
             '<select class="select" id="r-customer" name="customer_id" required>' +
-              options(customers, 'id', 'full_name', preset.customerId) + '</select></div>'
+              options(customers, 'id', 'full_name', preset.customerId) + '</select></div>' +
+          // Which inquiry this reservation came from (Sales Velocity). Only drawn for
+          // someone who can see inquiries; the choices are filled in once a buyer is picked.
+          (R.can('inquiries.read')
+            ? '<div class="field" id="r-inquiry-field"><label for="r-inquiry">Linked inquiry</label>' +
+                '<select class="select" id="r-inquiry" name="inquiry_id">' +
+                  '<option value="auto">Link automatically if this buyer has one open inquiry</option>' +
+                  '<option value="none">Not from an inquiry</option>' +
+                '</select>' +
+                '<p class="field-hint">Linking a reservation to its inquiry is what lets Archta measure how long a sale took from first contact.</p></div>'
+            : '')
         ) +
 
         formSection('Unit',
@@ -5268,6 +5305,10 @@
           unit_id: v.unit_id, customer_id: v.customer_id, sales_rep_id: v.sales_rep_id || null,
           property_type: v.property_type,
         };
+        // 'auto' sends nothing (the server links the one open inquiry that fits);
+        // 'none' sends null (explicitly not from an inquiry); an id links that one.
+        if (v.inquiry_id === 'none') payload.inquiry_id = null;
+        else if (v.inquiry_id && v.inquiry_id !== 'auto') payload.inquiry_id = v.inquiry_id;
 
         if (v.property_type === 'rental') {
           if (!v.monthly_rent || !v.duration_months || !v.tenancy_start_date) {
@@ -5366,6 +5407,32 @@
         R.el('r-rental-preview').textContent = '';
       }
     };
+
+    // Fill the "Linked inquiry" choices from the picked buyer's open inquiries. A failure
+    // (no migration yet, no access) just leaves the two fixed choices.
+    var inquirySelect = R.el('r-inquiry');
+    var loadInquiryChoices = async function () {
+      if (!inquirySelect) return;
+      var buyerId = R.el('r-customer').value;
+      var keep = inquirySelect.value;
+      inquirySelect.innerHTML =
+        '<option value="auto">Link automatically if this buyer has one open inquiry</option>' +
+        '<option value="none">Not from an inquiry</option>';
+      if (!buyerId) return;
+      try {
+        var found = await api('/inquiries?status=open&customer_id=' + encodeURIComponent(buyerId));
+        if (R.el('r-customer').value !== buyerId) return; // the buyer changed while this loaded
+        (found.inquiries || []).forEach(function (i) {
+          var label = (i.project ? i.project.name : 'Any project') + ' — ' + inquirySourceLabel(i.source) + ', ' + fmtDate(i.inquired_at);
+          inquirySelect.insertAdjacentHTML('beforeend', '<option value="' + esc(i.id) + '">' + esc(label) + '</option>');
+        });
+        if (keep && inquirySelect.querySelector('option[value="' + keep + '"]')) inquirySelect.value = keep;
+      } catch (err) { /* leave the two fixed choices */ }
+    };
+    if (inquirySelect) {
+      R.el('r-customer').addEventListener('change', loadInquiryChoices);
+      loadInquiryChoices();
+    }
 
     unitSelect.addEventListener('change', setPrice);
     ['r-total', 'r-count', 'r-freq', 'r-start'].forEach(function (id) {
@@ -6121,6 +6188,260 @@
      another way, a bad debt finally accepted. The reason is required because,
      unlike a payment, there is no receipt behind this to explain later why the
      money stopped being owed. */
+  // ── WhatsApp: automatic sending, and buyers' consent ────────────────────
+  // A buyer's stored phone number is not consent to be messaged. These three
+  // helpers are the screens for the rules in whatsappPolicy.js: the workspace
+  // switch (Settings), one buyer's consent (the buyer drawer) and many at once
+  // on a staff attestation (the buyers list). The server re-checks every one.
+  var waConsentOptionsPromise = null;
+  function waConsentOptions() {
+    if (!waConsentOptionsPromise) {
+      waConsentOptionsPromise = api('/whatsapp/consent-options').catch(function (err) {
+        waConsentOptionsPromise = null;
+        throw err;
+      });
+    }
+    return waConsentOptionsPromise;
+  }
+
+  // Settings → WhatsApp: connection status, the automatic-sending switch and the
+  // test-message step. Filled in after the card renders (it needs its own request).
+  async function loadWhatsAppAutomation(view) {
+    var host = R.qs('#wa-automation', view);
+    if (!host) return;
+    if (!R.can('whatsapp.automation')) {
+      host.innerHTML = '<p class="field-hint">You can still copy messages and send them manually.</p>';
+      return;
+    }
+
+    var state;
+    try { state = await api('/whatsapp/automation'); }
+    catch (err) {
+      host.innerHTML = '<p class="field-hint">Could not load the WhatsApp status. ' + esc(err.message || '') + '</p>';
+      return;
+    }
+
+    var on = state.automation_enabled;
+    var blockerText = (state.blockers || []).map(function (b) { return esc(b.text); }).join(' ');
+    var tested = state.test_succeeded_at
+      ? 'A test message succeeded on ' + esc(R.fmtDateTime(state.test_succeeded_at)) + '.'
+      : 'No test message has succeeded on this connection yet.';
+
+    host.innerHTML =
+      '<div class="wa-status-rows">' +
+        '<div class="flex-row justify-between gap-10 mb-1"><span>Connection</span>' +
+          (state.connected
+            ? '<span class="badge active">Connected</span>'
+            : '<span class="badge pending">Not connected</span>') + '</div>' +
+        '<div class="flex-row justify-between gap-10 mb-1"><span>Automatic sending</span>' +
+          (on ? '<span class="badge active">On</span>' : '<span class="badge pending">Off</span>') + '</div>' +
+      '</div>' +
+      (state.connected ? '' :
+        '<p class="field-hint">Nothing is sent over WhatsApp from this workspace until you connect your own number above.</p>') +
+      (!on && state.automation_disabled_reason
+        ? '<div class="notice mb-2" role="status">Switched off: ' + esc(state.automation_disabled_reason) + '</div>' : '') +
+      '<p class="field-hint">' + (on
+        ? 'Reminders, agents, receipts and scheduled messages are sent automatically, only to buyers whose consent is recorded.'
+        : 'While this is off, Archta sends no WhatsApp message by itself: no agents, reminders, receipts or scheduled messages.') + '</p>' +
+      '<div class="field mt-2"><label for="wa-test-to">Test message</label>' +
+        '<div class="flex-row gap-10">' +
+          '<input class="input" id="wa-test-to" type="tel" inputmode="tel" autocomplete="off" maxlength="24" placeholder="Your own WhatsApp number">' +
+          '<button class="btn" type="button" id="btn-wa-test"' + (state.connected ? '' : ' disabled') + '>Send test</button>' +
+        '</div>' +
+        '<p class="field-hint" id="wa-test-result">' + tested + '</p></div>' +
+      '<div class="btn-row">' +
+        (on
+          ? '<button class="btn danger" type="button" id="btn-wa-auto-off">Switch off automatic sending</button>'
+          : '<button class="btn primary" type="button" id="btn-wa-auto-on"' + (state.can_enable ? '' : ' disabled') + '>Switch on automatic sending</button>') +
+        (R.can('settings.write') && state.connected
+          ? '<button class="btn-quiet" type="button" id="btn-wa-disconnect">Disconnect WhatsApp</button>' : '') +
+      '</div>' +
+      (!on && blockerText ? '<p class="field-hint">' + blockerText + '</p>' : '') +
+      '<p class="field-hint">You can still copy messages and send them manually.</p>';
+
+    R.onClick(host, '#btn-wa-test', async function () {
+      var to = R.qs('#wa-test-to', host).value;
+      var out = R.qs('#wa-test-result', host);
+      var result = await api.post('/whatsapp/test', { to: to });
+      if (result.valid) {
+        toast('Test message accepted by WhatsApp.', 'ok');
+        loadWhatsAppAutomation(view);
+      } else {
+        var reason = result.reason || 'The test message did not go through.';
+        out.textContent = reason;
+        toast('Test message failed.', 'warn');
+        // A refusal of the credentials switches automatic sending off on the
+        // server. The panel must not go on saying "On": draw it again from the
+        // returned state, keeping the reason on screen.
+        if (result.state && result.state.automation_enabled !== on) {
+          await loadWhatsAppAutomation(view);
+          var again = R.qs('#wa-test-result', host);
+          if (again) again.textContent = reason;
+        }
+      }
+    });
+    R.onClick(host, '#btn-wa-auto-on', async function () {
+      var confirmed = await R.confirm({
+        title: 'Switch on automatic WhatsApp sending?',
+        message: 'Archta will send reminders, receipts and agent messages over your WhatsApp number without anyone pressing send — ' +
+          'but only to buyers whose consent you have recorded. You can switch it off at any time.',
+        confirmLabel: 'Switch on',
+      });
+      if (!confirmed) return;
+      await api.put('/whatsapp/automation', { enabled: true });
+      toast('Automatic WhatsApp sending is on.', 'ok');
+      loadWhatsAppAutomation(view);
+    });
+    R.onClick(host, '#btn-wa-auto-off', async function () {
+      await api.put('/whatsapp/automation', { enabled: false });
+      toast('Automatic WhatsApp sending is off.', 'ok');
+      loadWhatsAppAutomation(view);
+    });
+    R.onClick(host, '#btn-wa-disconnect', async function () {
+      var confirmed = await R.confirm({
+        title: 'Disconnect WhatsApp?',
+        message: 'Your access token is removed and every WhatsApp send stops immediately, including scheduled messages. ' +
+          'Reconnecting later does not switch automatic sending back on — it needs a new test message first.',
+        confirmLabel: 'Disconnect',
+      });
+      if (!confirmed) return;
+      await api.put('/settings/whatsapp', { whatsapp_token: '' });
+      toast('WhatsApp disconnected.', 'ok');
+      R.reload();
+    });
+  }
+
+  var WA_CONSENT_BADGE = { granted: 'active', withdrawn: 'failed', not_recorded: 'pending' };
+  var WA_CONSENT_LABEL = { granted: 'Agreed', withdrawn: 'Opted out', not_recorded: 'Not recorded' };
+
+  // The buyer drawer's "WhatsApp messages" block.
+  async function loadWhatsAppConsent(root, c, onChanged) {
+    var host = R.qs('#d-wa-consent', root);
+    if (!host) return;
+    var canRecord = R.can('customers.whatsappConsent');
+    var canReverseOptOut = R.can('customers.whatsappOptOut');
+    var rec = null;
+    var methods = [];
+    var loadError = null;
+    if (canRecord) {
+      try {
+        var loaded = await Promise.all([api('/whatsapp/consent/' + c.id), waConsentOptions()]);
+        rec = loaded[0];
+        methods = loaded[1].methods || [];
+      } catch (err) { rec = null; loadError = err.message || 'please try again'; }
+    }
+    var source = rec || c;
+    var status = (c.whatsapp_opt_out || source.whatsapp_opt_out) ? 'withdrawn' : (source.whatsapp_consent_status || 'not_recorded');
+    var methodLabel = (methods.filter(function (m) { return m.value === source.whatsapp_consent_method; })[0] || {}).label;
+
+    var detail;
+    if (status === 'granted') {
+      detail = 'Agreed' + (methodLabel ? ' — ' + esc(methodLabel.charAt(0).toLowerCase() + methodLabel.slice(1)) :
+          (source.whatsapp_consent_method === 'bulk_attestation' ? ' — recorded in bulk by staff attestation' : '')) +
+        (source.whatsapp_consent_at ? ', ' + esc(R.fmtDate(source.whatsapp_consent_at)) : '') + '.' +
+        (rec && rec.recorded_by_name ? ' Recorded by ' + esc(rec.recorded_by_name) +
+          (source.whatsapp_consent_recorded_at ? ' on ' + esc(R.fmtDate(source.whatsapp_consent_recorded_at)) : '') + '.' : '') +
+        (source.whatsapp_consent_note ? ' Note: ' + esc(source.whatsapp_consent_note) : '');
+    } else if (status === 'withdrawn') {
+      detail = 'This buyer has opted out. They are never sent automatic WhatsApp messages.' +
+        (source.whatsapp_consent_at ? ' Since ' + esc(R.fmtDate(source.whatsapp_consent_at)) + '.' : '');
+    } else {
+      detail = 'No consent recorded. Archta does not send this buyer automatic WhatsApp messages. ' +
+        'You can still copy messages and send them manually.';
+    }
+
+    // No recording buttons when the record could not be loaded: a form with no
+    // way to say how the buyer agreed cannot be submitted, so say what is wrong.
+    var canGrant = canRecord && !loadError && status !== 'granted' && (status !== 'withdrawn' || canReverseOptOut);
+    var canWithdraw = canRecord && !loadError && status !== 'withdrawn';
+    host.innerHTML =
+      '<div class="mt-2 mb-2">' +
+        '<div class="flex-row justify-between gap-10"><b>WhatsApp messages</b>' +
+          '<span class="badge ' + WA_CONSENT_BADGE[status] + '">' + WA_CONSENT_LABEL[status] + '</span></div>' +
+        '<p class="field-hint">' + detail + '</p>' +
+        (loadError ? '<p class="field-hint" role="alert">Could not load the consent record: ' + esc(loadError) + '</p>' : '') +
+        ((canGrant || canWithdraw)
+          ? '<div class="btn-row">' +
+              (canGrant ? '<button class="btn-quiet" type="button" id="d-wa-grant">Record consent</button>' : '') +
+              (canWithdraw ? '<button class="btn-quiet" type="button" id="d-wa-withdraw">Record opt-out</button>' : '') +
+            '</div>'
+          : '') +
+      '</div>';
+
+    R.onClick(host, '#d-wa-grant', function () {
+      whatsappConsentModal(c, methods, onChanged);
+    });
+    R.onClick(host, '#d-wa-withdraw', async function () {
+      var confirmed = await R.confirm({
+        title: 'Record that ' + c.full_name + ' opted out of WhatsApp?',
+        message: 'They will not be sent automatic WhatsApp messages. This is recorded in the activity log.',
+        confirmLabel: 'Record opt-out',
+      });
+      if (!confirmed) return;
+      await api.put('/whatsapp/consent/' + c.id, { status: 'withdrawn' });
+      toast(c.full_name + ' recorded as opted out of WhatsApp.', 'ok');
+      onChanged();
+    });
+  }
+
+  function whatsappConsentModal(c, methods, onChanged) {
+    var today = new Date().toISOString().slice(0, 10);
+    R.modal({
+      title: 'Record WhatsApp consent',
+      body:
+        '<p class="muted mb-2"><b>' + esc(c.full_name) + '</b> agreed to receive WhatsApp messages from you. ' +
+          'Record it only if they actually said so.</p>' +
+        '<div class="field"><label for="wc-method">How did they agree?</label>' +
+          '<select class="select" id="wc-method" name="method" required>' +
+            '<option value="">Choose…</option>' +
+            methods.map(function (m) { return '<option value="' + esc(m.value) + '">' + esc(m.label) + '</option>'; }).join('') +
+          '</select></div>' +
+        '<div class="field"><label for="wc-date">When?</label>' +
+          '<input class="input" id="wc-date" name="obtained_at" type="date" max="' + today + '" value="' + today + '" required></div>' +
+        '<div class="field"><label for="wc-note">Note (optional)</label>' +
+          '<input class="input" id="wc-note" name="note" maxlength="300" placeholder="e.g. said yes at the site visit">' +
+          '<p class="field-hint">Recorded in the activity log, with your name.</p></div>',
+      submitLabel: 'Record consent',
+      onSubmit: async function (form, close) {
+        var v = R.values(form);
+        if (!v.method) throw new Error('Say how they agreed.');
+        await api.put('/whatsapp/consent/' + c.id, { status: 'granted', method: v.method, obtained_at: v.obtained_at, note: v.note || null });
+        close();
+        toast('Consent recorded for ' + c.full_name + '.', 'ok');
+        onChanged();
+      },
+    });
+  }
+
+  // Many buyers, one attestation by the person at the screen.
+  async function bulkConsentModal(ids, done) {
+    var options = await waConsentOptions();
+    var today = new Date().toISOString().slice(0, 10);
+    if (ids.length > options.bulk_max) {
+      toast('Record at most ' + options.bulk_max + ' buyers at a time (you selected ' + ids.length + ').', 'warn');
+      return;
+    }
+    R.modal({
+      title: 'Record WhatsApp consent',
+      body:
+        '<p class="muted mb-2">For <b>' + R.plural(ids.length, 'selected buyer') + '</b>. Buyers who have opted out are left as they are, ' +
+          'and buyers whose consent is already recorded are not changed.</p>' +
+        '<div class="field"><label for="bc-date">When did they agree?</label>' +
+          '<input class="input" id="bc-date" name="obtained_at" type="date" max="' + today + '" value="' + today + '" required></div>' +
+        '<label class="check mb-2"><input type="checkbox" id="bc-attest" name="attest" value="1"> <span>' + esc(options.bulk_attestation_text) + '</span></label>' +
+        '<p class="field-hint">Your name, the time and these words are kept in the activity log.</p>',
+      submitLabel: 'Record consent',
+      onSubmit: async function (form, close) {
+        var v = R.values(form);
+        if (!v.attest) throw new Error('Tick the box to confirm.');
+        var result = await api.post('/whatsapp/consent/bulk', { customer_ids: ids, attest: true, obtained_at: v.obtained_at });
+        close();
+        toast(result.recorded + ' recorded' + (result.skipped ? ', ' + result.skipped + ' left as they were' : '') + '.', 'ok');
+        done();
+      },
+    });
+  }
+
   function waiveModal(scheduleId, installmentNumber, customerName) {
     return new Promise(function (resolve) {
       var panel = R.modal({
@@ -8468,6 +8789,397 @@
       { actions: '<a class="btn-quiet" href="#/intelligence">Open Intelligence</a>' }) + '</div>';
   }
 
+  /* ══ INQUIRIES — the sales funnel's staff form ═══════════════════════════
+     Sales Velocity Intelligence, batch A. Where someone who has shown interest is
+     logged (with the privacy notice attested), moved between the stages staff
+     record (Inquiry → Qualified → Inspection), marked lost with a coded reason,
+     and corrected by voiding — never by editing or deleting. The later stages
+     (Reservation, Initial payment, Completed sale) are READ from the books and are
+     never typed in here. All of it is routes/inquiries.js → inquiryService.js. */
+  var inquiryConfig = null;   // GET /inquiries/config, kept so a modal does not refetch it
+
+  function humanCode(value) {
+    var s = String(value || '').replace(/_/g, ' ');
+    return s.charAt(0).toUpperCase() + s.slice(1);
+  }
+  function labelFromList(list, value) {
+    var hit = (list || []).find(function (x) { return x.value === value; });
+    return hit ? hit.label : humanCode(value);
+  }
+  function inquirySourceLabel(value) { return labelFromList(inquiryConfig && inquiryConfig.sources, value); }
+  function inquiryStageLabel(key) {
+    var hit = ((inquiryConfig && inquiryConfig.stages) || []).find(function (s) { return s.key === key; });
+    return hit ? hit.label : humanCode(key);
+  }
+  // The next stage staff can record: the first enabled recorded stage after where the inquiry is.
+  function nextRecordedStage(current) {
+    var order = ['inquiry', 'qualified', 'inspection'];
+    var from = order.indexOf(current);
+    var stages = (inquiryConfig && inquiryConfig.stages) || [];
+    for (var i = from + 1; i < order.length; i++) {
+      var s = stages.find(function (x) { return x.key === order[i]; });
+      if (s && s.enabled) return s;
+    }
+    return null;
+  }
+  function backdateField(id, hint) {
+    var today = new Date();
+    var earliest = new Date(today.getTime() - (inquiryConfig.max_backdate_days || 30) * 86400000);
+    return '<div class="field"><label for="' + id + '">When did this happen?</label>' +
+      '<input class="input" id="' + id + '" name="entered_at" type="date" min="' + localDateStr(earliest) +
+        '" max="' + localDateStr(today) + '">' +
+      '<p class="field-hint">' + esc(hint || 'Leave empty for now. You can enter a date up to ' + (inquiryConfig.max_backdate_days || 30) + ' days back.') + '</p></div>';
+  }
+  function objectionField(id) {
+    return '<div class="field"><label for="' + id + '">Main objection, if they raised one</label>' +
+      '<select class="select" id="' + id + '" name="objection"><option value="">None raised</option>' +
+        options(inquiryConfig.objections, 'value', 'label') + '</select></div>';
+  }
+
+  // "3-bed Terrace duplex · budget ₦45,000,000" — plain text; the caller escapes it.
+  function inquiryInterest(i) {
+    var what = [i.interest_bedrooms != null ? i.interest_bedrooms + '-bed' : '',
+      i.interest_unit_type || (i.interest_unit_type_key === 'other' ? 'Other type' : '')].filter(Boolean).join(' ');
+    return [what, i.budget != null ? 'budget ' + naira(i.budget) : ''].filter(Boolean).join(' · ');
+  }
+
+  function inquiryRow(i) {
+    var lost = i.status === 'lost';
+    var stage = lost ? '<span class="badge cancelled">Lost</span>'
+      : '<span class="badge">' + esc(inquiryStageLabel(i.position ? i.position.stage : i.current_stage)) + '</span>';
+    var next = !lost && !(i.position && i.position.converted) ? nextRecordedStage(i.current_stage) : null;
+    var canWrite = R.can('inquiries.write');
+    return '<tr>' +
+      '<td class="cell-primary">' + esc((i.customer && i.customer.full_name) || 'Unnamed') +
+        '<div class="page-sub">' + esc((i.customer && i.customer.phone) || 'No phone') + '</div></td>' +
+      '<td>' + esc(i.project ? i.project.name : 'Any project') +
+        (inquiryInterest(i) ? '<div class="page-sub">' + esc(inquiryInterest(i)) + '</div>' : '') + '</td>' +
+      '<td class="hide-mobile">' + esc(inquirySourceLabel(i.source)) + '</td>' +
+      '<td>' + stage + '</td>' +
+      '<td class="hide-mobile">' + esc(i.assigned_rep ? i.assigned_rep.name : 'Unassigned') + '</td>' +
+      '<td class="muted hide-mobile">' + esc(fmtDate(i.last_stage_at || i.inquired_at)) + '</td>' +
+      '<td class="right">' +
+        '<button class="btn-quiet" data-inquiry-open="' + esc(i.id) + '">Details</button>' +
+        (canWrite && next ? '<button class="btn-quiet" data-inquiry-advance="' + esc(i.id) + '" data-stage="' + esc(next.key) + '">Move to ' + esc(next.label) + '</button>' : '') +
+        (canWrite && !lost && !(i.position && i.position.converted) ? '<button class="btn-quiet" data-inquiry-lost="' + esc(i.id) + '">Mark lost</button>' : '') +
+      '</td></tr>';
+  }
+
+  R.screens.inquiries = {
+    render: async function (view, params, query) {
+      var status = ['open', 'lost', 'all'].indexOf(query.status) !== -1 ? query.status : 'open';
+      var projectId = query.project_id || '';
+      var path = '/inquiries?status=' + status + (projectId ? '&project_id=' + encodeURIComponent(projectId) : '');
+      var loaded = await Promise.all([api(path), api('/inquiries/config'), api('/projects')]);
+      var result = loaded[0], projects = loaded[2];
+      inquiryConfig = loaded[1];
+      var canWrite = R.can('inquiries.write');
+      var byId = {};
+      result.inquiries.forEach(function (i) { byId[i.id] = i; });
+
+      view.innerHTML =
+        head('Inquiries', 'People who have shown interest, and how far each has got.',
+          (R.can('funnel.configure') ? '<button class="btn" id="btn-funnel-config">Funnel settings</button>' : '') +
+          (canWrite ? '<button class="btn primary" id="btn-log-inquiry">Log inquiry</button>' : '')) +
+        '<div class="filter-row">' +
+          ['open', 'lost', 'all'].map(function (s) {
+            return '<a class="pill' + (status === s ? ' is-on' : '') + '" href="#/inquiries?status=' + s +
+              (projectId ? '&project_id=' + encodeURIComponent(projectId) : '') + '">' + humanCode(s) + '</a>';
+          }).join('') +
+          '<select class="select" id="inq-project" aria-label="Project" style="max-width:220px"><option value="">All projects</option>' +
+            options(projects, 'id', 'name', projectId) + '</select>' +
+        '</div>' +
+        '<p class="page-sub mb-2">Reservation, ' + esc(inquiryStageLabel('initial_payment')) + ' and ' + esc(inquiryStageLabel('completed')) +
+          ' are read from the reservation and its payments — they are never typed in here. ' +
+          'A reservation is linked to its inquiry when it is created.</p>' +
+        card(null, table(
+          [{ label: 'Person' }, { label: 'Interested in' }, { label: 'Source', hideMobile: true }, { label: 'Stage' },
+            { label: 'Assigned to', hideMobile: true }, { label: 'Last stage', hideMobile: true }, { label: '' }],
+          result.inquiries, inquiryRow,
+          {
+            cards: true,
+            emptyTitle: status === 'lost' ? 'No lost inquiries.' : 'No inquiries yet.',
+            emptyHint: canWrite ? 'Log the next person who asks about a property, so the journey from first contact to sale can be measured.' : null,
+          }
+        ), { flush: true }) +
+        (result.total > result.inquiries.length
+          ? '<p class="page-sub mt-1">Showing the latest ' + result.inquiries.length + ' of ' + result.total + '. Narrow by project to see the rest.</p>' : '');
+
+      var projectSelect = R.el('inq-project');
+      if (projectSelect) projectSelect.addEventListener('change', function () {
+        location.hash = '#/inquiries?status=' + status + (projectSelect.value ? '&project_id=' + encodeURIComponent(projectSelect.value) : '');
+      });
+
+      var logButton = R.el('btn-log-inquiry');
+      if (logButton) logButton.addEventListener('click', function () { logInquiryModal(projects); });
+      var configButton = R.el('btn-funnel-config');
+      if (configButton) configButton.addEventListener('click', function () { funnelConfigModal(); });
+
+      R.onClick(view, '[data-inquiry-open]', function (b) { return inquiryDetailModal(b.dataset.inquiryOpen); });
+      R.onClick(view, '[data-inquiry-advance]', function (b) { advanceInquiryModal(byId[b.dataset.inquiryAdvance], b.dataset.stage); });
+      R.onClick(view, '[data-inquiry-lost]', function (b) { lostInquiryModal(byId[b.dataset.inquiryLost]); });
+    },
+  };
+
+  async function logInquiryModal(projects) {
+    var reps = R.can('inquiries.assign') ? await api('/sales-reps') : [];
+    var panel = R.modal({
+      title: 'Log inquiry',
+      wide: true,
+      body:
+        formSection('Person',
+          '<div class="field"><label for="iq-name">Full name</label>' +
+            '<input class="input" id="iq-name" name="full_name" required maxlength="200" autocomplete="off"></div>' +
+          '<div class="field-row">' +
+            '<div class="field"><label for="iq-phone">Phone</label>' +
+              '<input class="input" id="iq-phone" name="phone" type="tel" required maxlength="40" placeholder="0803 123 4567" autocomplete="off"></div>' +
+            '<div class="field"><label for="iq-email">Email (optional)</label>' +
+              '<input class="input" id="iq-email" name="email" type="email" maxlength="254" autocomplete="off"></div>' +
+          '</div>' +
+          '<p class="field-hint">If this phone number already belongs to someone in your workspace, the inquiry is added to that person.</p>'
+        ) +
+        formSection('Interest',
+          '<div class="field-row">' +
+            '<div class="field"><label for="iq-source">Where did they come from?</label>' +
+              '<select class="select" id="iq-source" name="source" required><option value="">Choose…</option>' +
+                options(inquiryConfig.sources, 'value', 'label') + '</select></div>' +
+            '<div class="field"><label for="iq-project">Project</label>' +
+              '<select class="select" id="iq-project" name="project_id"><option value="">Not decided</option>' +
+                options(projects, 'id', 'name') + '</select></div>' +
+          '</div>' +
+          '<div class="field-row">' +
+            '<div class="field"><label for="iq-type">Unit type</label>' +
+              '<select class="select" id="iq-type" name="interest_unit_type_key"><option value="">Not decided</option>' +
+                options(inquiryConfig.unit_types || [], 'value', 'label') + '<option value="other">Other</option></select></div>' +
+            '<div class="field"><label for="iq-beds">Bedrooms (optional)</label>' +
+              '<input class="input" id="iq-beds" name="interest_bedrooms" type="number" min="0" max="50" step="1"></div>' +
+          '</div>' +
+          '<div class="field" id="iq-type-other" hidden><label for="iq-type-text">Which type?</label>' +
+            '<input class="input" id="iq-type-text" name="interest_unit_type" maxlength="60" placeholder="Duplex, flat, land…"></div>' +
+          '<div class="field"><label for="iq-budget">Budget in ₦ (optional)</label>' +
+            '<input class="input" id="iq-budget" name="budget" type="number" min="1" step="0.01" inputmode="decimal" data-label="Budget"></div>' +
+          (reps.length
+            ? '<div class="field"><label for="iq-rep">Assign to</label>' +
+                '<select class="select" id="iq-rep" name="assigned_rep_id"><option value="">Unassigned</option>' +
+                  reps.map(function (r) {
+                    return '<option value="' + esc(r.id) + '">' + esc((r.users && (r.users.full_name || r.users.email)) || 'Sales rep') + '</option>';
+                  }).join('') + '</select></div>'
+            : '') +
+          backdateField('iq-when', 'Leave empty for now. Enter the day they first got in touch if you are logging it late.')
+        ) +
+        formSection('Privacy notice',
+          '<label class="check"><input type="checkbox" name="notice_given" data-label="Privacy notice" required>' +
+            '<span>' + esc(inquiryConfig.notice_attestation) + '</span></label>' +
+          '<p class="field-hint">Their details are kept to follow up this inquiry. If it goes quiet, the owner is asked to review whether to erase them' +
+            (inquiryConfig.prospect_retention_months ? ' after ' + esc(inquiryConfig.prospect_retention_months) + ' months (a placeholder period pending legal advice)' : '') + '.</p>'
+        ),
+      submitLabel: 'Log inquiry',
+      onSubmit: async function (form, close) {
+        var v = R.values(form);
+        if (!v.notice_given) throw new Error('Confirm that you gave the privacy notice.');
+        if (!v.source) throw new Error('Choose where they came from.');
+        var logged = await api.post('/inquiries', {
+          new_customer: { full_name: v.full_name, phone: v.phone, email: v.email || null },
+          source: v.source, project_id: v.project_id || null,
+          interest_bedrooms: v.interest_bedrooms,
+          interest_unit_type_key: v.interest_unit_type_key || null,
+          // The typed text belongs to "Other"; a listed type carries its own name.
+          interest_unit_type: v.interest_unit_type_key === 'other' ? v.interest_unit_type || null : null,
+          budget: v.budget,
+          assigned_rep_id: v.assigned_rep_id || null,
+          inquired_at: v.entered_at || undefined,
+          notice_given: true,
+        });
+        close();
+        toast('Inquiry logged.', 'ok');
+        // An unreadable number is kept as typed but never matched to anyone and never messaged.
+        if (logged && logged.phone_status === 'invalid') {
+          toast('That phone number could not be read, so this person cannot be matched to a later inquiry or messaged until it is corrected.', 'err');
+        }
+        R.reload();
+      },
+    });
+    var typeSelect = panel.form.querySelector('#iq-type');
+    typeSelect.addEventListener('change', function () {
+      panel.form.querySelector('#iq-type-other').hidden = typeSelect.value !== 'other';
+    });
+  }
+
+  function advanceInquiryModal(inquiry, stageKey) {
+    if (!inquiry) return;
+    var label = inquiryStageLabel(stageKey);
+    R.modal({
+      title: 'Move to ' + label,
+      body:
+        '<p class="muted mb-2">' + esc((inquiry.customer && inquiry.customer.full_name) || 'This person') + ' — now at ' +
+          esc(inquiryStageLabel(inquiry.current_stage)) + '.</p>' +
+        backdateField('iq-adv-when') + objectionField('iq-adv-obj'),
+      submitLabel: 'Move to ' + label,
+      onSubmit: async function (form, close) {
+        var v = R.values(form);
+        await api.post('/inquiries/' + inquiry.id + '/stage', {
+          stage: stageKey, entered_at: v.entered_at || undefined, objection: v.objection || undefined,
+        });
+        close();
+        toast('Moved to ' + label + '.', 'ok');
+        R.reload();
+      },
+    });
+  }
+
+  function lostInquiryModal(inquiry) {
+    if (!inquiry) return;
+    R.modal({
+      title: 'Mark inquiry lost',
+      body:
+        '<p class="muted mb-2">' + esc((inquiry.customer && inquiry.customer.full_name) || 'This person') +
+          '. A lost inquiry stops being followed up by the Sales Agent. If you marked it by mistake you can void the loss.</p>' +
+        '<div class="field"><label for="iq-lost-reason">Why was it lost?</label>' +
+          '<select class="select" id="iq-lost-reason" name="loss_reason" required><option value="">Choose…</option>' +
+            options(inquiryConfig.loss_reasons, 'value', 'label') + '</select></div>' +
+        objectionField('iq-lost-obj') + backdateField('iq-lost-when'),
+      submitLabel: 'Mark lost',
+      onSubmit: async function (form, close) {
+        var v = R.values(form);
+        if (!v.loss_reason) throw new Error('Choose why it was lost.');
+        await api.post('/inquiries/' + inquiry.id + '/lost', {
+          loss_reason: v.loss_reason, objection: v.objection || undefined, entered_at: v.entered_at || undefined,
+        });
+        close();
+        toast('Marked lost.', 'ok');
+        R.reload();
+      },
+    });
+  }
+
+  async function inquiryDetailModal(id) {
+    var d = await api('/inquiries/' + encodeURIComponent(id));
+    var canWrite = R.can('inquiries.write') && !d.voided_at;
+    var live = (d.events || []).filter(function (e) { return !e.voided_at; });
+    var latest = live.length ? live[live.length - 1] : null;
+    var events = (d.events || []).map(function (e) {
+      var name = e.stage_key === 'lost' ? 'Marked lost' : inquiryStageLabel(e.stage_key);
+      return '<div class="task"><div class="task-body">' +
+        '<div class="task-title' + (e.voided_at ? ' muted' : '') + '">' + esc(name) +
+          (e.loss_reason ? ' — ' + esc(labelFromList(inquiryConfig.loss_reasons, e.loss_reason)) : '') +
+          (e.voided_at ? ' <span class="badge cancelled">voided</span>' : '') + '</div>' +
+        '<div class="task-meta">' + esc(fmtDate(e.entered_at)) +
+          (e.objection ? ' · objection: ' + esc(labelFromList(inquiryConfig.objections, e.objection)) : '') +
+          (e.source && e.source !== 'staff' ? ' · ' + esc(e.source) : '') +
+          (e.voided_at ? ' · ' + esc(labelFromList(inquiryConfig.void_reasons, e.void_reason)) : '') + '</div>' +
+      '</div>' +
+      (canWrite && latest && e.id === latest.id && e.stage_key !== 'inquiry'
+        ? '<button class="btn-quiet" data-void-event="' + esc(e.id) + '">Void</button>' : '') +
+      '</div>';
+    }).join('');
+    var reservations = (d.reservations || []).map(function (r) {
+      return '<div class="task"><div class="task-body"><div class="task-title">Unit ' + esc(r.unit_number || '—') +
+        (r.project_name ? ' — ' + esc(r.project_name) : '') + '</div>' +
+        '<div class="task-meta">' + esc(humanCode(r.status)) + ' · ' + esc(fmtDate(r.created_at)) +
+          (r.initial_payment_reached
+            ? ' · ' + esc(inquiryStageLabel('initial_payment') + (r.initial_payment_at ? ' ' + fmtDate(r.initial_payment_at) : ', date not recorded'))
+            : '') + '</div></div></div>';
+    }).join('');
+
+    var panel = R.modal({
+      title: (d.customer && d.customer.full_name) || 'Inquiry',
+      wide: true,
+      cancelLabel: 'Close',
+      body:
+        '<p class="muted mb-2">' + esc(inquirySourceLabel(d.source)) + ' · ' + esc(d.project ? d.project.name : 'Any project') +
+          ' · ' + esc((d.customer && d.customer.phone) || 'No phone') + '</p>' +
+        (inquiryInterest(d) ? '<p class="muted mb-2">Interested in: ' + esc(inquiryInterest(d)) + '</p>' : '') +
+        (d.voided_at ? '<p class="notice mb-2">This inquiry was voided (' + esc(labelFromList(inquiryConfig.void_reasons, d.void_reason)) + '). It is kept on record.</p>' : '') +
+        formSection('Stage history', events || '<p class="muted">Nothing recorded.</p>') +
+        formSection('Reservations from this inquiry', reservations || '<p class="muted">None yet.</p>') +
+        (canWrite ? '<div class="mt-2"><button class="btn-quiet" type="button" id="iq-void-inquiry">Void this inquiry…</button></div>' : ''),
+    });
+
+    function askVoid(title, message, send) {
+      R.modal({
+        title: title,
+        body: '<p class="muted mb-2">' + esc(message) + '</p>' +
+          '<div class="field"><label for="iq-void-reason">Reason</label>' +
+            '<select class="select" id="iq-void-reason" name="reason" required><option value="">Choose…</option>' +
+              options(inquiryConfig.void_reasons, 'value', 'label') + '</select></div>',
+        submitLabel: 'Void',
+        onSubmit: async function (form, close) {
+          var v = R.values(form);
+          if (!v.reason) throw new Error('Choose a reason.');
+          await send(v.reason);
+          close();
+          toast('Voided.', 'ok');
+          R.reload();
+        },
+      });
+    }
+    R.onClick(panel.form, '[data-void-event]', function (b) {
+      askVoid('Void this stage entry',
+        'The entry stays on record, marked voided. Voiding a loss reopens the inquiry.',
+        function (reason) { return api.post('/inquiries/' + d.id + '/events/' + b.dataset.voidEvent + '/void', { reason: reason }); });
+    });
+    var voidInquiry = R.el('iq-void-inquiry');
+    if (voidInquiry) voidInquiry.addEventListener('click', function () {
+      askVoid('Void this inquiry',
+        'Use this for an inquiry logged in error or twice. It leaves every count; the record itself is kept.',
+        function (reason) { return api.post('/inquiries/' + d.id + '/void', { reason: reason }); });
+    });
+  }
+
+  function funnelConfigModal() {
+    var stages = inquiryConfig.stages;
+    var minimum = inquiryConfig.minimum_initial_payment || { type: 'none', value: null };
+    var panel = R.modal({
+      title: 'Funnel settings',
+      body:
+        '<p class="muted mb-2">Rename how a stage reads on screen, or switch off Qualified or Inspection if you do not use them. ' +
+          'Reports always measure the same six steps whatever you call them.</p>' +
+        stages.map(function (s) {
+          return '<div class="field"><label for="fc-' + esc(s.key) + '">' + esc(s.default_label) +
+              (s.recorded ? '' : ' (read from the reservation)') + '</label>' +
+            '<input class="input" id="fc-' + esc(s.key) + '" name="label__' + esc(s.key) + '" maxlength="40" value="' + esc(s.label) + '">' +
+            (s.optional
+              ? '<label class="check mt-1"><input type="checkbox" name="on__' + esc(s.key) + '"' + (s.enabled ? ' checked' : '') +
+                '><span>Use this stage</span></label>' : '') +
+          '</div>';
+        }).join('') +
+        formSection('Initial payment',
+          '<div class="field"><label for="fc-min-type">A reservation counts as paid once its payments reach</label>' +
+            '<select class="select" id="fc-min-type" name="min_type">' +
+              options([{ value: 'none', label: 'Any payment' }, { value: 'amount', label: 'A naira amount' },
+                { value: 'percent', label: 'A percentage of the unit price' }], 'value', 'label', minimum.type) +
+            '</select></div>' +
+          '<div class="field" id="fc-min-field"' + (minimum.type === 'none' ? ' hidden' : '') + '>' +
+            '<label for="fc-min-value" id="fc-min-label">' + (minimum.type === 'percent' ? 'Percent of unit price' : 'Amount in ₦') + '</label>' +
+            '<input class="input" id="fc-min-value" name="min_value" type="number" min="0.01" step="0.01" inputmode="decimal" data-label="Minimum initial payment"' +
+              ' value="' + esc(minimum.value == null ? '' : minimum.value) + '"></div>'
+        ),
+      submitLabel: 'Save',
+      onSubmit: async function (form, close) {
+        var v = R.values(form);
+        var labels = {}, disabled = [];
+        stages.forEach(function (s) {
+          var typed = (v['label__' + s.key] || '').trim();
+          if (typed && typed !== s.default_label) labels[s.key] = typed;
+          if (s.optional && !v['on__' + s.key]) disabled.push(s.key);
+        });
+        if (v.min_type !== 'none' && v.min_value == null) throw new Error('Enter the minimum initial payment, or choose "Any payment".');
+        await api.put('/inquiries/config', {
+          labels: labels, disabled: disabled,
+          minimum_initial_payment: { type: v.min_type, value: v.min_type === 'none' ? null : v.min_value },
+        });
+        close();
+        toast('Saved.', 'ok');
+        R.reload();
+      },
+    });
+    var minType = panel.form.querySelector('#fc-min-type');
+    minType.addEventListener('change', function () {
+      panel.form.querySelector('#fc-min-field').hidden = minType.value === 'none';
+      panel.form.querySelector('#fc-min-label').textContent = minType.value === 'percent' ? 'Percent of unit price' : 'Amount in ₦';
+    });
+  }
+
   R.screens.approvals = {
     render: async function (view, params, query) {
       var pending = await api('/approvals/pending');
@@ -8489,7 +9201,9 @@
               erasureQueue,
               function (r) {
                 return '<tr>' +
-                  '<td class="cell-primary">' + esc(r.buyer.full_name || r.buyer.reference) + '</td>' +
+                  '<td class="cell-primary">' + esc(r.buyer.full_name || r.buyer.reference) +
+                    (r.origin === 'staff' ? '<div class="page-sub">Requested by staff for the buyer</div>'
+                      : r.origin === 'prospect_retention' ? '<div class="page-sub">Retention review: no activity for a long time</div>' : '') + '</td>' +
                   '<td class="muted">' + esc(fmtDate(r.requested_at)) + '</td>' +
                   '<td>' + esc(ERASURE_STATUS_LABELS[r.status] || r.status) +
                     (r.decision_reason ? '<div class="page-sub">' + esc(r.decision_reason) + '</div>' : '') + '</td>' +
@@ -9410,12 +10124,13 @@
         '<div>' +
           // SECTION 5/9 — no platform-wide fallback the way Email/SMS have
           // one (see notificationService.resolveWhatsAppCredentials) — a
-          // workspace without its own Meta Business account simply has no
-          // WhatsApp send capability yet, which is why there is no "Not
-          // configured, sends from the default" wording here.
+          // workspace without its own WhatsApp Business number has no WhatsApp
+          // sending at all; nothing is ever sent from a shared Archta number.
+          // #wa-automation (filled by loadWhatsAppAutomation) shows the
+          // connection, the automatic-sending switch and the test message.
           card('WhatsApp',
             (R.can('settings.write')
-              ? '<p class="field-hint mb-2">From a Meta Business app with WhatsApp Cloud API enabled. Powers referral notifications and the WhatsApp mini app — a buyer messaging this number can check their balance, see their next payment, pay online or get their receipt automatically.</p>' +
+              ? '<p class="field-hint mb-2">Connect your own WhatsApp Business number (a Meta Business app with WhatsApp Cloud API enabled). Archta has no shared number: nothing is sent over WhatsApp until you connect one, and automatic sending stays off until you switch it on below.</p>' +
                 // Item 9 — this is not a secret, it is an address Meta needs
                 // to be told about: without it pasted into the Meta App
                 // dashboard, incoming WhatsApp messages and delivery
@@ -9447,8 +10162,9 @@
               : '<p class="muted">' +
                 (settings.whatsapp_configured
                   ? 'Configured.'
-                  : 'Not configured — referral notifications will not reach buyers over WhatsApp.') +
-                ' Only the workspace owner can change this.</p>')) +
+                  : 'Not connected.') +
+                ' Only the workspace owner can change the connection.</p>') +
+            '<div id="wa-automation" class="mt-3"></div>') +
 
           // FEATURE — VAT compliance. Owner only, same tier as Paystack and
           // WhatsApp above — this decides what every receipt from here on
@@ -9557,6 +10273,8 @@
         R.reload();
       });
     }
+
+    loadWhatsAppAutomation(view);
 
     // R.onClick already disables the button and shows is-working for the
     // duration, and toasts a thrown error — no manual try/catch needed here,
@@ -10790,4 +11508,473 @@
       },
     });
   }
+
+  // ── Sales Velocity (Sales Velocity Intelligence, batch B) ─────────────────
+  // Every figure comes from GET /sales-velocity/overview and every number opens
+  // the records behind it (GET /sales-velocity/drilldown). Which sections exist is
+  // decided by what the server sent: a role without agent figures gets none.
+  var VEL_PRESETS = [[30, '30 days'], [90, '90 days'], [180, '6 months'], [365, '12 months']];
+  var VEL_RELIABILITY = { high: 'High reliability', medium: 'Medium reliability', low: 'Low reliability', insufficient: 'Insufficient data' };
+
+  function velCounted(n, one, many) { return n === 1 ? one : many; }
+  function velPct(rate) { return rate === null || rate === undefined ? '—' : (Math.round(rate * 1000) / 10) + '%'; }
+  function velDays(days) { return days === null || days === undefined ? '—' : days + (days === 1 ? ' day' : ' days'); }
+  function velBadge(level) { return '<span class="badge rel-' + esc(level) + '">' + (VEL_RELIABILITY[level] || esc(level)) + '</span>'; }
+  // A number that opens its records. Nothing to open (zero, or no key) is plain text.
+  function velNum(value, key, title, text) {
+    var shown = esc(text === undefined ? String(value === null || value === undefined ? '—' : value) : text);
+    if (!key || !value) return shown;
+    return '<button type="button" class="drill" data-drill="' + esc(key) + '" data-title="' + esc(title) + '">' + shown + '</button>';
+  }
+  // A conversion: the rate and its range when there is enough evidence, the reason when not,
+  // and the two counts (each openable) either way.
+  function velRate(p, title, message) {
+    var counts = velNum(p.numerator, p.drill_converted, title + ': converted') + ' of ' + velNum(p.denominator, p.drill, title);
+    if (p.rate === null) {
+      return '<div class="muted">' + esc(message || p.message || 'Insufficient data') + '</div><div class="page-sub">' + counts + '</div>';
+    }
+    return '<strong class="mono">' + velPct(p.rate) + '</strong> ' + velBadge(p.reliability) +
+      '<div class="page-sub">' + counts +
+      (p.interval ? ' · likely between ' + velPct(p.interval.low) + ' and ' + velPct(p.interval.high) : '') + '</div>';
+  }
+  function velExplain(x) {
+    if (!x) return '';
+    return '<div class="vel-explain">' +
+      '<p class="vel-detected">' + esc(x.detected) + '</p>' +
+      '<p class="page-sub">' + esc(x.evidence) + '</p>' +
+      '<p class="page-sub">Period: ' + esc(x.period) + ' · ' + velBadge(x.reliability) + '</p>' +
+      '<p class="page-sub"><strong>Suggested:</strong> ' + esc(x.action) + '</p></div>';
+  }
+  function velTile(label, valueHtml, sub) {
+    return '<div class="stat"><div class="stat-label">' + esc(label) + '</div>' +
+      '<div class="stat-value">' + valueHtml + '</div>' +
+      (sub ? '<div class="stat-sub">' + sub + '</div>' : '') + '</div>';
+  }
+  function velSection(title, html, opts) { return '<div class="mt-2">' + card(title, html, opts) + '</div>'; }
+  function velTable(columns, rows, rowFn, emptyTitle) {
+    // One line when there is nothing: a new workspace would otherwise be a page of large empty boxes.
+    if (!rows || !rows.length) return '<p class="muted">' + esc(emptyTitle || 'Nothing recorded in this period.') + '</p>';
+    return table(columns.map(function (c) { return typeof c === 'string' ? { label: c } : c; }), rows, rowFn, { cards: true });
+  }
+  // A cell that carries its own column name, for the stacked rows on a phone.
+  function velCell(label, html) { return '<td><span class="vel-th">' + esc(label) + '</span>' + html + '</td>'; }
+
+  // Which figures wait for an inquiry to be old enough, and how many are so far.
+  function velMaturity(d) {
+    var days = d.minimum_evidence.maturity_days;
+    return '<p class="page-sub mb-2 vel-maturity"><strong>' + esc(days) + '-day maturity:</strong> the potential bottleneck, agent conversion and comparisons with earlier periods use only inquiries at least ' + esc(days) +
+      ' days old, so each has had time to convert (' + esc(d.bottleneck.basis.inquiries) + ' of ' + esc(d.overview.inquiries.value) + ' in this period). Other figures count every inquiry.</p>';
+  }
+
+  function velOverview(d) {
+    var o = d.overview;
+    var r2p = o.reservation_to_payment;
+    var stageName = function (key) { var s = d.funnel.stages.find(function (x) { return x.key === key; }); return s ? s.label : key; };
+    var rateValue = function (p, title) { return p.rate === null ? '<span class="muted">—</span>' : velNum(p.denominator, p.drill, title, velPct(p.rate)); };
+    return '<div class="grid cols-4 vel-tiles">' +
+      velTile('Inquiries', velNum(o.inquiries.value, o.inquiries.drill, 'Inquiries')) +
+      (o.qualified ? velTile(stageName('qualified'), velNum(o.qualified.value, o.qualified.drill, stageName('qualified'))) : '') +
+      velTile('Reservations', velNum(o.reservations.value, o.reservations.drill, 'Inquiries that reserved'), 'inquiries with a live reservation') +
+      velTile(stageName('initial_payment') + ' (practical sale)', velNum(o.paid_reservations.value, o.paid_reservations.drill, stageName('initial_payment')), 'inquiries') +
+      velTile(stageName('completed'), velNum(o.completed_sales.value, o.completed_sales.drill, stageName('completed')), 'marked completed (units show Sold)') +
+      velTile('Inquiry to reservation', rateValue(o.inquiry_to_reservation, 'Qualified inquiries'), o.inquiry_to_reservation.rate === null ? esc(o.inquiry_to_reservation.message) : velBadge(o.inquiry_to_reservation.reliability)) +
+      velTile('Reservation to payment', rateValue({ rate: r2p.rate, denominator: r2p.eligible, drill: r2p.drill }, 'Reservations'), r2p.rate === null ? esc(r2p.message) : velBadge(r2p.reliability)) +
+      velTile('Average time to reserve', o.time_to_reservation.average_days === null ? '<span class="muted">—</span>' : velNum(o.time_to_reservation.count, 'time', 'Converted inquiries', velDays(o.time_to_reservation.average_days)),
+        o.time_to_reservation.average_days === null ? esc(o.time_to_reservation.message) : velBadge(o.time_to_reservation.reliability)) +
+    '</div>';
+  }
+
+  function velBottleneck(d) {
+    var b = d.bottleneck;
+    var html = velExplain(d.explanations.bottleneck);
+    if (!b.found) return html;
+    var e = b.evidence;
+    var list = function (rows) { return rows.map(function (r) { return esc(r.label) + ' (' + r.count + ')'; }).join(', '); };
+    var group = function (rows, nameOf) {
+      return rows.map(function (r) { return esc(nameOf(r)) + ' ' + velPct(r.rate) + ' (' + r.numerator + ' of ' + r.denominator + ')'; }).join(' · ');
+    };
+    html += '<ul class="vel-facts">' +
+      '<li>' + velNum(e.stalled, b.drill_stalled, 'Stopped before ' + b.to_label) + ' stopped here: ' + e.marked_lost + ' marked lost, ' + e.still_open + ' still open.</li>' +
+      (e.objections.length ? '<li>Objections recorded: ' + list(e.objections) + '.</li>' : '<li>No objections were recorded for them.</li>') +
+      (e.loss_reasons.length ? '<li>Why those lost were lost: ' + list(e.loss_reasons) + '.</li>' : '') +
+      (e.median_days_between === null ? '' : '<li>Those who went on took a median of ' + velDays(e.median_days_between) + ' between the two stages.</li>') +
+      (e.follow_up.rate === null ? '' : '<li>An activity was logged within ' + e.follow_up.within_days + ' days for ' + velPct(e.follow_up.rate) + ' of those who stopped (approximate: activities are logged per buyer).</li>') +
+      (e.by_project.length ? '<li>By project: ' + group(e.by_project, function (r) { return r.label; }) + '.</li>' : '') +
+      (e.by_agent && e.by_agent.length ? '<li>By agent, as currently assigned: ' + group(e.by_agent, function (r) { return r.name; }) + '.</li>' : '') +
+      '</ul>';
+    return html;
+  }
+
+  function velFunnel(d) {
+    var top = d.funnel.stages.length ? d.funnel.stages[0].count : 0;
+    var byTo = {};
+    d.funnel.conversions.forEach(function (c) { byTo[c.to_key] = c; });
+    var rows = velTable(['Stage', 'Inquiries', 'From the stage before', 'Dropped'], d.funnel.stages, function (s) {
+      var c = byTo[s.key];
+      var width = top ? Math.round((s.count / top) * 100) : 0;
+      var name = s.key === 'initial_payment' ? s.label + ' (practical sale)' : s.label;
+      var bottleneck = d.bottleneck.found && d.bottleneck.to_key === s.key;
+      return '<tr><td class="cell-primary">' + esc(name) + (bottleneck ? ' <span class="badge stress-elevated">Potential bottleneck</span>' : '') +
+          '<div class="vel-bar"><span style="width:' + width + '%"></span></div></td>' +
+        velCell('Inquiries', velNum(s.count, s.drill, name)) +
+        velCell('From the stage before', c ? (c.rate === null ? '<span class="muted">Insufficient data</span>' : velPct(c.rate) + ' ' + velBadge(c.reliability)) : '—') +
+        velCell('Dropped', c ? String(c.dropped) + (c.rate === null ? '' : ' (' + velPct(1 - c.rate) + ')') : '—') + '</tr>';
+    });
+    var implicit = d.funnel.implicit_qualified_passes;
+    return rows + '<p class="page-sub vel-note">Each stage counts an inquiry that reached it or went beyond. Counted per inquiry, not per person.' +
+      (implicit ? ' ' + implicit + ' reached a reservation with no "qualified" entry and are counted as qualified.' : '') + '</p>';
+  }
+
+  function velComparison(d) {
+    var c = d.comparison;
+    var keys = c.current.stages.map(function (s) { return s.key; });
+    var find = function (side, key) { return side.stages.find(function (s) { return s.key === key; }); };
+    var rateOf = function (side, key) {
+      var x = side.conversions.find(function (y) { return y.to_key === key; });
+      return x ? (x.rate === null ? '' : ' · ' + velPct(x.rate)) : '';
+    };
+    var html = '<p class="page-sub vel-note">Each inquiry is measured for the same ' + c.window_days + ' days from its first contact, so the periods are comparable. ' +
+      (c.current.not_yet_mature ? c.current.not_yet_mature + velCounted(c.current.not_yet_mature, ' newer inquiry is', ' newer inquiries are') + ' not included yet.' : '') + '</p>' +
+      velTable(['Stage', 'This period', 'Previous period'], keys, function (key) {
+        var cur = find(c.current, key), prev = find(c.previous, key);
+        return '<tr><td class="cell-primary">' + esc(cur.label) + '</td>' +
+          velCell(fmtDate(c.current.from) + ' to ' + fmtDate(c.current.to), cur.count + rateOf(c.current, key)) +
+          velCell(fmtDate(c.previous.from) + ' to ' + fmtDate(c.previous.to), prev.count + rateOf(c.previous, key)) + '</tr>';
+      });
+    var month = function (m) { return new Date(m + 'T00:00:00Z').toLocaleDateString('en-GB', { month: 'short', year: 'numeric', timeZone: 'UTC' }); };
+    html += '<h3 class="vel-h">By month</h3>' + velTable(['Month', 'Inquiries', 'Reserved', 'Paid', 'Basis'], d.history, function (h) {
+      if (h.status === 'maturing') {
+        return '<tr><td class="cell-primary">' + esc(month(h.month)) + '</td><td colspan="4" class="muted">Still maturing: comparable from ' + esc(fmtDate(h.comparable_from)) + '</td></tr>';
+      }
+      var n = function (key) { var s = h.funnel.find(function (x) { return x.key === key; }); return s ? s.count : 0; };
+      return '<tr><td class="cell-primary">' + esc(month(h.month)) + '</td>' +
+        velCell('Inquiries', String(h.inquiries)) + velCell('Reserved', String(n('reservation'))) + velCell('Paid', String(n('initial_payment'))) +
+        velCell('Basis', h.source === 'snapshot' ? 'As recorded ' + esc(fmtDate(h.recorded_on)) : 'From records today') + '</tr>';
+    });
+    return html;
+  }
+
+  function velPayments(d) {
+    var r = d.overview.reservation_to_payment;
+    var rows = [{ label: 'All reservations', key: 'all', block: r }].concat(r.by_sale_type.map(function (t) { return { label: t.label, key: t.key, block: t }; }));
+    return velExplain(d.explanations.reservation_to_payment) +
+      velTable(['Reservations', 'Eligible', 'Paid', 'Pending', 'Cancelled', 'Paid rate'], rows, function (row) {
+        var b = row.block;
+        return '<tr><td class="cell-primary">' + esc(row.label) + '</td>' +
+          velCell('Eligible', velNum(b.eligible, b.drill, row.label)) +
+          velCell('Paid', velNum(b.paid, b.drill_paid, row.label + ': paid')) +
+          velCell('Pending', velNum(b.pending, b.drill_pending, row.label + ': pending')) +
+          velCell('Cancelled', velNum(b.cancelled, b.drill_cancelled, row.label + ': cancelled')) +
+          velCell('Paid rate', b.rate === null ? '<span class="muted">Insufficient data</span>' : velPct(b.rate) + ' ' + velBadge(b.reliability)) + '</tr>';
+      }) + '<p class="page-sub vel-note">Reservations made from inquiries in this period. Reservation expiry is not tracked.</p>';
+  }
+
+  function velTime(d) {
+    var t = d.time_to_reservation;
+    var split = function (title, rows) {
+      if (!rows) return '';
+      return '<h3 class="vel-h">' + esc(title) + '</h3>' + velTable(['Group', 'Converted', 'Average', 'Median'], rows, function (r) {
+        return '<tr><td class="cell-primary">' + esc(r.label) + '</td>' +
+          velCell('Converted', velNum(r.count, r.drill, title + ': ' + r.label)) +
+          velCell('Average', r.average_days === null ? '<span class="muted">Too few</span>' : velDays(r.average_days)) +
+          velCell('Median', r.median_days === null ? '<span class="muted">Too few</span>' : velDays(r.median_days)) + '</tr>';
+      });
+    };
+    return velExplain(d.explanations.time_to_reservation) +
+      split('By lead source', t.by_source) + split('By project', t.by_project) + split('By property type', t.by_property_type) +
+      split('By price band', t.by_price_band) + (t.by_agent ? split('By agent (as currently assigned)', t.by_agent) : '');
+  }
+
+  function velInventory(d) {
+    var inv = d.inventory;
+    var abs = inv.absorption;
+    var age = inv.ageing;
+    var absRow = function (w, label) {
+      if (!w.available_history) {
+        return '<tr><td class="cell-primary">' + esc(label) + '</td><td colspan="4" class="muted">' + esc(w.message) + '</td></tr>';
+      }
+      return '<tr><td class="cell-primary">' + esc(label) + (w.partial ? ' <span class="muted">(so far)</span>' : '') + '</td>' +
+        velCell('Available at start', velNum(w.eligible, w.drill, label + ': available at start')) +
+        velCell('Initial payment', velNum(w.practical, w.drill_practical, label + ': initial payment') + (w.practical_rate === null ? '' : ' · ' + velPct(w.practical_rate))) +
+        velCell('Marked sold', velNum(w.sold, w.drill_sold, label + ': sold') + (w.rate === null ? '' : ' · ' + velPct(w.rate))) +
+        velCell('Reliability', velBadge(w.reliability)) + '</tr>';
+    };
+    var ageRows = function (title, rows) {
+      return '<h3 class="vel-h">' + esc(title) + '</h3>' + velTable(['Group', 'Available', 'Median days', 'Start unknown'], rows, function (r) {
+        return '<tr><td class="cell-primary">' + esc(r.label) + '</td>' +
+          velCell('Available', velNum(r.available, r.drill, title + ': ' + r.label)) +
+          velCell('Median days', r.median_days === null ? '<span class="muted">Insufficient history</span>' : String(r.median_days)) +
+          velCell('Start unknown', String(r.unknown)) + '</tr>';
+      }, 'No units are available.');
+    };
+    return '<div class="grid cols-3 vel-tiles">' +
+        velTile('Units', esc(inv.units)) +
+        velTile('Available now', velNum(inv.available.value, inv.available.drill, 'Available units')) +
+        velTile('Marked sold', velNum(inv.sold.value, inv.sold.drill, 'Sold units'), 'all time') +
+      '</div>' +
+      '<h3 class="vel-h">Absorption</h3>' + velExplain(d.explanations.absorption) +
+      velTable(['Period', 'Available at start', 'Initial payment', 'Marked sold', 'Reliability'],
+        [{ w: abs.period, label: 'Selected period' }].concat(abs.months.map(function (m) { return { w: m, label: m.month.slice(0, 7) }; })),
+        function (row) { return absRow(row.w, row.label); }) +
+      '<p class="page-sub vel-note">Of the units available at the start of each window. "Initial payment" is the practical sale and comes first; "Marked sold" is shown second and counts only sales staff have marked completed.</p>' +
+      '<h3 class="vel-h">How long available units have been waiting</h3>' + velExplain(d.explanations.ageing) +
+      '<div class="vel-chips">' + age.buckets.map(function (b) { return '<span class="vel-chip">' + esc(b.label) + ': ' + velNum(b.units, b.drill, 'Available ' + b.label) + '</span>'; }).join('') +
+        '<span class="vel-chip">Start unknown: ' + esc(age.unknown) + '</span></div>' +
+      ageRows('By project', age.by_project) + ageRows('By property type', age.by_property_type) + ageRows('By price band', age.by_price_band) +
+      ageRows('By bedrooms', age.by_bedrooms) + ageRows('By size', age.by_size_band);
+  }
+
+  function velTypes(d) {
+    var block = function (title, rows) {
+      return '<h3 class="vel-h">' + esc(title) + '</h3>' + velTable(['Type', 'Asked for', 'Reserved', 'Conversion of those who asked'], rows, function (r) {
+        return '<tr><td class="cell-primary">' + esc(r.label) + '</td>' +
+          velCell('Asked for', velNum(r.inquiries, r.drill_inquiries, r.label + ': inquiries')) +
+          velCell('Reserved', velNum(r.reservations, r.drill_reservations, r.label + ': reservations')) +
+          velCell('Conversion', velRate(r.conversion, r.label)) + '</tr>';
+      });
+    };
+    return block('By unit type', d.property_types.by_unit_type) + block('By bedrooms', d.property_types.by_bedrooms) +
+      '<p class="page-sub vel-note">"Asked for" is what the inquiry recorded; "Reserved" is the type of the unit reserved. Off-plan and outright are under Reservation to payment. Rentals are left out.</p>';
+  }
+
+  function velBands(d) {
+    var p = d.price_bands;
+    if (!p.available) {
+      var c = p.budget_coverage;
+      return '<p class="muted">' + esc(p.message) + '</p><p class="page-sub">Budget coverage: ' + esc(c.with_budget) + ' of ' + esc(c.inquiries) + ' inquiries' + (c.share === null ? '' : ' (' + velPct(c.share) + ')') +
+        '. Conversion needs at least ' + esc(c.minimum_with_budget) + ' with a budget, and ' + velPct(c.minimum_share) + ' coverage.</p>';
+    }
+    var t = p.thresholds;
+    var range = { low: 'up to ' + naira(t.low_max), mid: 'above ' + naira(t.low_max) + ' to ' + naira(t.mid_max), high: 'above ' + naira(t.mid_max) };
+    return velExplain(d.explanations.price_bands) +
+      velTable(['Band', 'Units', 'Available', 'Reservations', 'Conversion'], p.bands, function (b) {
+        return '<tr><td class="cell-primary">' + esc(b.label) + '<div class="page-sub">' + esc(range[b.key]) + '</div></td>' +
+          velCell('Units', velNum(b.units, b.drill_units, b.label + ': units')) +
+          velCell('Available', velNum(b.available, b.drill_available, b.label + ': available')) +
+          velCell('Reservations', velNum(b.reservations, b.drill_reservations, b.label + ': reservations')) +
+          velCell('Conversion', b.conversion ? velRate(b.conversion, b.label) : '<span class="muted">Not shown (' + velNum(b.inquiries_with_budget, b.drill_inquiries, b.label + ': inquiries') + ' with a budget here)</span>') + '</tr>';
+      });
+  }
+
+  function velProjects(d) {
+    return velTable(['Project', 'Inquiries', 'Conversion', 'Absorption', 'Reading'], d.projects, function (p) {
+      var a = p.absorption;
+      var label = p.classification ? d.classification_labels[p.classification] : p.classification_message;
+      return '<tr><td class="cell-primary">' + esc(p.name) + '<div class="page-sub">' + p.available + ' of ' + p.units + ' units available</div></td>' +
+        velCell('Inquiries', velNum(p.inquiries, p.drill_inquiries, p.name + ': inquiries')) +
+        velCell('Conversion', velRate(p.conversion, p.name)) +
+        velCell('Absorption', a.available_history && a.rate !== null ? velPct(a.practical_rate) + ' initial payment · ' + velPct(a.rate) + ' marked sold' : '<span class="muted">' + esc(a.message || '—') + '</span>') +
+        velCell('Reading', p.classification ? '<strong>' + esc(label) + '</strong>' : '<span class="muted">' + esc(label) + '</span>') + '</tr>';
+    }, 'No projects yet.');
+  }
+
+  function velAgents(d) {
+    var a = d.agents;
+    var mix = function (m) {
+      var top = function (list) { return list.slice(0, 2).map(function (x) { return esc(x.label) + ' ' + x.count; }).join(', '); };
+      return '<div class="page-sub">Sources: ' + top(m.sources) + '</div><div class="page-sub">Projects: ' + top(m.projects) + '</div>' +
+        '<div class="page-sub">Budget recorded: ' + m.with_budget + ' of ' + m.inquiries + '</div>';
+    };
+    return velExplain(d.explanations.agents) +
+      '<div class="vel-agents">' + velTable(['Agent and lead mix', 'Assigned', 'Qualified', 'Inspections', 'Reserved', 'Paid', 'Completed', 'Conversion', 'Time', 'Follow-up'], a.rows, function (r) {
+        return '<tr><td class="cell-primary vel-agent">' + (a.ranked && r.rank ? '<span class="muted">' + r.rank + '.</span> ' : '') + esc(r.name) + mix(r.lead_mix) + '</td>' +
+          velCell('Assigned', velNum(r.assigned.value, r.assigned.drill, r.name + ': assigned')) +
+          velCell('Qualified', velNum(r.qualified.value, r.qualified.drill, r.name + ': qualified')) +
+          velCell('Inspections', velNum(r.inspections.value, r.inspections.drill, r.name + ': inspections')) +
+          velCell('Reserved', velNum(r.reservations.value, r.reservations.drill, r.name + ': reserved')) +
+          velCell('Paid', velNum(r.paid_reservations.value, r.paid_reservations.drill, r.name + ': paid')) +
+          velCell('Completed', velNum(r.completed.value, r.completed.drill, r.name + ': completed')) +
+          velCell('Conversion (30+ days old)', r.mature_conversion.rate === null
+            ? '<span class="muted">Too few (' + velNum(r.mature_conversion.denominator, r.mature_conversion.drill, r.name + ': mature inquiries') + ')</span>'
+            : velPct(r.mature_conversion.rate) + ' (' + velNum(r.mature_conversion.denominator, r.mature_conversion.drill, r.name + ': mature inquiries') + ') ' + velBadge(r.mature_conversion.reliability)) +
+          velCell('Time', r.time.average_days === null ? '<span class="muted">Too few</span>' : velDays(r.time.average_days)) +
+          velCell('Follow-up (approx.)', r.follow_up.rate === null ? '<span class="muted">Too few</span>' : velPct(r.follow_up.rate)) + '</tr>';
+      }) + '</div><p class="page-sub vel-note">Attribution is as currently assigned. Compare the lead mix before comparing people. Conversion here is reservations out of all assigned inquiries old enough to compare; the headline figure divides by qualified inquiries only, so the two differ.</p>';
+  }
+
+  function velRecommendations(d) {
+    var rec = d.recommendations;
+    if (!rec) return '';
+    var html = '';
+    if (!rec.available) html = '<p class="muted">' + esc(rec.message) + '</p>';
+    else if (!rec.items.length) html = R.emptyState('No recommendations yet', 'Use "Assess now". Recommendations are raised only where there is enough evidence.');
+    else {
+      var STATUS = { open: 'Open', accepted: 'Accepted', dismissed: 'Dismissed', deferred: 'Deferred' };
+      html = rec.items.map(function (i) {
+        var open = i.status === 'open' || i.status === 'deferred';
+        return '<div class="vel-rec"><p class="vel-detected">' + esc(i.title) + ' <span class="badge ' + (i.status === 'accepted' ? 'approved' : i.status === 'open' ? 'open' : 'dismissed') + '">' + STATUS[i.status] + '</span></p>' +
+          '<p class="page-sub">' + esc(i.detail) + '</p>' +
+          '<p class="page-sub">Period: ' + esc(fmtDate(i.period.from)) + ' to ' + esc(fmtDate(i.period.to)) + ' · raised ' + esc(fmtDate(i.raised_on)) + ' · ' + velBadge(i.reliability) + '</p>' +
+          (i.decision ? '<p class="page-sub">' + esc(STATUS[i.status]) + ' by ' + esc(i.decision.decided_by) + ' on ' + esc(fmtDate(i.decision.decided_at)) + ': ' + esc(i.decision.reason) + '</p>' : '') +
+          '<div class="vel-actions">' + (open ? ['accepted', 'dismissed', 'deferred'] : ['deferred']).map(function (x) {
+            var label = open ? { accepted: 'Accept', dismissed: 'Dismiss', deferred: 'Defer' }[x] : 'Reopen for later';
+            return '<button type="button" class="btn-quiet" data-decide="' + esc(i.id) + '" data-decision="' + x + '">' + label + '</button>';
+          }).join('') + '</div></div>';
+      }).join('');
+    }
+    return velSection('Recommendations', html);
+  }
+
+  function velAttribution(d) {
+    var a = d.attribution;
+    var gone = a.deleted_buyer_inquiries_excluded;
+    return '<p>' + velNum(a.attributed, a.drill_attributed, 'Reservations linked to an inquiry') +
+      velCounted(a.attributed, ' reservation made in this period is', ' reservations made in this period are') + ' linked to an inquiry; ' +
+      velNum(a.unattributed, a.drill_unattributed, 'Reservations with no inquiry') + velCounted(a.unattributed, ' is', ' are') + ' not. ' +
+      velNum(a.imported_or_unknown_excluded, a.drill_excluded, 'Imported or older reservations') +
+      velCounted(a.imported_or_unknown_excluded, ' imported or older reservation is', ' imported or older reservations are') + ' left out.' +
+      (gone ? ' ' + gone + velCounted(gone, ' inquiry of a deleted buyer is', ' inquiries of deleted buyers are') + ' left out.' : '') + '</p>' +
+      '<h3 class="vel-h">Why these figures can differ from the dashboard</h3>' +
+      '<ul class="vel-facts">' + d.dashboard_differences.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ul>';
+  }
+
+  async function velDrillModal(period, key, title) {
+    var r = await api('/sales-velocity/drilldown?from=' + period.from + '&to=' + period.to + '&key=' + encodeURIComponent(key));
+    var body;
+    if (r.inquiries) {
+      body = velTable(['Person', 'Stage', 'Source', 'Project', 'First contact', 'Agent'].filter(function (c) { return c !== 'Agent' || (r.inquiries[0] && r.inquiries[0].agent !== undefined); }), r.inquiries, function (i) {
+        return '<tr><td class="cell-primary">' + esc(i.name) + '</td>' +
+          velCell('Stage', esc(i.stage) + (i.lost ? ' (lost)' : '')) + velCell('Source', esc(i.source || '—')) +
+          velCell('Project', esc(i.project || 'Not decided')) + velCell('First contact', esc(fmtDate(i.started_on))) +
+          (i.agent !== undefined ? velCell('Agent', esc(i.agent)) : '') + '</tr>';
+      });
+    } else if (r.reservations) {
+      body = velTable(['Buyer', 'Unit', 'Status', 'Sale', 'Initial payment', 'Made'], r.reservations, function (x) {
+        return '<tr><td class="cell-primary">' + esc(x.name) + '</td>' +
+          velCell('Unit', esc([x.unit_number, x.project].filter(Boolean).join(' · ') || '—')) + velCell('Status', esc(humanCode(x.status))) +
+          velCell('Sale', esc(humanCode(x.sale_type)) + (x.origin === 'app' ? '' : ' (imported or older)')) +
+          velCell('Initial payment', x.initial_payment ? 'Made' : 'Not yet') + velCell('Made', esc(fmtDate(x.made_on))) + '</tr>';
+      });
+    } else {
+      body = velTable(['Unit', 'Project', 'Type', 'Price', 'Status', 'Days available'], r.units, function (u) {
+        return '<tr><td class="cell-primary">' + esc(u.unit_number) + '</td>' +
+          velCell('Project', esc(u.project || '—')) + velCell('Type', esc(u.unit_type || '—')) +
+          velCell('Price', u.list_price === null ? '—' : naira(u.list_price)) + velCell('Status', esc(humanCode(u.status))) +
+          velCell('Days available', u.status !== 'available' ? '—' : (u.days_available === null ? 'Unknown' : String(u.days_available))) + '</tr>';
+      });
+    }
+    R.modal({
+      title: title || 'Records',
+      wide: true,
+      cancelLabel: 'Close',
+      body: '<p class="page-sub mb-2">' + r.total + ' record(s), ' + esc(period.from) + ' to ' + esc(period.to) +
+        (r.total > r.limit ? '. Showing the first ' + r.limit + '.' : '') + '</p>' + body,
+    });
+  }
+
+  function velDecisionModal(reasons, id, decision) {
+    var verb = { accepted: 'Accept', dismissed: 'Dismiss', deferred: 'Defer' }[decision];
+    R.modal({
+      title: verb + ' recommendation',
+      body: '<div class="field"><label for="vel-reason">Reason</label><select class="select" id="vel-reason" name="reason" required>' +
+        '<option value="">Choose…</option>' + options(reasons[decision], 'value', 'label') + '</select></div>',
+      submitLabel: verb,
+      onSubmit: async function (form, close) {
+        var v = R.values(form);
+        if (!v.reason) throw new Error('Choose a reason.');
+        await api.post('/sales-velocity/recommendations/' + encodeURIComponent(id) + '/decision', { decision: decision, reason: v.reason });
+        close();
+        toast('Recorded.', 'ok');
+        R.reload();
+      },
+    });
+  }
+
+  R.screens.velocity = {
+    render: async function (view, params, query) {
+      var intro = 'How efficiently demand is turning into sales.';
+      if (!R.can('salesVelocity.read')) {
+        view.innerHTML = head('Sales Velocity', intro) +
+          card(null, R.emptyState('Sales figures are not part of your role', 'Ask the workspace owner if you need them.'));
+        return;
+      }
+      var q = [];
+      if (query.from) q.push('from=' + encodeURIComponent(query.from));
+      if (query.to) q.push('to=' + encodeURIComponent(query.to));
+      var d;
+      try {
+        d = await api('/sales-velocity/overview' + (q.length ? '?' + q.join('&') : ''));
+      } catch (err) {
+        if (err && err.status === 400 && q.length) { location.hash = '#/velocity'; return; }
+        throw err;
+      }
+      var period = { from: d.period.from, to: d.period.to };
+      var canAssess = d.viewer.can_assess;
+
+      view.innerHTML =
+        head('Sales Velocity', intro, canAssess ? '<button class="btn primary" type="button" id="btn-velocity-assess">Assess now</button>' : '') +
+        '<div class="filter-row" role="group" aria-label="Period">' +
+          VEL_PRESETS.map(function (p) {
+            var on = !query.from && p[0] === 90 ? true : d.period.days === p[0];
+            return '<button type="button" class="pill' + (on ? ' is-on' : '') + '" data-preset="' + p[0] + '">' + p[1] + '</button>';
+          }).join('') +
+          '<label class="vel-date">From <input class="input" type="date" id="vel-from" value="' + esc(period.from) + '" max="' + esc(d.today) + '"></label>' +
+          '<label class="vel-date">To <input class="input" type="date" id="vel-to" value="' + esc(period.to) + '" max="' + esc(d.today) + '"></label>' +
+        '</div>' +
+        '<p class="page-sub mb-2">Inquiries first made between ' + esc(fmtDate(period.from)) + ' and ' + esc(fmtDate(period.to)) + '.' +
+          (d.viewer.own_records ? ' The funnel shows your own inquiries; inventory is the whole workspace.' : '') + ' Every underlined number opens its records.</p>' +
+        velMaturity(d) +
+        velOverview(d) +
+        velSection('Summary',
+          '<p>' + esc(d.narrative) + '</p>' +
+          '<div id="vel-ai"></div>' +
+          (d.viewer.can_configure && !d.viewer.own_records
+            ? '<label class="check vel-ai-toggle"><input type="checkbox" id="vel-ai-on"' + (d.ai.enabled ? ' checked' : '') + '>' +
+              '<span>Also word this summary with AI. Only totals are sent: no names, phones, emails or typed text.</span></label>'
+            : '')) +
+        velSection('Potential bottleneck', velBottleneck(d)) +
+        velSection('Funnel', velFunnel(d), { flush: false }) +
+        velSection('Compared with before', velComparison(d)) +
+        velSection('Reservation to payment', velPayments(d)) +
+        velSection('Time to reservation', velTime(d)) +
+        velSection('Inventory', velInventory(d)) +
+        velSection('Projects', velProjects(d)) +
+        velSection('Property types', velTypes(d)) +
+        velSection('Price bands', velBands(d)) +
+        (d.agents ? velSection('Agents', velAgents(d)) : '') +
+        velRecommendations(d) +
+        velSection('What is counted', velAttribution(d));
+
+      var go = function (from, to) { location.hash = '#/velocity?from=' + from + '&to=' + to; };
+      R.onClick(view, '[data-preset]', function (b) {
+        var days = Number(b.dataset.preset);
+        var from = new Date(Date.parse(d.today + 'T00:00:00Z') - (days - 1) * 86400000).toISOString().slice(0, 10);
+        go(from, d.today);
+      });
+      ['vel-from', 'vel-to'].forEach(function (id) {
+        var input = R.el(id);
+        if (input) input.addEventListener('change', function () {
+          var from = R.el('vel-from').value, to = R.el('vel-to').value;
+          if (from && to && from <= to) go(from, to);
+        });
+      });
+      R.onClick(view, '[data-drill]', function (b) { return velDrillModal(period, b.dataset.drill, b.dataset.title); });
+      R.onClick(view, '[data-decide]', function (b) { velDecisionModal(d.recommendations.reasons, b.dataset.decide, b.dataset.decision); });
+      R.onClick(view, '#btn-velocity-assess', async function () {
+        var result = await api.post('/sales-velocity/assess', {});
+        toast(result.recommendations_raised
+          ? result.recommendations_raised + ' new recommendation(s).'
+          : 'Assessed. Nothing new to recommend.', 'ok');
+        R.reload();
+      });
+      var toggle = R.el('vel-ai-on');
+      if (toggle) toggle.addEventListener('change', async function () {
+        try {
+          await api.put('/sales-velocity/settings', { ai_narration: toggle.checked });
+          R.reload();
+        } catch (err) { toggle.checked = !toggle.checked; toast(err.message, 'err'); }
+      });
+      // The AI wording arrives after the page: the rule-based summary above is complete without it,
+      // and a failure shows nothing extra.
+      if (d.ai.enabled) {
+        api('/sales-velocity/narration').then(function (n) {
+          var box = R.el('vel-ai');
+          if (box && n && n.source === 'ai' && n.text) {
+            box.innerHTML = '<p class="vel-ai-text">' + esc(n.text) + '</p><p class="page-sub">Worded by AI from totals for ' +
+              esc(n.period.from) + ' to ' + esc(n.period.to) + '. Check it against the figures.</p>';
+          }
+        }).catch(function () {});
+      }
+    },
+  };
 })();

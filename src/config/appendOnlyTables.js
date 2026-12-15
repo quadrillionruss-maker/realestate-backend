@@ -52,12 +52,29 @@ const APPEND_ONLY_BY_MIGRATION = {
     're_reconciliation_items',
     're_admin_actions',
   ],
+  // The sales funnel (Sales Velocity Intelligence, batch A): an inquiry and the stage
+  // history that says when it moved. A void is an UPDATE, so UPDATE stays; nothing is
+  // ever removed by the application (the erasure and wipe functions are SECURITY DEFINER).
+  '113_sales_funnel_foundation.sql': [
+    're_inquiries',
+    're_inquiry_stage_events',
+  ],
 };
 
 const APPEND_ONLY_TABLES = Object.values(APPEND_ONLY_BY_MIGRATION).flat();
 
 const IMMUTABLE_TABLES = [
   're_payment_stress_snapshots',
+  // Facts written by a database trigger (migrations/113): when a unit or a reservation
+  // changed status, was soft-deleted or restored. Nobody corrects one, so no UPDATE.
+  're_unit_status_events',
+  're_reservation_status_events',
+  // Sales Velocity (migrations/117): a snapshot as it stood, a recommendation as it was
+  // raised, a person's decision on it, an AI rewording. A changed decision is a new row.
+  're_velocity_snapshots',
+  're_velocity_recommendations',
+  're_velocity_decisions',
+  're_velocity_narrations',
 ];
 
 // UPDATE is deliberately NOT refused on any APPEND_ONLY table. It is held by

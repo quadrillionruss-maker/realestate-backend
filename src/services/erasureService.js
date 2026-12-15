@@ -131,6 +131,41 @@ async function requestErasure(customer) {
   }
 }
 
+// A buyer or prospect asked by phone, in person or on WhatsApp: staff open the same
+// request the portal opens. It only OPENS it — the owner alone approves, previews and
+// carries it out (erasure.review). Whoever may see the person (the route has checked)
+// may ask; nobody but the owner decides. The audit entry names the person by id only.
+async function requestErasureByStaff(req, customer) {
+  if (customer.anonymised_at || customer.erasure_partial_at) {
+    throw httpError(409, 'This person\'s data has already been erased as far as the law allows.');
+  }
+  const status = await statusForBuyer({ ...customer, organization_id: req.orgId });
+  if (status.state === 'pending' || status.state === 'approved') {
+    throw httpError(409, 'An erasure request for this person is already in progress.', { state: status.state });
+  }
+  try {
+    const row = await approvals.openRequest(req.orgId, {
+      requestType: 'erasure',
+      entityType: 're_customers',
+      entityId: customer.id,
+      requestedBy: req.userId || null,
+      payload: { origin: 'staff' },
+    });
+    await audit(req, {
+      action: 'erasure.requested',
+      entityType: 're_customers',
+      entityId: customer.id,
+      summary: `Erasure of buyer #${shortId(customer.id)}'s personal data requested by staff on their behalf`,
+      metadata: { request_id: row.id, origin: 'staff' },
+    });
+    return { state: 'pending', requested_at: row.requested_at };
+  } catch (err) {
+    if (err.code === '23505') throw httpError(409, 'An erasure request for this person is already in progress.', { state: 'pending' });
+    if (isMissingMigration(err)) throw httpError(503, MIGRATION_HINT);
+    throw err;
+  }
+}
+
 // ── Step 2: the owner decides ──────────────────────────────────────────────
 
 async function getErasureRequest(orgId, requestId) {
@@ -214,7 +249,7 @@ async function computePreview(orgId, customerId) {
 async function queue(orgId) {
   const { data, error } = await supabaseRaw
     .from('re_approval_requests')
-    .select('id, status, requested_at, decision_reason, executed_at, entity_id')
+    .select('id, status, requested_at, decision_reason, executed_at, entity_id, payload')
     .eq('organization_id', orgId)
     .eq('request_type', 'erasure')
     .or('status.eq.pending,and(status.eq.approved,executed_at.is.null)')
@@ -236,6 +271,9 @@ async function queue(orgId) {
     status: r.status,
     requested_at: r.requested_at,
     decision_reason: r.decision_reason,
+    // Who asked: the buyer from the portal (no payload), staff on their behalf, or the
+    // retention review of a long-quiet prospect. A label, never the person's data.
+    origin: r.payload?.origin || 'buyer',
     buyer: { id: r.entity_id, full_name: names.get(r.entity_id) || null, reference: `buyer #${shortId(r.entity_id)}` },
   }));
 }
@@ -335,6 +373,8 @@ async function execute(req, requestId) {
     retention_until: retentionUntilDate,
     scrubbed: outcome.scrubbed || {},
     deleted: outcome.deleted || null,
+    // Rows kept without the person (migrations/116): sales inquiries.
+    anonymised: outcome.anonymised || null,
     storage_removed: storage.removed,
     storage_failed: storage.failed.length,
   };
@@ -346,7 +386,7 @@ async function execute(req, requestId) {
     entityType: 're_customers',
     entityId: customerId,
     summary: mode === 'hard_delete'
-      ? `Buyer #${shortId(customerId)} permanently deleted at their request`
+      ? `Buyer #${shortId(customerId)} permanently deleted${row.payload?.origin === 'prospect_retention' ? ' after a retention review' : ' at their request'}`
       : `Buyer #${shortId(customerId)} partially erased at their request; identity retained until ${retentionUntilDate}`,
     metadata: { request_id: row.id, ...result },
   });
@@ -416,6 +456,7 @@ async function anonymiseDue({ batch = ANONYMISE_BATCH } = {}) {
 module.exports = {
   statusForBuyer,
   requestErasure,
+  requestErasureByStaff,
   decide,
   queue,
   previewFor,

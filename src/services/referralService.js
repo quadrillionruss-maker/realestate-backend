@@ -217,6 +217,7 @@ async function notifyReferrer(orgId, { referrer, referred, rewardType, amount, a
       template: 'referral_completed',
       relatedType: 're_customers',
       relatedId: referrer.id,
+      initiator: 'automated', customerId: referrer.id,
     });
   }
 }

@@ -353,6 +353,7 @@ async function notifyBuyer(orgId, customer, { heading, message }) {
       template: 'hardship_review',
       relatedType: 're_customers',
       relatedId: customer.id,
+      initiator: 'automated', customerId: customer.id,
     });
   }
 }

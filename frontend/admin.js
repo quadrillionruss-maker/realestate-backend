@@ -1120,6 +1120,63 @@
       '</div>' + body + '</div>';
   }
 
+  // One row per scheduled job (adminService.health → cron_jobs): when it last
+  // ran and how it ended. A run whose workspaces partly failed must not read as
+  // clean, so the result comes from re_cron_runs.errors, not from "it finished".
+  var CRON_JOB_LABELS = {
+    daily_brief: 'Daily brief (07:00)',
+    evening_sweep: 'Post-cutoff sweep (18:05)',
+    scheduled_messages: 'Scheduled messages (hourly)',
+    scheduled_campaigns: 'Scheduled campaigns (hourly)'
+  };
+
+  function cronRunResult(run) {
+    if (!run) return { tone: 'off', label: 'Never run', lines: [] };
+    var lines = [];
+    var tone = 'good';
+    var label = 'OK';
+    var errors = Array.isArray(run.errors) ? run.errors : [];
+    errors.forEach(function (e) {
+      if (typeof e === 'string') {
+        tone = 'bad'; label = 'Failed'; lines.push(e);
+      } else if (e && e.type === 'enumeration_failed') {
+        tone = 'bad'; label = 'Failed'; lines.push('Could not list workspaces: ' + e.message);
+      } else if (e && e.type === 'workspaces') {
+        if (e.failed > 0) {
+          tone = 'bad'; label = e.failed + ' of ' + e.total + ' workspaces failed';
+          (e.failed_ids || []).slice(0, 10).forEach(function (id) {
+            lines.push(id + ' — ' + ((e.failed_steps && e.failed_steps[id]) || []).join(', '));
+          });
+          var more = (e.failed_ids || []).length - 10 + (e.failed_ids_omitted || 0);
+          if (more > 0) lines.push('…and ' + more + ' more');
+        } else if (tone === 'good') {
+          label = 'OK — ' + e.total + ' workspace' + (e.total === 1 ? '' : 's');
+        }
+      } else if (e && e.type === 'paystack_truncated') {
+        if (tone !== 'bad') { tone = 'warn'; label = 'Paystack list cut short'; }
+        lines.push('Paystack list cut short: read ' + e.read + (e.reported_total != null ? ' of ' + e.reported_total : '')
+          + ' transactions (' + e.period_start + ' to ' + e.period_end + '); unchecked payments get no \u201cnot found\u201d task.');
+      }
+    });
+    if (!run.finished_at && tone === 'good') { tone = 'warn'; label = 'Did not finish'; }
+    return { tone: tone, label: label, lines: lines };
+  }
+
+  function cronJobsCard(d) {
+    var jobs = d.cron_jobs || [];
+    if (!jobs.length) return '';
+    return '<div class="card"><div class="card-head"><h2>Scheduled jobs</h2></div>' +
+      '<div class="table-wrap"><table class="data"><thead><tr><th>Job</th><th>Last run</th><th>Result</th></tr></thead><tbody>' +
+      jobs.map(function (j) {
+        var r = cronRunResult(j.run);
+        return '<tr><td>' + esc(CRON_JOB_LABELS[j.job_name] || j.job_name) + '</td>' +
+          '<td>' + (j.run ? timeAgo(j.run.started_at) + '<div class="muted mono">' + esc(fmtDate(j.run.started_at)) + '</div>' : 'never') + '</td>' +
+          '<td><span class="badge ' + r.tone + '">' + esc(r.label) + '</span>' +
+          r.lines.map(function (line) { return '<div class="muted mono">' + esc(line) + '</div>'; }).join('') + '</td></tr>';
+      }).join('') +
+      '</tbody></table></div></div>';
+  }
+
   function paintHealth() {
     var d = healthCache;
     var migrations = d.migrations.slice();
@@ -1139,6 +1196,7 @@
         kpi('OpenAI calls this month', d.openai_calls_this_month) +
         kpi('Failed webhooks (7d)', d.failed_webhooks_7d) +
       '</div>' +
+      cronJobsCard(d) +
       '<div class="card"><div class="card-head"><h2>Migrations</h2>' +
         '<button class="btn sm" id="btn-migration-sort">' +
           (migrationSortUnappliedFirst ? 'Show alphabetical' : 'Show unapplied first') +

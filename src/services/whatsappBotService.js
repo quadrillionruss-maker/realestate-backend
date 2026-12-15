@@ -12,6 +12,9 @@
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const notify = require('./notificationService');
+const automation = require('./whatsappAutomationService');
+const consent = require('./whatsappConsentService');
+const phoneRules = require('../utils/phone');
 const { createSignedUrl } = require('./documentStorage');
 const { initInstallmentPayment } = require('./paystackService');
 // collectionsAgent never requires this file back, so there is no cycle to
@@ -136,24 +139,48 @@ async function resolveOrgByPhoneNumberId(phoneNumberId) {
   return data?.organization_id || null;
 }
 
-// Which buyer: re_customers.phone is free-text (however a rep typed it in),
-// so an exact string match on the incoming wa_id would miss most rows. A
-// LIKE on the last 10 digits narrows to a handful of candidates cheaply;
-// normalizeNigerianPhone on each confirms the real match, the same
-// normalization notificationService already applies before ever sending an
-// SMS/WhatsApp message to a stored number.
+// Which buyer: re_customers.phone is free text (however a rep typed it in:
+// "0803 123 4567", "+234 803…"), so it cannot be searched as text — a LIKE on
+// the last ten digits misses any number stored with a space in it, and the
+// buyer's message then never matches anyone. The match is on phone_e164, the
+// one normal form the database derives from `phone` (migrations/114), and the
+// reader (utils/phone.js) still confirms every candidate, the same reading the
+// send path applies before it ever messages a stored number.
+//
+// Buyers that predate the backfill (scripts/one-off/2026-12-phone-normalise-*)
+// have no phone_e164 yet; for exactly those rows the old text match still runs,
+// and so it does on a database that has not had migration 114 applied. Once the
+// backfill has been run the second step finds nothing, because no row is left
+// without a normal form.
 async function findCustomerByWhatsAppNumber(orgId, fromNumber) {
-  const normalizedFrom = notify.normalizeNigerianPhone(fromNumber);
-  if (!normalizedFrom || normalizedFrom.length < 10) return null;
-  const last10 = normalizedFrom.slice(-10);
+  // Meta's wa_id is always country code + number with no "+", so it is read as
+  // already international — never as a Nigerian number that lost its 0.
+  const normalizedFrom = phoneRules.toWhatsAppDigits(fromNumber, { trustedInternational: true });
+  if (!normalizedFrom) return null;
+  const columns = 'id, full_name, phone, email, whatsapp_opt_out';
+  const confirmed = (rows) => (rows || []).find((c) => phoneRules.toWhatsAppDigits(c.phone) === normalizedFrom) || null;
 
-  const { data: candidates } = await supabaseAdmin
+  const stored = await supabaseAdmin
     .from('re_customers')
-    .select('id, full_name, phone, email, whatsapp_opt_out')
+    .select(columns)
     .eq('organization_id', orgId)
-    .ilike('phone', `%${last10}`);
+    .eq('phone_e164', `+${normalizedFrom}`)
+    .limit(10);
+  if (!stored.error) {
+    const hit = confirmed(stored.data);
+    if (hit) return hit;
+  }
 
-  return (candidates || []).find((c) => notify.normalizeNigerianPhone(c.phone) === normalizedFrom) || null;
+  let legacy = supabaseAdmin
+    .from('re_customers')
+    .select(columns)
+    .eq('organization_id', orgId)
+    .ilike('phone', `%${normalizedFrom.slice(-10)}`)
+    .limit(50);
+  // Only the rows that have no normal form — unless the column is not there at all.
+  if (!stored.error) legacy = legacy.is('phone_e164', null);
+  const { data: candidates } = await legacy;
+  return confirmed(candidates);
 }
 
 // ── Buyer data (scoped to ACTIVE plans only — a quick chat answer, not the
@@ -354,7 +381,7 @@ async function handleInboundMessage({ phoneNumberId, from, text }) {
 
     const customer = await findCustomerByWhatsAppNumber(orgId, from);
     if (!customer) {
-      await notify.sendWhatsApp({ orgId, to: from, body: 'We could not find your account. Please contact your developer directly.' });
+      await notify.sendWhatsApp({ orgId, to: from, body: 'We could not find your account. Please contact your developer directly.', initiator: 'buyer_reply' });
       return;
     }
 
@@ -364,13 +391,15 @@ async function handleInboundMessage({ phoneNumberId, from, text }) {
     // EVERY future agent send. This one reply is the exception to "opted
     // out means no automated messages": confirming the opt-out itself.
     if (/^\s*(stop|unsubscribe)\s*$/i.test(text)) {
-      await supabaseAdmin.from('re_customers').update({ whatsapp_opt_out: true }).eq('id', customer.id);
-      await notify.sendWhatsApp({ orgId, to: from, body: "You've been unsubscribed from automated messages. Reply START to opt back in." });
+      await consent.recordBuyerReply(orgId, customer.id, 'stop');
+      // 'compliance': goes out even with automatic sending off (whatsappPolicy).
+      await notify.sendWhatsApp({ orgId, to: from, body: "You've been unsubscribed from automated messages. Reply START to opt back in.", initiator: 'compliance', customerId: customer.id });
       return;
     }
     if (/^\s*start\s*$/i.test(text) && customer.whatsapp_opt_out) {
-      await supabaseAdmin.from('re_customers').update({ whatsapp_opt_out: false }).eq('id', customer.id);
-      await notify.sendWhatsApp({ orgId, to: from, body: "You're subscribed to automated messages again." });
+      // The buyer's own message is the consent: recorded as granted, by them.
+      await consent.recordBuyerReply(orgId, customer.id, 'start');
+      await notify.sendWhatsApp({ orgId, to: from, body: "You're subscribed to automated messages again.", initiator: 'compliance', customerId: customer.id });
       return;
     }
 
@@ -379,6 +408,15 @@ async function handleInboundMessage({ phoneNumberId, from, text }) {
     // handlers below. An opted-out buyer gets NONE of it; STOP/START just
     // above are the only two commands this bot ever answers once opted out.
     if (customer.whatsapp_opt_out) return;
+
+    // With automatic sending off the bot does not answer (and so does not
+    // start a payment, classify, or open a Paystack transaction nobody will see
+    // the link for) — but a buyer who wrote in must not vanish: a person gets a
+    // task with their message and replies by hand.
+    if (!(await automation.automationEnabled(orgId))) {
+      await fileAgentRequestTask(orgId, customer, text);
+      return;
+    }
 
     // FEATURE — buyer sentiment analysis. Every genuine inbound message
     // past this point (not a bare STOP/START command) updates the buyer's
@@ -405,6 +443,7 @@ async function handleInboundMessage({ phoneNumberId, from, text }) {
       await notify.sendWhatsApp({
         orgId, to: from, body: collectionsResult.reply,
         template: 'whatsapp_bot_reply', relatedType: 're_customers', relatedId: customer.id,
+        initiator: 'buyer_reply', customerId: customer.id,
       });
       return;
     }
@@ -417,9 +456,10 @@ async function handleInboundMessage({ phoneNumberId, from, text }) {
         await notify.sendWhatsAppDocument({
           orgId, to: from, mediaUrl: result.document.url, filename: result.document.filename,
           caption: 'Your receipt', template: 'whatsapp_receipt', relatedType: 're_customers', relatedId: customer.id,
+          initiator: 'buyer_reply', customerId: customer.id,
         });
       } else {
-        await notify.sendWhatsApp({ orgId, to: from, body: result.text, template: 'whatsapp_bot_reply', relatedType: 're_customers', relatedId: customer.id });
+        await notify.sendWhatsApp({ orgId, to: from, body: result.text, template: 'whatsapp_bot_reply', relatedType: 're_customers', relatedId: customer.id, initiator: 'buyer_reply', customerId: customer.id });
       }
       return;
     }
@@ -435,6 +475,7 @@ async function handleInboundMessage({ phoneNumberId, from, text }) {
     await notify.sendWhatsApp({
       orgId, to: from, body: reply,
       template: 'whatsapp_bot_reply', relatedType: 're_customers', relatedId: customer.id,
+      initiator: 'buyer_reply', customerId: customer.id,
     });
   } catch (err) {
     console.error('[whatsapp-bot] could not process inbound message:', err.message);

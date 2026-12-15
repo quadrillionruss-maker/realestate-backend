@@ -224,7 +224,7 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
     const customerByPhone = new Map();
     const customerByEmail = new Map();
     for (const customer of existingCustomers || []) {
-      if (customer.phone) customerByPhone.set(digits(customer.phone), customer);
+      if (digits(customer.phone)) customerByPhone.set(digits(customer.phone), customer);
       if (customer.email) customerByEmail.set(customer.email.toLowerCase(), customer);
     }
 
@@ -275,7 +275,7 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
         outcome: 'buyer_only',
       };
 
-      const match = (entry.phone && customerByPhone.get(digits(entry.phone)))
+      const match = (digits(entry.phone) && customerByPhone.get(digits(entry.phone)))
         || (entry.email && customerByEmail.get(entry.email));
       if (match) {
         entry.existing_customer = match.id;
@@ -428,7 +428,7 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
           if (error) throw error;
           customerId = customer.id;
           result.customers_created += 1;
-          if (entry.phone) customerByPhone.set(digits(entry.phone), { id: customerId });
+          if (digits(entry.phone)) customerByPhone.set(digits(entry.phone), { id: customerId });
           // Mirrors the phone-based extension above — without it, a buyer
           // listed twice by email with no phone number created a second,
           // permanent customer row rather than being reused.
@@ -497,11 +497,21 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
           continue;
         }
 
-        const { data: reservation, error: resErr } = await supabaseAdmin
+        // created_via marks this row as history brought in, not a sale made in the app
+        // (migrations/113), so velocity figures can leave it out. Before 113 is applied
+        // the column does not exist: the same insert without it.
+        const insertReservation = (withMarker) => supabaseAdmin
           .from('re_reservations')
-          .insert({ organization_id: req.orgId, unit_id: unit.id, customer_id: customerId })
+          .insert({
+            organization_id: req.orgId, unit_id: unit.id, customer_id: customerId,
+            ...(withMarker ? { created_via: 'import' } : {}),
+          })
           .select('id')
           .single();
+        let { data: reservation, error: resErr } = await insertReservation(true);
+        if (resErr && (resErr.code === '42703' || resErr.code === 'PGRST204')) {
+          ({ data: reservation, error: resErr } = await insertReservation(false));
+        }
         if (resErr) {
           await supabaseAdmin.from('re_units').update({ status: 'available' })
             .eq('id', unit.id).eq('organization_id', req.orgId);
@@ -644,6 +654,13 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
   } catch (e) { next(e); }
 });
 
-const digits = (value) => String(value || '').replace(/\D/g, '').slice(-10);
+// Two numbers are the same buyer when their normalised forms are equal (0803… and
+// +234 803… are one number). This used to compare the LAST TEN DIGITS of whatever
+// was written, so +44 7700 900123 and a Nigerian number sharing those ten digits
+// were "the same buyer", and any garbage with ten digits at its end matched. A
+// number that is not valid has no key and matches nothing.
+const digits = (value) => require('../utils/phone').toWhatsAppDigits(value);
 
 module.exports = router;
+// For src/test/logic.test.js: the key two imported buyers are compared by.
+module.exports.phoneKey = digits;

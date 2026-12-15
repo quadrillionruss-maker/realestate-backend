@@ -132,11 +132,10 @@ function resetServerErrorState() {
   windowCount = 0;
 }
 
-// Returns a promise that always resolves: { recorded: boolean, reason? }.
-async function reportServerError({ req, err, statusCode }, { now = Date.now() } = {}) {
+// The write shared by request errors and job warnings, so both sit behind the
+// same dedupe and the same flood cap. Always resolves.
+async function recordServerRow({ screen, message, rowMessage, orgId, userId, url }, now) {
   try {
-    const message = scrubMessage((err && err.message) || 'Server error');
-    const screen = `${(req && req.method) || 'GET'} ${routePattern(req)}`.trim().slice(0, MAX_SHORT);
     const fingerprint = `${screen}|${message}`;
 
     if (now - windowStart > DEDUPE_WINDOW_MS) { windowStart = now; windowCount = 0; }
@@ -156,13 +155,13 @@ async function reportServerError({ req, err, statusCode }, { now = Date.now() } 
     windowCount += 1;
 
     const { error } = await supabaseRaw.from('re_client_errors').insert({
-      organization_id: (req && req.orgId) || null,
-      user_id: (req && req.userId) || null,
+      organization_id: orgId || null,
+      user_id: userId || null,
       app: 'server',
-      message: `${statusCode || 500}: ${message}`.slice(0, MAX_MESSAGE),
+      message: rowMessage.slice(0, MAX_MESSAGE),
       stack: null,
       screen,
-      url: routePattern(req) || null,
+      url: url || null,
       user_agent: null,
     });
     if (error) throw error;
@@ -174,7 +173,41 @@ async function reportServerError({ req, err, statusCode }, { now = Date.now() } 
   }
 }
 
+// Returns a promise that always resolves: { recorded: boolean, reason? }.
+async function reportServerError({ req, err, statusCode }, { now = Date.now() } = {}) {
+  try {
+    const message = scrubMessage((err && err.message) || 'Server error');
+    const screen = `${(req && req.method) || 'GET'} ${routePattern(req)}`.trim().slice(0, MAX_SHORT);
+    return await recordServerRow({
+      screen, message,
+      rowMessage: `${statusCode || 500}: ${message}`,
+      orgId: req && req.orgId, userId: req && req.userId, url: routePattern(req),
+    }, now);
+  } catch (e) {
+    console.warn('[server-errors] could not record a server error:', e && e.message);
+    return { recorded: false, reason: 'failed' };
+  }
+}
+
+// A scheduled job saying something is wrong that is not an exception — a
+// Paystack list cut short, say. Same table, same feed (app = 'server'), shown
+// as "JOB <name>" where a request error shows its route. `message` is written
+// by the caller and must carry no buyer data; it is scrubbed like any other.
+// Never throws, always resolves.
+async function reportJobWarning(job, message, { now = Date.now(), orgId = null } = {}) {
+  try {
+    const clean = scrubMessage(message);
+    return await recordServerRow({
+      screen: `JOB ${String(job || 'unknown')}`.slice(0, MAX_SHORT), message: clean,
+      rowMessage: `warning: ${clean}`, orgId, userId: null, url: null,
+    }, now);
+  } catch (e) {
+    console.warn('[server-errors] could not record a job warning:', e && e.message);
+    return { recorded: false, reason: 'failed' };
+  }
+}
+
 module.exports = {
-  report, list, resolve, reportServerError, resetServerErrorState, scrubMessage,
+  report, list, resolve, reportServerError, reportJobWarning, resetServerErrorState, scrubMessage,
   SERVER_ERROR_LIMITS: { DEDUPE_WINDOW_MS, GLOBAL_MAX_PER_WINDOW, MAX_FINGERPRINTS },
 };

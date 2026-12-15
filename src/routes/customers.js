@@ -20,6 +20,7 @@ const { toKobo, toNaira } = require('../utils/money');
 const rateLimit = require('express-rate-limit');
 const simpleImport = require('../services/simpleImportService');
 const featureUsage = require('../services/featureUsageService');
+const erasure = require('../services/erasureService');
 const router = express.Router();
 
 // AUDIT FIX — every route below keys off :id, and a request built from a
@@ -790,6 +791,22 @@ async function findOwnCustomer(req) {
   const { data } = await query.maybeSingle();
   return data;
 }
+
+// A buyer or prospect who asked by phone or in person to have their data erased. Staff
+// open the same request the portal opens; only the owner decides and carries it out
+// (routes/erasure.js, 'erasure.review'). A Sales Executive can ask for their own buyers
+// only, the same boundary every other route here applies.
+router.post('/:id/erasure-request', requirePermission('erasure.request'), async (req, res, next) => {
+  try {
+    const found = await findOwnCustomer(req);
+    if (!found) return res.status(404).json({ error: 'Customer not found' });
+    const { data: customer, error } = await supabaseAdmin.from('re_customers')
+      .select('id, anonymised_at, erasure_partial_at').eq('id', found.id).eq('organization_id', req.orgId).maybeSingle();
+    if (error) throw error;
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+    res.status(201).json(await erasure.requestErasureByStaff(req, customer));
+  } catch (e) { next(e); }
+});
 
 router.get('/:id/activities', requirePermission('customers.read'), async (req, res, next) => {
   try {

@@ -159,6 +159,7 @@ async function sendFromStaff(req, customer, message) {
       template: 'staff_reply',
       relatedType: 're_customers',
       relatedId: customer.id,
+      initiator: 'automated', customerId: customer.id,
     });
   }
 

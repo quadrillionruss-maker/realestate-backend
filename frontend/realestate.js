@@ -146,26 +146,15 @@
   // incorrect". The at-risk list is the most-used screen in the product and
   // its WhatsApp links were failing for most numbers in most databases.
   function waNumber(phone) {
-    var digits = String(phone || '').replace(/\D/g, '');
-    if (!digits) return null;
-
-    // "00" is the international dialing prefix used in place of "+" —
-    // 00234803… means the same number as +234803…. Left unstripped, this fell
-    // into the "leading 0 = local trunk prefix" branch below and mangled it
-    // into a 14-digit non-number instead of dropping the link entirely.
-    if (digits.indexOf('00') === 0 && digits.length > 2) digits = digits.slice(2);
-
-    var normalized;
-    if (digits.indexOf('234') === 0) normalized = digits;
-    else if (digits.charAt(0) === '0') normalized = '234' + digits.slice(1);
-    else if (digits.length === 10) normalized = '234' + digits; // local form, zero dropped
-    else normalized = digits;                                   // already international
-
-    // wa.me needs exactly 234 + 10 digits. A landline, a typo, a partial paste
-    // or a non-Nigerian number all produce something the wrong length here —
-    // rendering no link at all beats one that opens WhatsApp and then says
-    // "the phone number is incorrect".
-    return normalized.length === 13 ? normalized : null;
+    // The reading of the number is frontend/phone.js's, not this file's: it is the same
+    // reader the server uses to send, so a link is offered for exactly the numbers a
+    // message could go to. waNumber used to accept ANY 13-digit string that began 234
+    // (its only test was the length), so 2349999999999 and 2340000000000 got links.
+    // A valid Nigerian number and a plausible international one (+44…) both get a link;
+    // anything else gets none.
+    var P = window.ArchtaPhone;
+    if (!P) return null; // phone.js did not load: no link beats a wrong one
+    return P.toWhatsAppDigits(phone);
   }
 
   // web.whatsapp.com/send, not wa.me — wa.me hands off to the WhatsApp
@@ -536,7 +525,8 @@
       setTimeout(function () { invalidShown = false; }, 0);
       var field = e.target;
       var label = field.id ? form.querySelector('label[for="' + field.id + '"]') : null;
-      var name = label ? label.textContent.replace(/\s+/g, ' ').trim() : 'A field';
+      // A control wrapped in its own label (a tick box) has no label[for]: it names itself with data-label.
+      var name = label ? label.textContent.replace(/\s+/g, ' ').trim() : (field.getAttribute('data-label') || 'A field');
       toast(name + ': ' + (field.validationMessage || 'check this value.'), 'err');
     }, true);
 
@@ -1661,7 +1651,7 @@
   // map (owner, sales_director, and no role at all — a solo account) means
   // "everything", since neither role has a restricted list in the spec.
   var NAV_BY_ROLE = {
-    sales_rep: ['dashboard', 'customers', 'reservations', 'payments', 'escrow', 'commissions', 'projects', 'units', 'intelligence'],
+    sales_rep: ['dashboard', 'customers', 'inquiries', 'velocity', 'reservations', 'payments', 'escrow', 'commissions', 'projects', 'units', 'intelligence'],
     collections: ['dashboard', 'at-risk', 'payments', 'escrow', 'customers', 'tasks'],
     documentation: ['dashboard', 'documents', 'customers', 'reservations', 'escrow'],
   };
@@ -1671,7 +1661,7 @@
   // permission behind it is in GET /auth/me's list. Group, approvals,
   // campaigns and the AI assistant are organisation-wide and never appear.
   var NAV_PERMISSION_FOR_BRANCH_MANAGER = {
-    dashboard: 'dashboard.read', customers: 'customers.read', reservations: 'reservations.read',
+    dashboard: 'dashboard.read', customers: 'customers.read', inquiries: 'inquiries.read', velocity: 'salesVelocity.read', reservations: 'reservations.read',
     payments: 'payments.read', escrow: 'escrow.read', 'at-risk': 'atRisk.read', tasks: 'tasks.read',
     logs: 'logs.read', projects: 'inventory.read', units: 'inventory.read', documents: 'documents.read',
     commissions: 'commissions.read', reports: 'reports.collections', intelligence: 'forecast.read', settings: 'team.read',

@@ -14,6 +14,7 @@
 // (src/test/logic.test.js, "CSV import wizard").
 
 const { parseAmount } = require('../utils/csv');
+const phoneRules = require('../utils/phone');
 
 const MAX_ROWS = 5000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -23,16 +24,13 @@ const text = (v, max) => {
   return max ? s.slice(0, max) : s;
 };
 
-// Nigerian mobile numbers: 0803…, 803…, 234803…, +234 803…, 00234803….
-// Normalized to 234 + 10 digits, the national part starting 7, 8 or 9
-// (every Nigerian mobile range). Returns the normalized digits or null.
+// Phone rules are not written here: src/utils/phone.js is the one place a number is
+// judged (see frontend/phone.js for the rules). Nigerian numbers normalise to
+// 234 + 10 digits starting 7, 8 or 9; a plausible number from another country,
+// written with + or 00, is accepted as "international, not verified". Returns the
+// normalised digits, or null when the number is not usable.
 function normalizePhone(raw) {
-  let digits = String(raw || '').replace(/[^\d+]/g, '').replace(/^\+/, '');
-  if (!digits) return null;
-  if (digits.startsWith('00')) digits = digits.slice(2);
-  if (digits.startsWith('234')) digits = digits.slice(3);
-  else if (digits.startsWith('0')) digits = digits.slice(1);
-  return /^[789]\d{9}$/.test(digits) ? `234${digits}` : null;
+  return phoneRules.toWhatsAppDigits(raw);
 }
 
 // One customer row → { value } or { error }. Name and phone are required
@@ -44,10 +42,12 @@ function validateCustomerRow(row) {
   const email = text(row?.email, 254);
   if (!fullName) return { error: 'missing required field: name' };
   if (!phoneRaw) return { error: 'missing required field: phone' };
-  const phone = normalizePhone(phoneRaw);
-  if (!phone) return { error: `invalid phone format: "${phoneRaw}"` };
+  const parsed = phoneRules.parsePhone(phoneRaw);
+  if (!parsed.valid) return { error: `invalid phone number "${phoneRaw}": ${parsed.message}` };
   if (email && !EMAIL_RE.test(email)) return { error: `invalid email: "${email}"` };
-  return { value: { full_name: fullName, phone: phoneRaw, phone_normalized: phone, email: email || null } };
+  // `phone` stays exactly as entered; the normalised form and its state are kept
+  // beside it (the database derives the stored columns from `phone` itself).
+  return { value: { full_name: fullName, phone: phoneRaw, phone_normalized: parsed.digits, phone_status: parsed.kind === 'nigerian' ? 'valid_ng' : 'international_unverified', email: email || null } };
 }
 
 // One unit row → { value } or { error }. unit_number and price required;

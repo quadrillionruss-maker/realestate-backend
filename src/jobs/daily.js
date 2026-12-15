@@ -40,9 +40,11 @@ const salesAgent = require('../services/salesAgent');
 const financeAgent = require('../services/financeAgent');
 const marketIntelAgent = require('../services/marketIntelAgent');
 const { takeSnapshotsForOrg: takeForecastSnapshots } = require('../services/forecastService');
-const { runScheduledForOrg: reconcileOrg } = require('../services/reconciliationService');
+const { runScheduledForOrg: reconcileOrg, createTransactionCache } = require('../services/reconciliationService');
 const { computeAndStoreForOrg: assessPaymentStress, pruneSnapshots: pruneStressSnapshots } = require('../services/paymentStressService');
 const { anonymiseDue } = require('../services/erasureService');
+const { fileRetentionReviews: fileProspectRetentionReviews } = require('../services/inquiryService');
+const { runDailySnapshots: runSalesVelocity } = require('../services/salesVelocityService');
 
 const SCHEDULE = env.cron.schedule;
 
@@ -69,10 +71,13 @@ async function startCronRun(jobName) {
 async function finishCronRun(runId, { orgsProcessed = null, errors = [] } = {}) {
   if (!runId) return;
   try {
-    await supabaseAdmin
+    // supabase-js returns a failed write, it does not throw one — without this
+    // the whole point of the row (a morning that looks wrong) vanished silently.
+    const { error } = await supabaseAdmin
       .from('re_cron_runs')
       .update({ finished_at: new Date().toISOString(), orgs_processed: orgsProcessed, errors })
       .eq('id', runId);
+    if (error) throw error;
   } catch (err) {
     console.warn('[re-daily] could not record finish of cron run:', err.message);
   }
@@ -89,12 +94,56 @@ const ORG_CONCURRENCY = 8;
 // SECTION 11 — one agent, one org, never lets a failure propagate past its
 // own log line. Named consistently ("[re-daily] agent X failed for org Y")
 // so a bad morning is greppable by agent, not just by "something broke".
-async function runAgent(orgId, name, fn) {
+async function runAgent(orgId, name, fn, failedSteps = []) {
   try {
     await fn();
   } catch (err) {
     console.error(`[re-daily] ${name} agent failed for org ${orgId}:`, err.message);
+    failedSteps.push(`agent:${name}`);
   }
+}
+
+// What goes into re_cron_runs.errors for a run, from what runDailyJob returned.
+// The Health view used to read "last run, 14 minutes ago" for a morning on which
+// every workspace's brief had failed, because each failure is caught and logged
+// per workspace and the row only ever recorded a job-level throw. Pure.
+//
+//   · one `workspaces` entry whenever a per-workspace loop ran: how many ended
+//     with every step ok, how many had at least one failed step, which ones and
+//     at which step. Written on a clean morning too (failed: 0), so "all 40
+//     fine" is a fact on the record rather than an absence.
+//   · `enumeration_failed` when the list of workspaces itself could not be read
+//     — otherwise zero workspaces processed looks like a quiet day.
+//   · `paystack_truncated` per cut-short Paystack list (see reconciliationService).
+//
+// The id list is capped so a platform-wide failure cannot write a huge row; the
+// counts are always exact.
+const MAX_FAILED_IDS_RECORDED = 100;
+
+function cronRunErrors(result) {
+  const out = [];
+  if (!result || typeof result !== 'object') return out;
+  if (result.enumerationError) out.push({ type: 'enumeration_failed', message: String(result.enumerationError) });
+  const w = result.workspaces;
+  if (w) {
+    const failed = w.failed || [];
+    out.push({
+      type: 'workspaces',
+      total: w.total,
+      succeeded: w.succeeded,
+      failed: failed.length,
+      failed_ids: failed.slice(0, MAX_FAILED_IDS_RECORDED).map((f) => f.id),
+      failed_steps: Object.fromEntries(failed.slice(0, MAX_FAILED_IDS_RECORDED).map((f) => [f.id, f.steps])),
+      ...(failed.length > MAX_FAILED_IDS_RECORDED ? { failed_ids_omitted: failed.length - MAX_FAILED_IDS_RECORDED } : {}),
+    });
+  }
+  const paystack = result.paystack;
+  if (paystack && Array.isArray(paystack.truncations)) {
+    for (const t of paystack.truncations) {
+      out.push({ type: 'paystack_truncated', ...t, workspaces_affected: paystack.workspaces_truncated || 0 });
+    }
+  }
+  return out;
 }
 
 // ORDER MATTERS, and each step depends on the one above it:
@@ -241,12 +290,14 @@ async function runDailyJob() {
   // brief for the whole platform on what should have been a log line and a
   // brief with zero orgs processed, not a total outage of the morning job.
   let orgRows = [];
+  let enumerationError = null;
   try {
     const { data, error } = await supabaseAdmin.rpc('distinct_reservation_org_ids');
     if (error) throw error;
     orgRows = data || [];
   } catch (err) {
     console.error('[re-daily] could not enumerate organizations for the brief:', err.message);
+    enumerationError = err.message;
   }
 
   const orgIds = orgRows.map((r) => r.organization_id);
@@ -258,8 +309,17 @@ async function runDailyJob() {
   let reconciliationTasksFiled = 0;
   let stressAssessed = 0;
   let stressTasksFiled = 0;
+  // Which workspaces had a step fail, and which step. One workspace's failure
+  // never stops another's (every step below is fenced), so this is the only
+  // place the morning's partial failure is added up.
+  const failedWorkspaces = [];
+  // One Paystack read per key per run, shared by every workspace that resolves
+  // to that key — see reconciliationService.createTransactionCache.
+  const transactionCache = createTransactionCache();
+  let reconciliationTruncated = 0;
 
   await mapWithConcurrency(orgIds, ORG_CONCURRENCY, async (orgId) => {
+    const failedSteps = [];
     // Alerts first: a rep should hear that their buyer missed a payment even
     // if OpenAI is down and the brief fails.
     let newOverdueCount = 0;
@@ -269,6 +329,7 @@ async function runDailyJob() {
       newOverdueCount = result.new_overdue || 0;
     } catch (err) {
       console.error(`[re-daily] overdue alerts failed for org ${orgId}:`, err.message);
+      failedSteps.push('overdue_alerts');
     }
 
     // SMS to buyers — three days before a due date, and the morning after one
@@ -278,6 +339,7 @@ async function runDailyJob() {
       reminded += result.sent;
     } catch (err) {
       console.error(`[re-daily] buyer reminders failed for org ${orgId}:`, err.message);
+      failedSteps.push('buyer_reminders');
     }
 
     // SECTION 15 — one health score per project per day, this org's projects
@@ -292,6 +354,7 @@ async function runDailyJob() {
       warningTasksFiled += health.warningTasksFiled;
     } catch (err) {
       console.error(`[re-daily] project health sweep failed for org ${orgId}:`, err.message);
+      failedSteps.push('project_health');
     }
 
     // Payment Stress — one category per buyer with an open balance, snapshotted
@@ -304,6 +367,7 @@ async function runDailyJob() {
       stressTasksFiled += stress.tasks_filed;
     } catch (err) {
       console.error(`[re-daily] payment stress assessment failed for org ${orgId}:`, err.message);
+      failedSteps.push('payment_stress');
     }
 
     // Predictive revenue intelligence — the monthly snapshot. The 1st only
@@ -316,6 +380,7 @@ async function runDailyJob() {
         await takeForecastSnapshots(orgId);
       } catch (err) {
         console.error(`[re-daily] forecast snapshot failed for org ${orgId}:`, err.message);
+        failedSteps.push('forecast_snapshot');
       }
     }
 
@@ -325,6 +390,7 @@ async function runDailyJob() {
     } catch (err) {
       // One org's failure must not cost every other org their morning brief.
       console.error(`[re-daily] brief failed for org ${orgId}:`, err.message);
+      failedSteps.push('brief');
     }
 
     // SECTION 6 (feature expansion) — AI assistant proactive insights.
@@ -337,6 +403,7 @@ async function runDailyJob() {
       if (insight) console.log(`[re-daily] filed a proactive insight for org ${orgId}`);
     } catch (err) {
       console.error(`[re-daily] proactive insight check failed for org ${orgId}:`, err.message);
+      failedSteps.push('proactive_insights');
     }
 
     // SECTION 11 — the five v2 agents, each one AFTER the brief above (some
@@ -347,11 +414,11 @@ async function runDailyJob() {
     // agent itself — see dealManager.js's own comment on why that check
     // lives per-action rather than as one up-front pass. One agent's failure
     // must not cost the others theirs, same reasoning as every step above.
-    await runAgent(orgId, 'collections', () => collectionsAgent.run(orgId));
-    await runAgent(orgId, 'document', () => documentAgent.run(orgId));
-    await runAgent(orgId, 'sales', () => salesAgent.run(orgId));
-    await runAgent(orgId, 'finance', () => financeAgent.runIfDue(orgId));
-    await runAgent(orgId, 'market-intel', () => marketIntelAgent.runIfDue(orgId));
+    await runAgent(orgId, 'collections', () => collectionsAgent.run(orgId), failedSteps);
+    await runAgent(orgId, 'document', () => documentAgent.run(orgId), failedSteps);
+    await runAgent(orgId, 'sales', () => salesAgent.run(orgId), failedSteps);
+    await runAgent(orgId, 'finance', () => financeAgent.runIfDue(orgId), failedSteps);
+    await runAgent(orgId, 'market-intel', () => marketIntelAgent.runIfDue(orgId), failedSteps);
 
     // Paystack reconciliation — the same check as Reports → Reconciliation,
     // run daily for a workspace that has a Paystack key (its own or the
@@ -360,12 +427,36 @@ async function runDailyJob() {
     // key is skipped without a word. Last in this org's turn, and fenced: a
     // Paystack outage or a bad key costs only this step, for this org.
     try {
-      const rec = await reconcileOrg(orgId);
+      const rec = await reconcileOrg(orgId, { transactionCache });
       if (!rec.skipped) reconciliationTasksFiled += rec.filed;
+      if (rec.truncated) reconciliationTruncated += 1;
     } catch (err) {
       console.error(`[re-daily] reconciliation failed for org ${orgId}:`, err.message);
+      failedSteps.push('reconciliation');
     }
+
+    // Prospects nobody has touched for the retention period (a placeholder, pending
+    // legal advice — PROSPECT_RETENTION_MONTHS) get one ordinary erasure request each,
+    // for the OWNER to decide. Files requests only; deletes nothing. Fenced.
+    try {
+      await fileProspectRetentionReviews(orgId);
+    } catch (err) {
+      console.error(`[re-daily] prospect retention review failed for org ${orgId}:`, err.message);
+      failedSteps.push('prospect_retention');
+    }
+
+    if (failedSteps.length) failedWorkspaces.push({ id: orgId, steps: failedSteps });
   });
+
+  if (failedWorkspaces.length) {
+    console.error(`[re-daily] ${failedWorkspaces.length}/${orgIds.length} workspace(s) had a failed step: `
+      + failedWorkspaces.slice(0, 20).map((f) => `${f.id} (${f.steps.join(', ')})`).join('; ')
+      + (failedWorkspaces.length > 20 ? `; …and ${failedWorkspaces.length - 20} more` : ''));
+  }
+  if (transactionCache.truncations.length) {
+    console.warn(`[re-daily] ${transactionCache.truncations.length} Paystack list(s) were cut short by the page cap; `
+      + `${reconciliationTruncated} workspace(s) had payments left unchecked (no "not found" tasks filed for them)`);
+  }
 
   console.log(`[re-daily] briefed ${succeeded}/${orgIds.length} org(s), ${alerted} alert(s), ${reminded} reminder(s), `
     + `${renewals.filed} renewal flag(s), health computed for ${healthComputed} project(s) `
@@ -411,6 +502,9 @@ async function runDailyJob() {
   return {
     flipped, promises, escalations, renewals, expiry, orgs: orgIds.length, succeeded, alerted, reminded,
     healthComputed, warningTasksFiled, reconciliationTasksFiled, stressAssessed, stressTasksFiled, pruned, anonymised,
+    enumerationError,
+    workspaces: { total: orgIds.length, succeeded: orgIds.length - failedWorkspaces.length, failed: failedWorkspaces },
+    paystack: { ...transactionCache.stats, truncations: transactionCache.truncations, workspaces_truncated: reconciliationTruncated },
   };
 }
 
@@ -485,6 +579,7 @@ async function recordedRun(jobName, fn) {
   try {
     const result = await fn();
     orgsProcessed = typeof result?.orgs === 'number' ? result.orgs : null;
+    errors.push(...cronRunErrors(result));
   } catch (err) {
     errors.push(err.message);
     throw err;
@@ -498,6 +593,42 @@ let eveningTask = null;
 let scheduledMessagesTask = null;
 let scheduledCampaignsTask = null;
 
+// Sales Velocity — its own job, so a slow or failing funnel never delays the brief.
+const SALES_VELOCITY_SCHEDULE = env.cron.salesVelocitySchedule;
+
+let salesVelocityTask = null;
+
+// What node-cron is handed. The handler RETURNS the run's promise, which is what
+// lets node-cron see that a run is still going: it decides "overlap" from the
+// promise its callback returns, so a callback that fires the job and returns
+// nothing looks finished at once and `noOverlap` would do nothing at all.
+function makeHandler(jobName, fn, tag) {
+  return () => recordedRun(jobName, fn).catch((err) => console.error(`${tag} failed:`, err.message));
+}
+
+// The two hourly jobs send real messages. A tick that starts while the previous
+// hour's is still sending would pick up the same still-due rows and send them
+// twice, so a tick that finds the last one running is skipped (node-cron logs
+// it) and the next hour picks the work up. The daily and evening jobs are 24 h
+// and ~11 h apart and are left as they were.
+const JOB_TIMEZONE = { timezone: 'Africa/Lagos' };
+const HOURLY_OPTIONS = { ...JOB_TIMEZONE, noOverlap: true };
+
+function buildSchedule() {
+  return [
+    { key: 'daily', expression: SCHEDULE, options: JOB_TIMEZONE, label: 'brief',
+      handler: makeHandler('daily_brief', runDailyJob, '[re-daily] job') },
+    { key: 'evening', expression: EVENING_SCHEDULE, options: JOB_TIMEZONE, label: 'post-cutoff sweep',
+      handler: makeHandler('evening_sweep', runEveningSweep, '[re-evening] sweep') },
+    { key: 'scheduledMessages', expression: SCHEDULED_MESSAGES_SCHEDULE, options: HOURLY_OPTIONS, label: 'scheduled messages',
+      handler: makeHandler('scheduled_messages', runScheduledMessagesCheck, '[re-scheduled-messages] check') },
+    { key: 'scheduledCampaigns', expression: SCHEDULED_MESSAGES_SCHEDULE, options: HOURLY_OPTIONS, label: 'scheduled campaigns',
+      handler: makeHandler('scheduled_campaigns', runScheduledCampaignsCheck, '[re-scheduled-campaigns] check') },
+    { key: 'salesVelocity', expression: SALES_VELOCITY_SCHEDULE, options: HOURLY_OPTIONS, label: 'sales velocity',
+      handler: makeHandler('sales_velocity_snapshot', runSalesVelocity, '[sales-velocity] job') },
+  ];
+}
+
 function start() {
   if (env.cron.disabled) {
     console.log('[re-daily] disabled via RE_DISABLE_CRON');
@@ -505,32 +636,20 @@ function start() {
   }
   if (task) return task; // require() is cached, but guard double-registration
 
-  task = cron.schedule(SCHEDULE, () => {
-    recordedRun('daily_brief', runDailyJob).catch((err) => console.error('[re-daily] job failed:', err.message));
-  }, { timezone: 'Africa/Lagos' });
-
-  eveningTask = cron.schedule(EVENING_SCHEDULE, () => {
-    recordedRun('evening_sweep', runEveningSweep).catch((err) => console.error('[re-evening] sweep failed:', err.message));
-  }, { timezone: 'Africa/Lagos' });
-
-  scheduledMessagesTask = cron.schedule(SCHEDULED_MESSAGES_SCHEDULE, () => {
-    recordedRun('scheduled_messages', runScheduledMessagesCheck)
-      .catch((err) => console.error('[re-scheduled-messages] check failed:', err.message));
-  }, { timezone: 'Africa/Lagos' });
-
-  scheduledCampaignsTask = cron.schedule(SCHEDULED_MESSAGES_SCHEDULE, () => {
-    recordedRun('scheduled_campaigns', runScheduledCampaignsCheck)
-      .catch((err) => console.error('[re-scheduled-campaigns] check failed:', err.message));
-  }, { timezone: 'Africa/Lagos' });
-
-  console.log(`[re-daily] scheduled "${SCHEDULE}" Africa/Lagos (brief)`);
-  console.log(`[re-daily] scheduled "${EVENING_SCHEDULE}" Africa/Lagos (post-cutoff sweep)`);
-  console.log(`[re-daily] scheduled "${SCHEDULED_MESSAGES_SCHEDULE}" Africa/Lagos (scheduled messages)`);
-  console.log(`[re-daily] scheduled "${SCHEDULED_MESSAGES_SCHEDULE}" Africa/Lagos (scheduled campaigns)`);
+  const tasks = {};
+  for (const job of buildSchedule()) {
+    tasks[job.key] = cron.schedule(job.expression, job.handler, job.options);
+    console.log(`[re-daily] scheduled "${job.expression}" Africa/Lagos (${job.label})`);
+  }
+  task = tasks.daily;
+  eveningTask = tasks.evening;
+  scheduledMessagesTask = tasks.scheduledMessages;
+  scheduledCampaignsTask = tasks.scheduledCampaigns;
+  salesVelocityTask = tasks.salesVelocity;
   return task;
 }
 
 // Auto-start on require, so mounting is a single line in app.js.
 start();
 
-module.exports = { runDailyJob, start };
+module.exports = { runDailyJob, start, buildSchedule, makeHandler, recordedRun, cronRunErrors, MAX_FAILED_IDS_RECORDED };

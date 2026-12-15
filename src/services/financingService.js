@@ -299,6 +299,7 @@ async function updateRequest(req, id, { status, bankReference, notes }) {
         template: 'financing_approved',
         relatedType: 're_customers',
         relatedId: customer.id,
+        initiator: 'automated', customerId: customer.id,
       });
     }
   }

@@ -53,5 +53,8 @@ router.use('/approvals', require('./approvals'));
 router.use('/escrow', require('./escrow'));
 router.use('/erasure', require('./erasure'));
 router.use('/payment-stress', require('./paymentStress'));
+router.use('/inquiries', require('./inquiries'));
+router.use('/sales-velocity', require('./salesVelocity'));
+router.use('/whatsapp', require('./whatsapp'));
 
 module.exports = router;

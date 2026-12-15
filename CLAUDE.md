@@ -79,13 +79,15 @@ src/
                            handover certificate, investor report, power of attorney, receipt,
                            subscriber agreement
   utils/                   amountInWords, concurrency (mapWithConcurrency), credentials, csv,
-                           escapeHtml, money (toKobo/toNaira), searchFilter
+                           escapeHtml, money (toKobo/toNaira), searchFilter,
+                           phone (re-exports frontend/phone.js — the one phone reader), phoneState
   test/                    syntax + logic + schema (offline), smoke.js (live, writes rows)
 migrations/                idempotent SQL files, applied in numeric order
 tests/
   e2e/                     payment-flow.js, payment-race.js (own staging server), *.spec.js (Playwright)
   ai-evaluation/           the case list aiEvaluationService runs
 scripts/                   make-token.js, backfill-credit-scores.js
+  one-off/                 SQL run by hand from the file (see "Phone numbers"): preview → apply → verify
 docs/                      API, ARCHITECTURE, AI_WORKFORCE, DATABASE, PRD, TASKS, VISION, V4_ROADMAP
 frontend/
   config.js                sets window.__API_BASE__
@@ -576,6 +578,9 @@ receipt and escrow download with "Failed to fetch".
 | `101_anonymise_deletes_pdfs` | `re_anonymise_buyer` also clears every storage path and returns them | the end-of-retention deletion of a buyer's stored PDFs (until applied, `anonymiseDue` finds no paths to remove) |
 | `100_ndpr_compliance` | consent + erasure columns on `re_customers`, the `erasure` approval type, the erasure functions, and a complete `admin_wipe_organization` | the buyer portal itself (`GET /portal/me` selects the new columns), erasure, campaign marketing opt-out |
 
+   Migration `114_phone_normalisation` (phone columns, trigger and SQL reader) is also pending for production,
+   apply it by hand before deploying; nothing breaks without it, the status simply is not stored.
+
    If the API returns `42501: permission denied for table re_projects`, the
    tables exist but `service_role` holds no privileges on them — re-run the
    whole set. See the Grants section in `docs/DATABASE.md`.
@@ -1044,6 +1049,61 @@ Until migrations/094 is applied, `recordManualPayment` falls back to the old
 unlocked check-then-insert path (`isMissingFunction`), so nothing breaks — the
 race just returns.
 
+## Phone numbers
+
+**One reader, everywhere: `frontend/phone.js`** (`parsePhone`, `toWhatsAppDigits`, `toE164`,
+`samePhone`). It is a browser script and a Node module at once — `index.html` loads it before
+`realestate.js`, and `src/utils/phone.js` just re-exports it — so the form, the import preview, the
+API, the send and the duplicate check cannot disagree. Do not write a second parser; extend that file.
+It used to be five (`waNumber`, `wizardPhone`, `simpleImportService.normalizePhone`,
+`notificationService.normalizeNigerianPhone`, `contactChangeService.normalisePhone`), and the loosest
+accepted any 13 digits beginning 234 (its only test was the length). Those names still exist and are
+now one-line wrappers.
+
+**The rules.** Nigerian: valid only as `234` + 10 digits, the first of the ten 7, 8 or 9, written as
+`0803…`, `803…`, `+234…`, `234…`, `00234…`, `234(0)803…`, with spaces, dashes, dots and brackets
+ignored. Anything Nigerian-shaped that fails (12 digits, 14 digits, a 6xx number) is **invalid**, never
+"international". Other countries are accepted but **only when written with `+` or `00`**, 9–15 digits in
+total, and are marked *international, not verified*. A digits-only number that is not Nigerian-shaped is
+invalid on purpose: `70312345678` is a Nigerian typo, not Russia. A bracketed `(0)` after a stated country
+code is dropped for any country (`+44 (0)7700…`). Provider-supplied numbers (Meta's `wa_id`, always
+country code + number) are read with `{ trustedInternational: true }`.
+
+**What is stored** (migrations/114; `phone_e164` is also added by 115 — either may run first):
+`re_customers.phone` is **exactly what was entered and is never rewritten**; `phone_e164`
+(`+2348031234567`, NULL unless valid) and `phone_status` (`valid_ng` | `international_unverified` |
+`invalid`, NULL = no number) sit beside it. **A database trigger derives both from `phone`**
+(`trg_re_customers_phone_derive`, BEFORE INSERT OR UPDATE OF phone, using `re_phone_parse`, an SQL port
+of `parsePhone`), so no write path can forget, and the application never writes either column.
+`schema.test.js` runs the SQL port and `parsePhone` over 4,000+ inputs and fails if they disagree —
+**change `frontend/phone.js` and `re_phone_parse` together** (a new migration, not an edit of 114).
+The trigger clears both for an anonymised buyer. `utils/phoneState.js` names the three states for code.
+
+**Sending.** `notificationService` resolves every recipient through the reader: a number that is not
+valid is **never sent to** — the attempt is logged `skipped` with `invalid phone number: <reason>` — and a
+blank one is skipped silently as before. **Matching.** Duplicate detection compares the normalised form
+(the wizard's existing-buyer check, the history import's `phoneKey`, the bot's inbound match — by `phone_e164`, with the reader
+confirming each candidate, and the old last-ten-digits text match kept only for buyers not yet backfilled —, the
+portal's "already your number" check); the history import used to compare the last ten digits of
+whatever was typed. A number with no normal form matches nothing. **Showing.** The import preview names
+the reason per row and counts international numbers; the buyer profile shows a warning for an invalid
+number and a note for an international one; the WhatsApp link is offered only for a sendable number.
+Adding a buyer with an invalid number still saves (a rep must not lose the record) and says so.
+
+**Existing rows are a one-off, not a migration.** `scripts/one-off/2026-12-phone-normalise-1-preview.sql`
+(read-only: counts by outcome, shared numbers, every invalid number masked to its last four digits, and
+a TOKEN fingerprinting the numbers read), `-2-apply.sql` (refuses without the pasted token or if any
+number changed since; one transaction; per workspace; writes only `phone_e164`/`phone_status`, never
+`phone` or `organization_id`, checked by fingerprints before and after; idempotent), `-3-verify.sql`.
+Run from the file, not saved as snippets; `schema.test.js` runs all three. Until applied, rows from
+before 114 carry NULL and everything still works, because sending and matching parse `phone` itself.
+
+**Known limits.** The reader has no country-code table, so `+80312345678` is "plausible"; a Nigerian
+number written without its zero *and* with a typo can still be a valid-looking different number;
+Termii's handling of international numbers is unverified; `search.js` still matches on the typed text
+(digits only), not `phone_e164`; non-buyer numbers (lawyer, contractor, agent, project, workspace
+phones) are free text and are not validated.
+
 ## Units
 
 `re_units.block` (migrations/095) is optional free text — "Block C" in
@@ -1349,7 +1409,7 @@ Because the shell is cache-first, **a deployed fix is invisible to anyone with
 the old cache until the version changes**: bump `SHELL_CACHE` in the same change
 as *any* edit to application JavaScript or CSS (`realestate.js`, `screens.js`,
 `realestate.css`, `portal.*`, the HTML shells). The current value is
-**`archta-shell-v9`**; `DATA_CACHE` (`archta-data-v1`) changes only if the
+**`archta-shell-v23`** (it moves with every frontend change; the file is the truth); `DATA_CACHE` (`archta-data-v1`) changes only if the
 cached data shapes do. Old caches are deleted on activate.
 
 ## Frontend gotchas that have already bitten once

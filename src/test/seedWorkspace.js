@@ -17,7 +17,16 @@ let counter = 0;   // globally-unique text columns (an endpoint, a token hash) n
 const OVERRIDES = {
   // points must agree with the category (re_payment_stress_points_match_category).
   re_payment_stress_snapshots: { category: 'watch', points: 1 },
+  // An inquiry's own 'inquiry' event is written by a trigger the moment the inquiry is, and
+  // only one live event per stage is allowed, so the seeded row is a different stage.
+  re_inquiry_stage_events: { stage_key: 'qualified' },
+  // A narration has a body exactly when it succeeded (migrations/117); a failed one needs none.
+  re_velocity_narrations: { status: 'failed' },
 };
+
+// Nullable columns a row still cannot do without. An inquiry has no person only once it
+// has been anonymised, and a check constraint holds the two together (migrations/116).
+const REQUIRED = { re_inquiries: ['customer_id'] };
 
 async function orgTables(q) {
   return (await q(
@@ -45,15 +54,16 @@ async function seedEveryOrgTable(q, org, ids) {
     for (const t of tables) {
       if (seeded[t]) continue;
       const cols = await q(
-        `select column_name as c, data_type as d, is_nullable as n, column_default as df, is_generated as g
+        `select column_name as c, data_type as d, is_nullable as n, column_default as df, is_generated as g, is_identity as idn
            from information_schema.columns where table_schema = 'public' and table_name = $1 order by ordinal_position`, [t]);
       const vals = {};
       let waiting = null;
       for (const col of cols) {
-        if (col.g === 'ALWAYS') continue;
+        if (col.g === 'ALWAYS' || col.idn === 'YES') continue;   // the database fills these
         if (col.c === 'organization_id') { vals[col.c] = org; continue; }
         if (OVERRIDES[t] && col.c in OVERRIDES[t]) { vals[col.c] = OVERRIDES[t][col.c]; continue; }
-        if (!(col.n === 'NO' && col.df === null)) continue;           // not needed for the row to exist
+        // not needed for the row to exist
+        if (!(col.n === 'NO' && col.df === null) && !(REQUIRED[t] || []).includes(col.c)) continue;
         const fk = fks.find((f) => f.child === t && f.col === col.c);
         if (fk) {
           if (fk.parent === 'users') { vals[col.c] = ids.user; continue; }

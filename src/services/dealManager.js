@@ -22,12 +22,25 @@ const notify = require('./notificationService');
 const { lagosToday } = require('./overdueService');
 const featureUsage = require('./featureUsageService');
 const outcomes = require('./outcomeService');
+const inquiryService = require('./inquiryService');
+const policy = require('./whatsappPolicy');
+const automation = require('./whatsappAutomationService');
 
 const HUMAN_HANDLING_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+// "Configured" means the workspace connected its OWN WhatsApp number — there is
+// no platform number to fall back to (notificationService.resolveWhatsAppCredentials).
 async function isWhatsAppConfigured(orgId) {
   const { token, phoneNumberId } = await notify.resolveWhatsAppCredentials(orgId);
   return Boolean(token && phoneNumberId);
+}
+
+// Connected AND automatic sending switched on. An agent's run() asks this once
+// before it starts, so a workspace that has not switched automation on costs one
+// read, not one read and one logged "skipped" row per buyer.
+async function automationOpen(orgId) {
+  if (!(await isWhatsAppConfigured(orgId))) return false;
+  return automation.automationEnabled(orgId);
 }
 
 // "A human isn't already handling this conversation" — read as: has a staff
@@ -39,6 +52,13 @@ async function isWhatsAppConfigured(orgId) {
 // wrong here means an agent either goes silent on an active rep
 // conversation or spams over one, neither acceptable to get wrong for the
 // sake of one fewer round trip.
+//
+// Recording a buyer's WhatsApp consent is NOT contact with them: it is noting
+// something they already said, often hundreds of buyers at once. Counted, a bulk
+// record would silence every agent for those buyers for a day. It is still
+// audited against the staff member — it is only left out of this question.
+const NOT_CONTACT_ACTION = 'customer.whatsapp_consent_changed';
+
 async function isHumanHandling(orgId, customerId, reservationIds = []) {
   const since = new Date(Date.now() - HUMAN_HANDLING_WINDOW_MS).toISOString();
 
@@ -46,6 +66,7 @@ async function isHumanHandling(orgId, customerId, reservationIds = []) {
     supabaseAdmin.from('re_audit_log').select('id')
       .eq('organization_id', orgId).eq('actor_kind', 'user')
       .eq('entity_type', 're_customers').eq('entity_id', customerId)
+      .neq('action', NOT_CONTACT_ACTION)
       .gte('created_at', since).limit(1),
     reservationIds.length
       ? supabaseAdmin.from('re_audit_log').select('id')
@@ -83,11 +104,30 @@ async function sentToday(orgId, customerId, template) {
 // identifies WHICH message this is (drives the "already sent today" check);
 // `reservationIds` is whatever reservations the human-handling check should
 // also cover — pass none for an action that isn't reservation-scoped.
-async function clearance(orgId, customer, template, reservationIds = []) {
+//
+// `prospect: true` is for a message to someone who has not bought: it also refuses
+// a person whose only inquiries are closed lost (they said no — see inquiryService).
+// Only the Sales Agent passes it; collections and every other agent are unaffected.
+async function clearance(orgId, customer, template, reservationIds = [], { prospect = false } = {}) {
   if (!customer) return { allowed: false, reason: 'no_customer' };
   if (customer.whatsapp_opt_out) return { allowed: false, reason: 'opted_out' };
+  if (prospect && await inquiryService.hasClosedLostInquiry(orgId, customer.id)) {
+    return { allowed: false, reason: 'inquiry_closed_lost' };
+  }
 
   if (!(await isWhatsAppConfigured(orgId))) return { allowed: false, reason: 'whatsapp_not_configured' };
+
+  // The switch and this buyer's consent, read FRESH from the database rather than
+  // taken from the `customer` object an agent selected earlier in its run. It is
+  // the same rule (whatsappPolicy.decideSend) sendWhatsApp applies at the moment
+  // of sending; asked here as well so the agent log says which part refused.
+  const automationOn = await automation.automationEnabled(orgId);
+  const fresh = automationOn ? await automation.loadBuyerConsent(orgId, customer.id) : null;
+  const gate = policy.decideSend({
+    initiator: 'automated', workspace: { connected: true, automationEnabled: automationOn }, customer: fresh,
+  });
+  if (!gate.allowed) return { allowed: false, reason: gate.reason };
+
   if (await isHumanHandling(orgId, customer.id, reservationIds)) return { allowed: false, reason: 'human_handling' };
   if (await sentToday(orgId, customer.id, template)) return { allowed: false, reason: 'already_sent_today' };
 
@@ -112,8 +152,8 @@ async function logAction(orgId, agentName, customerId, actionType, outcome) {
 // outcome in one place, so no agent can send a message and forget to log
 // it, or log 'sent' without actually sending. Returns whatever
 // notify.sendWhatsApp returned, or null if clearance was refused.
-async function sendWithClearance(orgId, agentName, customer, { template, body, actionType, reservationIds = [], relatedType = 're_customers', relatedId = null }) {
-  const decision = await clearance(orgId, customer, template, reservationIds);
+async function sendWithClearance(orgId, agentName, customer, { template, body, actionType, reservationIds = [], relatedType = 're_customers', relatedId = null, prospect = false }) {
+  const decision = await clearance(orgId, customer, template, reservationIds, { prospect });
   if (!decision.allowed) {
     await logAction(orgId, agentName, customer?.id, actionType, `skipped: ${decision.reason}`);
     return null;
@@ -122,8 +162,12 @@ async function sendWithClearance(orgId, agentName, customer, { template, body, a
   const result = await notify.sendWhatsApp({
     orgId, to: customer.phone, body, template,
     relatedType, relatedId: relatedId || customer.id,
+    initiator: 'automated', customerId: customer.id,
   });
-  await logAction(orgId, agentName, customer.id, actionType, result.status);
+  // A refusal at the moment of sending (the switch or consent changed since
+  // clearance) is logged as the skip it is, with its reason.
+  await logAction(orgId, agentName, customer.id, actionType,
+    result.status === 'skipped' ? `skipped: ${result.code || result.reason}` : result.status);
 
   // SECTION 1 (feature expansion) — outcome database. Every agent's
   // WhatsApp send that actually went out is an action worth attributing a
@@ -144,6 +188,7 @@ async function sendWithClearance(orgId, agentName, customer, { template, body, a
 
 module.exports = {
   isWhatsAppConfigured,
+  automationOpen,
   isHumanHandling,
   sentToday,
   clearance,

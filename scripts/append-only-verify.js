@@ -4,7 +4,7 @@
 // work? (It needs no database password: everything goes through the REST API with the
 // staging service-role key, the same key and the same door the application uses.)
 //
-//   node scripts/append-only-verify.js probe [--expect before|after] [--all]
+//   node scripts/append-only-verify.js probe [--expect before|after] [--all] [--with-113] [--with-117]
 //   node scripts/append-only-verify.js flows [--expect before|after]
 //   node scripts/append-only-verify.js sql
 //
@@ -40,6 +40,11 @@ const NIL = '00000000-0000-0000-0000-000000000000';
 const CONTROL = 're_portal_notifications';   // deliberately deletable
 const F107 = '107_append_only_privileges.sql';
 const F112 = '112_append_only_extended.sql';
+const F113 = '113_sales_funnel_foundation.sql';
+// Only probed with --with-113, so this script keeps verifying a database that has 107 and 112 and not yet 113.
+const IMMUTABLE_113 = ['re_unit_status_events', 're_reservation_status_events'];
+// Likewise migration 117's four, only with --with-117.
+const IMMUTABLE_117 = ['re_velocity_snapshots', 're_velocity_recommendations', 're_velocity_decisions', 're_velocity_narrations'];
 const PORT = 4001;
 const BASE = `http://localhost:${PORT}`;
 
@@ -144,7 +149,13 @@ function expectedFor(table, which) {
 }
 async function runProbe() {
   const defs = await definitions();
-  const tables = [...APPEND_ONLY_BY_MIGRATION[F107], ...APPEND_ONLY_BY_MIGRATION[F112], ...IMMUTABLE_TABLES, CONTROL];
+  const with113 = flag('with-113');
+  const tables = [
+    ...APPEND_ONLY_BY_MIGRATION[F107], ...APPEND_ONLY_BY_MIGRATION[F112],
+    ...(with113 ? APPEND_ONLY_BY_MIGRATION[F113] : []),
+    ...IMMUTABLE_TABLES.filter((t) => (with113 || !IMMUTABLE_113.includes(t)) && (flag('with-117') || !IMMUTABLE_117.includes(t))),
+    CONTROL,
+  ];
   const results = [];
   for (const t of tables) results.push({ table: t, ...(await probeTable(defs, t)) });
   let mismatches = 0;

@@ -226,6 +226,7 @@ async function openCase(req, { customerId, reservationId, lawyerName, lawyerPhon
       template: 'legal_case_opened',
       relatedType: 're_customers',
       relatedId: customerId,
+      initiator: 'automated', customerId,
     });
   }
 

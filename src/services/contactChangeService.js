@@ -36,7 +36,7 @@
 
 const { supabaseAdmin, supabaseRaw } = require('../middleware/orgContext');
 const approvals = require('./approvalService');
-const { normalizeNigerianPhone } = require('./notificationService');
+const phoneRules = require('../utils/phone');
 const { audit, auditSystem } = require('./auditService');
 
 const REQUEST_TYPE = 'contact_change';
@@ -63,14 +63,12 @@ function normaliseEmail(raw) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(text) ? text : null;
 }
 
-// Stored as +<country code><number>. Nigerian local forms (0803…, 803…) become
-// +234…; anything else must already carry its country code (+44…, 0044…) — a
-// foreign number starting with 0 would otherwise be read as a Nigerian one.
+// Stored as +<country code><number>. Not parsed here: src/utils/phone.js is the one
+// reader of a phone number, so the portal's form, the approver's queue and every
+// send agree on what is a number. Nigerian local forms (0803…, 803…) become
+// +234…; another country must carry its code (+44…, 0044…); anything else is null.
 function normalisePhone(raw) {
-  const text = String(raw ?? '').trim();
-  if (!/^[+\d][\d\s().-]*$/.test(text)) return null;
-  const digits = normalizeNigerianPhone(text);
-  return digits && /^\d{10,15}$/.test(digits) ? `+${digits}` : null;
+  return phoneRules.toE164(raw);
 }
 
 const fieldsOf = (payload) => {

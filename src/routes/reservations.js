@@ -15,6 +15,7 @@ const jointSale = require('../services/jointSaleService');
 const projectTimeline = require('../services/projectTimelineService');
 const statements = require('../services/statementService');
 const clientErrors = require('../services/clientErrorService');
+const inquiryService = require('../services/inquiryService');
 const router = express.Router();
 
 // A statement is a headless-Chromium render — same reasoning, and same budget
@@ -260,6 +261,21 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
       }
     }
 
+    // Which inquiry (if any) this reservation came from. Resolved BEFORE the unit
+    // is claimed so a refusal here never leaves a unit reserved. undefined = link
+    // to the buyer's one open, fitting inquiry if there is exactly one; null = "not
+    // from an inquiry"; an id = that inquiry. A rental never auto-links (a tenancy
+    // is not a sale). Without migration 113 this is simply no link.
+    let inquiryLink = { inquiryId: null, auto: false };
+    const requestedInquiry = req.body?.inquiry_id;
+    if (property_type === 'rental' && requestedInquiry === undefined) {
+      inquiryLink = { inquiryId: null, auto: false };
+    } else {
+      inquiryLink = await inquiryService.resolveInquiryForReservation(req, {
+        customerId: customer_id, projectId: unit.project_id || null, requested: requestedInquiry,
+      });
+    }
+
     const { data: claimed, error: claimErr } = await supabaseAdmin
       .from('re_units')
       .update({ status: 'reserved' })
@@ -286,6 +302,7 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
           organization_id: req.orgId, unit_id, customer_id, sales_rep_id: sales_rep_id || null,
           commission_rate: repCommissionRate,
           property_type, tenancy_start_date, tenancy_end_date,
+          ...(inquiryLink.inquiryId ? { inquiry_id: inquiryLink.inquiryId } : {}),
         })
         .select()
         .single();
@@ -358,6 +375,7 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
         unit_id,
         customer_id,
         sales_rep_id: sales_rep_id || null,
+        inquiry_id: inquiryLink.inquiryId || null,
         property_type,
         tenancy_start_date,
         tenancy_end_date,
@@ -378,7 +396,10 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
       });
     }
 
-    res.status(201).json({ reservation, plan: planResult });
+    res.status(201).json({
+      reservation, plan: planResult,
+      inquiry_linked: inquiryLink.inquiryId ? { id: inquiryLink.inquiryId, auto: inquiryLink.auto } : null,
+    });
   } catch (e) { next(e); }
 });
 

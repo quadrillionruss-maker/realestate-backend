@@ -15,6 +15,13 @@ const REQUIRED = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'JWT_SECRET'];
 const PLACEHOLDER_JWT_SECRET = 'your-jwt-secret-minimum-32-characters';
 const MIN_JWT_SECRET_LENGTH = 32;
 
+// A positive integer from the environment, or the fallback for anything else
+// (unset, empty, zero, negative, not a number).
+function posInt(raw, fallback) {
+  const n = parseInt(raw, 10);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
 const env = {
   port: parseInt(process.env.PORT || '4000', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -75,6 +82,16 @@ const env = {
       const n = parseInt(process.env.ERASURE_RETENTION_YEARS || '6', 10);
       return Number.isInteger(n) && n >= 0 && n <= 50 ? n : 6;
     })(),
+    // PLACEHOLDER, PENDING LEGAL ADVICE: whole months of no activity after which a
+    // prospect (someone who asked and never reserved) is put in front of the owner as
+    // an erasure request. 0 switches the review off; anything unusable falls back to
+    // the default. It never deletes anything itself. See config/salesFunnel.js.
+    prospectRetentionMonths: (() => {
+      const raw = process.env.PROSPECT_RETENTION_MONTHS;
+      if (raw === undefined || raw === '') return 24;
+      const n = parseInt(raw, 10);
+      return Number.isInteger(n) && n >= 0 && n <= 240 ? n : 24;
+    })(),
   },
 
   // Transactional email. Absent → notifications are recorded as 'skipped'
@@ -90,15 +107,16 @@ const env = {
     senderId: process.env.TERMII_SENDER_ID || 'Archta',
   },
 
-  // WhatsApp Business (Meta Cloud API) — the platform's own business
-  // account, if this deployment runs one. Most workspaces configure their
-  // own instead (Settings → Notifications → WhatsApp, re_org_settings'
-  // whatsapp_* columns, migrations/024) the same way they can bring their
-  // own Paystack/Resend/Termii — see notificationService.resolveWhatsAppCredentials.
+  // WhatsApp Business (Meta Cloud API) — what is configured for the WHOLE
+  // DEPLOYMENT is only the inbound webhook's handshake and its signature check
+  // (the Meta App every developer's number is registered under). There are NO
+  // sending credentials here, by decision: every workspace connects its own
+  // WhatsApp Business number (Settings → WhatsApp, re_org_settings' whatsapp_*
+  // columns) and a workspace that has not sends nothing over WhatsApp. The
+  // WHATSAPP_TOKEN, WHATSAPP_PHONE_NUMBER_ID and WHATSAPP_BUSINESS_ACCOUNT_ID
+  // variables were removed with the platform fallback — see
+  // notificationService.resolveWhatsAppCredentials.
   whatsapp: {
-    token: process.env.WHATSAPP_TOKEN || '',
-    phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID || '',
-    businessAccountId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || '',
     // SECTION 9 — the shared secret Meta's webhook verification handshake
     // (GET /api/webhooks/whatsapp?hub.verify_token=...) is checked against.
     // One value for the whole deployment, not per workspace, because a
@@ -174,12 +192,28 @@ const env = {
     // runs. Hourly, not daily: a message scheduled for 2pm should not sit
     // unsent until the next morning's brief run.
     scheduledMessagesSchedule: process.env.RE_SCHEDULED_MESSAGES_CRON || '0 * * * *',
+    // Sales Velocity snapshots and recommendations, after the 07:00 job has settled the day.
+    salesVelocitySchedule: process.env.RE_SALES_VELOCITY_CRON || '30 7 * * *',
   },
 
   // 'core' | 'full' | '' — pdfAdapter picks by platform when this is unset;
   // set explicitly to force one engine for local diagnosis.
   pdf: {
     engine: (process.env.PDF_ENGINE || '').toLowerCase(),
+    // Shared-browser pool (pdfAdapter.js). PDF_POOL=false is the kill switch:
+    // every render goes back to launching its own Chromium, as it did before.
+    pooled: process.env.PDF_POOL !== 'false',
+    // Pages rendering at once against the shared browser.
+    maxConcurrent: posInt(process.env.PDF_MAX_CONCURRENT, 3),
+    // How long a render may WAIT for a free slot before it fails.
+    queueTimeoutMs: posInt(process.env.PDF_QUEUE_TIMEOUT_MS, 60_000),
+    // How long one render may HOLD a slot before it is abandoned.
+    renderTimeoutMs: posInt(process.env.PDF_RENDER_TIMEOUT_MS, 45_000),
+    // Close the shared browser after this long with nothing to render.
+    idleMs: posInt(process.env.PDF_IDLE_MS, 60_000),
+    // Replace the shared browser after this many renders (bounds Chromium's
+    // memory growth). The old one finishes what it has in flight first.
+    maxRendersPerBrowser: posInt(process.env.PDF_MAX_RENDERS_PER_BROWSER, 200),
   },
 
   overdue: {

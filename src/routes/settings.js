@@ -19,6 +19,7 @@ const { verifyPaystackKey } = require('../services/paystackService');
 const { sendTestEmail, sendTestSms, EMAIL_TEMPLATE_TYPES } = require('../services/notificationService');
 const { buildBackup } = require('../services/backupService');
 const vat = require('../services/vatService');
+const automation = require('../services/whatsappAutomationService');
 const router = express.Router();
 
 const SETTINGS_COLUMNS = `organization_id, company_name, logo_url, address, phone, website, registration_number,
@@ -652,11 +653,18 @@ router.post('/termii/test', requirePermission('settings.write'), async (req, res
 });
 
 // ── Per-workspace WhatsApp (Meta Cloud API) ─────────────────────────────
-// Same shape and the same owner-only gate as Paystack/Email/SMS above — see
-// notificationService.resolveWhatsAppCredentials for why there is no
-// platform-wide fallback the way Resend and Termii have one. Sending an
-// empty whatsapp_token clears it; omitting the field leaves whatever is
-// already saved untouched.
+// Same owner-only gate as Paystack/Email/SMS above, but unlike Resend and
+// Termii there is NO platform account behind it: a workspace sends over WhatsApp
+// only through the number it connects here (see
+// notificationService.resolveWhatsAppCredentials). Sending an empty
+// whatsapp_token clears it, which disconnects WhatsApp; omitting the field leaves
+// whatever is already saved untouched.
+//
+// ANY change to the connection (token, phone number id, business account id)
+// switches automatic sending off and clears the "test message succeeded" mark:
+// what was proven about the old connection says nothing about the new one.
+// Reconnecting never turns it back on — that needs a fresh test and an explicit
+// enable (routes/whatsapp.js). Clearing the token also tells the workspace admin.
 router.put('/whatsapp', requirePermission('settings.write'), async (req, res, next) => {
   try {
     const body = req.body || {};
@@ -699,12 +707,27 @@ router.put('/whatsapp', requirePermission('settings.write'), async (req, res, ne
       return res.status(400).json({ error: 'No updatable fields provided' });
     }
 
+    const { data: previous } = await supabaseAdmin
+      .from('re_org_settings')
+      .select('whatsapp_phone_number_id, whatsapp_business_account_id, whatsapp_token_last4')
+      .eq('organization_id', req.orgId).maybeSingle();
+    const wasConnected = Boolean(previous?.whatsapp_token_last4 && previous?.whatsapp_phone_number_id);
+
     const { data, error } = await supabaseAdmin
       .from('re_org_settings')
       .upsert(updates, { onConflict: 'organization_id' })
       .select('whatsapp_phone_number_id, whatsapp_business_account_id, whatsapp_token_last4, whatsapp_app_secret_last4')
       .single();
     if (error) throw error;
+
+    const nowConnected = Boolean(data.whatsapp_token_last4 && data.whatsapp_phone_number_id);
+    const connectionChanged = (body.whatsapp_token !== undefined && String(body.whatsapp_token || '').trim() !== '')
+      || (body.whatsapp_token !== undefined && wasConnected && !nowConnected)
+      || (previous?.whatsapp_phone_number_id || null) !== (data.whatsapp_phone_number_id || null)
+      || (previous?.whatsapp_business_account_id || null) !== (data.whatsapp_business_account_id || null);
+    if (connectionChanged) {
+      await automation.noteConnectionChange(req.orgId, { req, disconnected: wasConnected && !nowConnected });
+    }
 
     audit(req, {
       action: 'settings.whatsapp_updated',
@@ -728,6 +751,7 @@ router.put('/whatsapp', requirePermission('settings.write'), async (req, res, ne
       whatsapp_configured: !!data.whatsapp_token_last4,
       whatsapp_app_secret_last4: data.whatsapp_app_secret_last4,
       whatsapp_app_secret_configured: !!data.whatsapp_app_secret_last4,
+      automation: await automation.getState(req.orgId),
     });
   } catch (e) { next(e); }
 });

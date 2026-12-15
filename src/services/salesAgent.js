@@ -14,6 +14,7 @@
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const dealManager = require('./dealManager');
+const policy = require('./whatsappPolicy');
 
 const AGENT_NAME = 'sales_agent';
 const MAX_MESSAGES_PER_LEAD = 3;
@@ -86,7 +87,7 @@ async function fetchAllLeads(orgId) {
   for (;;) {
     const { data, error } = await supabaseAdmin
       .from('re_customers')
-      .select('id, full_name, phone, whatsapp_opt_out, created_at, re_reservations(status)')
+      .select('id, full_name, phone, whatsapp_opt_out, whatsapp_consent_status, created_at, re_reservations(status)')
       .eq('organization_id', orgId)
       .order('id', { ascending: true })
       .range(offset, offset + LEAD_PAGE_SIZE - 1);
@@ -99,11 +100,18 @@ async function fetchAllLeads(orgId) {
 }
 
 async function run(orgId) {
+  // Automatic sending off (or WhatsApp not connected): nothing to do, and no
+  // reason to read every buyer to find that out.
+  if (!(await dealManager.automationOpen(orgId))) return { sent: 0 };
   const leads = await fetchAllLeads(orgId);
 
   const asArray = (value) => (Array.isArray(value) ? value : value ? [value] : []);
   const unconverted = leads.filter(
+    // The audience: a phone, no live reservation, AND consent recorded as granted. A
+    // stored number is not consent; the same rule is re-checked per lead at send time
+    // (dealManager.clearance) and again by sendWhatsApp.
     (c) => c.phone && !asArray(c.re_reservations).some((r) => r.status !== 'cancelled')
+      && policy.effectiveConsent(c) === 'granted'
   );
   if (!unconverted.length) return { sent: 0 };
 
@@ -136,7 +144,7 @@ async function run(orgId) {
     // stops the SAME bucket firing twice were the cron ever to run twice in
     // one day.
     const result = await dealManager.sendWithClearance(orgId, AGENT_NAME, lead, {
-      template, body, actionType: `lead_${bucket}`,
+      template, body, actionType: `lead_${bucket}`, prospect: true,
     });
     if (result?.status === 'sent') sent += 1;
   });
