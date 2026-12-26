@@ -124,6 +124,28 @@ const privacyLimiter = rateLimit({
   message: { error: 'Too many attempts. Wait a few minutes and try again.' },
 });
 
+// Audit C1-L13 — every other write a buyer can make. Each used to rely on the global
+// limit alone (600 per 15 minutes per IP), so one portal link, or a script holding a
+// stolen one, could post hundreds of messages, forum posts or hardship requests into a
+// workspace's queues. Per buyer, keyed like the limiters above, with budgets no real
+// buyer comes near: a hardship or financing request is a once-in-a-while act (one
+// shared budget for both), a conversation is a few dozen messages at most.
+function buyerWriteLimiter(max, message) {
+  return rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => req.customer?.id || req.ip,
+    message: { error: message },
+  });
+}
+const requestLimiter = buyerWriteLimiter(6, 'Too many requests sent. Wait a few minutes and try again.');
+const messageLimiter = buyerWriteLimiter(30, 'Too many messages. Wait a few minutes and try again.');
+const communityLimiter = buyerWriteLimiter(30, 'Too many community actions. Wait a few minutes and try again.');
+const notificationReadLimiter = buyerWriteLimiter(120, 'Too many requests. Wait a few minutes and try again.');
+const surveyLimiter = buyerWriteLimiter(6, 'Too many survey submissions. Wait a few minutes and try again.');
+
 // A genuinely broken screen can re-render (and re-throw) on every retry or
 // route change — bounded so that doesn't turn into a flood, not because a
 // real buyer is expected to ever get near this. Same budget and reasoning
@@ -348,7 +370,7 @@ router.get('/statement/:reservationId', statementLimiter, async (req, res, next)
 // portal's own UI already hides the button in the same case — that hiding
 // is presentation only, the same rule every other permission check in this
 // product follows.
-router.post('/hardship-request/:reservationId', async (req, res, next) => {
+router.post('/hardship-request/:reservationId', requestLimiter, async (req, res, next) => {
   try {
     await portal.assertOwnsReservation(req.customer, req.params.reservationId);
     const data = await hardship.requestPause(req.customer, req.params.reservationId, {
@@ -372,7 +394,7 @@ router.get('/messages/:reservationId', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-router.post('/messages/:reservationId', async (req, res, next) => {
+router.post('/messages/:reservationId', messageLimiter, async (req, res, next) => {
   try {
     await portal.assertOwnsReservation(req.customer, req.params.reservationId);
     const data = await messages.sendFromBuyer(req.customer, req.body?.message);
@@ -384,7 +406,7 @@ router.post('/messages/:reservationId', async (req, res, next) => {
 // is re-checked server-side inside financingService.requestFinancing even
 // though the portal UI already hides the button in the same case — the
 // same "hiding is presentation only" rule every gate in this product follows.
-router.post('/financing-request/:reservationId', async (req, res, next) => {
+router.post('/financing-request/:reservationId', requestLimiter, async (req, res, next) => {
   try {
     await portal.assertOwnsReservation(req.customer, req.params.reservationId);
     const data = await financing.requestFinancing(req.customer, req.params.reservationId, {
@@ -445,7 +467,7 @@ router.get('/community/:projectId', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-router.post('/community/:projectId', async (req, res, next) => {
+router.post('/community/:projectId', communityLimiter, async (req, res, next) => {
   try {
     const data = await community.createPost(req.customer, req.params.projectId, req.body?.content);
     res.status(201).json(data);
@@ -463,14 +485,14 @@ router.get('/community/:projectId/referral-leaderboard', async (req, res, next) 
   } catch (e) { next(e); }
 });
 
-router.post('/community/post/:postId/reply', async (req, res, next) => {
+router.post('/community/post/:postId/reply', communityLimiter, async (req, res, next) => {
   try {
     const data = await community.createReply(req.customer, req.params.postId, req.body?.content);
     res.status(201).json(data);
   } catch (e) { next(e); }
 });
 
-router.delete('/community/post/:postId', async (req, res, next) => {
+router.delete('/community/post/:postId', communityLimiter, async (req, res, next) => {
   try {
     const result = await community.deleteOwnPost(req.customer, req.params.postId);
     if (result.notFound) return res.status(404).json({ error: 'Post not found' });
@@ -482,7 +504,7 @@ router.delete('/community/post/:postId', async (req, res, next) => {
 // for staff review. Files a task and an audit entry; never deletes or hides
 // anything itself (moderateDelete/setPinned above remain the only actions
 // that do).
-router.post('/community/post/:postId/report', async (req, res, next) => {
+router.post('/community/post/:postId/report', communityLimiter, async (req, res, next) => {
   try {
     const data = await community.reportPost(req.customer, req.params.postId, req.body?.reason);
     res.status(201).json(data);
@@ -500,7 +522,7 @@ router.get('/notifications/:reservationId', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-router.post('/notifications/:reservationId/:id/read', async (req, res, next) => {
+router.post('/notifications/:reservationId/:id/read', notificationReadLimiter, async (req, res, next) => {
   try {
     await portal.assertOwnsReservation(req.customer, req.params.reservationId);
     await portalNotifications.markRead(req.customer.organization_id, req.customer.id, req.params.id);
@@ -511,7 +533,7 @@ router.post('/notifications/:reservationId/:id/read', async (req, res, next) => 
 // SECTION 18 — the survey page's own submit. No auth beyond the portal
 // token every route here already requires; assertOwnsReservation is what
 // stops a buyer submitting scores against a reservation that isn't theirs.
-router.post('/survey/:reservationId', async (req, res, next) => {
+router.post('/survey/:reservationId', surveyLimiter, async (req, res, next) => {
   try {
     await portal.assertOwnsReservation(req.customer, req.params.reservationId);
     const result = await satisfactionSurvey.submit(req.customer.organization_id, req.params.reservationId, req.customer.id, {

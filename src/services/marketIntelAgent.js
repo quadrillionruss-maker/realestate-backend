@@ -15,6 +15,7 @@ const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosToday, lagosParts } = require('./overdueService');
 const dealManager = require('./dealManager');
+const aiUsage = require('./aiUsage');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
@@ -137,11 +138,17 @@ async function generateReport(orgId) {
 
   let report;
   let generatedBy = 'ai';
+  let quota = null;
   if (!state.projects.length) {
     report = { summary: 'No active projects to report market intelligence against.', signals: [] };
     generatedBy = 'fallback';
   } else if (!env.openai.apiKey) {
     report = buildFallback();
+    generatedBy = 'fallback';
+  } else if (!(quota = await aiUsage.takeModelCall(orgId, 'market_intel')).allowed) {
+    // #19 (C2-M5): the workspace's stored daily allowance (config/aiCaps.js).
+    report = buildFallback();
+    report.model_error = quota.reason === 'daily_cap' ? "This workspace's AI allowance for today is used up." : 'The AI allowance could not be checked.';
     generatedBy = 'fallback';
   } else {
     try {

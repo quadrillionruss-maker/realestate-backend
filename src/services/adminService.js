@@ -13,10 +13,16 @@
 
 const crypto = require('crypto');
 const { supabaseAdmin: db, supabaseRaw } = require('../middleware/orgContext');
-const { hashPassword, issueToken, MIN_PASSWORD_LENGTH, activeOrgIdsFor } = require('./authService');
+const { hashPassword, issueToken, MIN_PASSWORD_LENGTH, activeOrgIdsFor, IMPERSONATION_TTL_SECONDS } = require('./authService');
 const { auditSystem } = require('./auditService');
+const documentStorage = require('./documentStorage');
+const env = require('../config/env');
 const featureUsageService = require('./featureUsageService');
 const notify = require('./notificationService');
+const planRules = require('./planRules');
+const planAdmin = require('./planAdminService');
+const { lagosToday } = require('./overdueService');
+const { monthStartOfDate, lagosDayStartInstant } = require('../utils/lagosTime');
 
 const notFound = (message) => Object.assign(new Error(message), { statusCode: 404 });
 const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
@@ -154,6 +160,13 @@ async function listWorkspaces() {
     if (!lastBriefByOrg.has(row.organization_id)) lastBriefByOrg.set(row.organization_id, row.created_at);
   }
   const settingsByOrg = new Map((settings || []).map((s) => [s.organization_id, s]));
+  // The portal footer switch (migrations/119). Read on its own and tolerantly: on a database
+  // that has not run 119 the column is missing, and the workspace list must still load.
+  const { data: brandRows } = await supabaseRaw.from('re_org_settings').select('organization_id, show_powered_by');
+  for (const r of brandRows || []) {
+    const entry = settingsByOrg.get(r.organization_id);
+    if (entry) entry.show_powered_by = r.show_powered_by;
+  }
 
   const rows = (teams || []).map((team) => {
     const owner = team.owner_id ? userById.get(team.owner_id) : null;
@@ -186,6 +199,14 @@ async function listWorkspaces() {
     }));
   }
 
+  // Plan, status and renewal for each workspace (no current row = a pilot). Tolerant: a
+  // database that has not run migrations/120 still lists its workspaces.
+  const planByOrg = await planAdmin.summariesFor(rows.map((r) => r.organization_id)).catch((err) => {
+    console.warn('[admin] could not read plans for the workspace list:', err.message);
+    return new Map();
+  });
+  for (const row of rows) Object.assign(row, { plan_info: planByOrg.get(row.organization_id) || null });
+
   return rows.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 }
 
@@ -210,6 +231,7 @@ function workspaceRow({
     agent_actions_7d: agentActionCounts.get(orgId) || 0,
     whatsapp_configured: Boolean(orgSettings?.whatsapp_token_encrypted),
     paystack_configured: Boolean(orgSettings?.paystack_secret_key_encrypted),
+    show_powered_by: orgSettings?.show_powered_by !== false,
   };
 }
 
@@ -318,7 +340,7 @@ async function hardDeleteUser(userId) {
 
   const { data: memberships, error: memErr } = await supabaseRaw
     .from('team_members')
-    .select('team_id, status')
+    .select('team_id, status, role')
     .eq('user_id', userId);
   if (memErr) throw memErr;
 
@@ -333,16 +355,79 @@ async function hardDeleteUser(userId) {
   // left completely alone.
   const orgsToWipe = [];
   for (const teamId of activeTeamIds) {
-    const { count } = await supabaseRaw
+    // Audit C1-M2: the count's error used to go unread, and an unread count is
+    // undefined — which read as "nobody else is here" and wiped a workspace that
+    // still had members. A count that cannot be read stops the delete.
+    const { count, error: countErr } = await supabaseRaw
       .from('team_members')
       .select('user_id', { count: 'exact', head: true })
       .eq('team_id', teamId)
       .eq('status', 'active')
       .neq('user_id', userId);
-    if (!count) orgsToWipe.push(teamId);
+    if (countErr) throw countErr;
+    if (typeof count !== 'number') {
+      throw new Error('Could not count the other members of one of this user\'s workspaces. Nothing was deleted.');
+    }
+    if (count === 0) orgsToWipe.push(teamId);
   }
-  if (!activeTeamIds.length) orgsToWipe.push(userId); // solo account: org id is their own id
+
+  // The user's own id is a workspace too: their solo one, and, for anyone who
+  // converted it to a team before migration 111, rows that conversion left behind
+  // (scripts/find-stranded-solo-rows.sql). Audit C1-M6: it used to be wiped only
+  // for someone in no team at all, so a team member's old solo rows outlived the
+  // account. It is now wiped unless the person is still in a team AND the id was
+  // converted into a workspace that stays: then those rows may be that workspace's
+  // own history and are left for a person to move or clear. Files under the id are
+  // removed only when no workspace that stays came from it, because a converted
+  // workspace's older files are still filed under the old id (the move rewrites
+  // rows, not storage paths).
+  const { data: conversions, error: convErr } = await supabaseRaw
+    .from('re_audit_log')
+    .select('organization_id')
+    .eq('action', 'team.created')
+    .eq('metadata->>previous_organization_id', userId);
+  if (convErr) throw convErr;
+  const convertedIntoStaying = (conversions || []).some((c) => !orgsToWipe.includes(c.organization_id));
+  if (!activeTeamIds.length || !convertedIntoStaying) orgsToWipe.push(userId);
   const orgsToWipeSet = new Set(orgsToWipe);
+
+  // Audit C1-L7: deleting the owner of a workspace that stays (other people are
+  // still active in it) used to set teams.owner_id to null (its foreign key is
+  // ON DELETE SET NULL), leaving nobody able to do anything owner-only. Refused,
+  // before anything is written or wiped: ownership moves first.
+  const { data: ownedTeams, error: ownedErr } = await supabaseRaw
+    .from('teams')
+    .select('id')
+    .eq('owner_id', userId);
+  if (ownedErr) throw ownedErr;
+  const ownerOfStaying = [
+    ...(ownedTeams || []).map((t) => t.id),
+    ...(memberships || []).filter((m) => m.status === 'active' && m.role === 'owner').map((m) => m.team_id),
+  ].filter((teamId) => !orgsToWipeSet.has(teamId));
+  if (ownerOfStaying.length) {
+    throw conflict(
+      `Cannot delete this user: they own ${new Set(ownerOfStaying).size === 1 ? 'a workspace' : `${new Set(ownerOfStaying).size} workspaces`} that other people still use. `
+      + 'Have them transfer ownership first (Settings → Team → Transfer ownership), or remove the other members.'
+    );
+  }
+
+  // Read before anything is written, used after (audit C1-M6). Construction
+  // photos are filed by project, not by workspace, and the projects are gone
+  // once a workspace is wiped. A group this person owns can never be used again
+  // once they are gone (nothing reassigns a group's owner); deleting it detaches
+  // its branches, which keep everything (teams.parent_organization_id is ON
+  // DELETE SET NULL), and removes its access grants (ON DELETE CASCADE).
+  const projectIdsByOrg = new Map();
+  for (const orgId of orgsToWipe) {
+    const { data: projects, error: projErr } = await supabaseRaw
+      .from('re_projects').select('id').eq('organization_id', orgId);
+    if (projErr) throw projErr;
+    projectIdsByOrg.set(orgId, (projects || []).map((p) => p.id));
+  }
+  const { data: ownedGroups, error: groupsErr } = await supabaseRaw
+    .from('parent_organizations').select('id').eq('owner_id', userId);
+  if (groupsErr) throw groupsErr;
+  const groupIds = (ownedGroups || []).map((g) => g.id);
 
   // TASK 3 AUDIT FIX (Critical #3) — every workspace this user is (or was)
   // an active member of gets a durable record that they were removed, not
@@ -362,6 +447,8 @@ async function hardDeleteUser(userId) {
     });
   }
 
+  let storageRemoved = 0;
+  const storageFailed = [];
   for (const orgId of orgsToWipe) {
     // TASK 3 AUDIT FIX (Critical #2) — this used to write into the org's own
     // re_audit_log, which admin_wipe_organization's own last statement then
@@ -377,6 +464,13 @@ async function hardDeleteUser(userId) {
     const { data: wipeCounts, error: wipeErr } = await supabaseRaw.rpc('admin_wipe_organization', { target_org_id: orgId });
     if (wipeErr) throw wipeErr;
     console.log(`[admin] wiped organization ${orgId}:`, JSON.stringify(wipeCounts));
+
+    // The rows are gone; now the files (audit C1-M6). Never fails the delete.
+    const files = await removeWorkspaceStorage(orgId, projectIdsByOrg.get(orgId) || [], {
+      ownFolders: orgId !== userId || !convertedIntoStaying,
+    });
+    storageRemoved += files.removed;
+    storageFailed.push(...files.failed);
   }
 
   // Now the user row itself. team_members cascades (ON DELETE CASCADE); a
@@ -398,14 +492,80 @@ async function hardDeleteUser(userId) {
     throw deleteErr;
   }
 
+  // After the account is gone (audit C1-M6): their profile photo, and the groups
+  // they owned. The delete has happened; neither may fail it, and each is reported.
+  const avatar = await documentStorage.removeObjectsUnder([`avatars/${userId}/`], { bucket: documentStorage.PUBLIC_ASSETS_BUCKET });
+  storageRemoved += avatar.removed;
+  storageFailed.push(...avatar.failed.map((f) => `${documentStorage.PUBLIC_ASSETS_BUCKET}:${f}`));
+
+  let groupsDeleted = 0;
+  if (groupIds.length) {
+    const { data: gone, error: groupDelErr } = await supabaseRaw
+      .from('parent_organizations').delete().in('id', groupIds).select('id');
+    if (groupDelErr) console.error(`[admin] user ${userId}: could not delete the ${groupIds.length} group(s) they owned:`, groupDelErr.message);
+    else groupsDeleted = (gone || []).length;
+    await logAdminAction({
+      action: 'admin.group_deleted',
+      targetUserEmail: user.email,
+      summary: `${groupsDeleted} of ${groupIds.length} group(s) deleted with their owner; their branches stay, detached.`,
+      metadata: { group_ids: groupIds, deleted: groupsDeleted },
+    });
+  }
+  if (storageFailed.length) {
+    // Bucket and folder names are ids, not personal data.
+    console.error(`[admin] user ${userId}: ${storageFailed.length} storage folder(s) could not be cleared: ${storageFailed.join(', ')}`);
+  }
+
   // TASK 3 AUDIT FIX (Important #7) — user.email removed from this line.
   // console.log reaches Render's ephemeral, non-access-controlled log
   // retention; a feature built to satisfy a right-to-erasure request must
   // not itself write the erased person's email there. userId is a stable,
   // non-PII identifier and is enough to correlate with the durable records
   // above (re_admin_actions for a wipe, re_audit_log for a shared removal).
-  console.log(`[admin] hard-deleted user ${userId}; wiped ${orgsToWipe.length} workspace(s)`);
-  return { deleted_user: user.email, workspaces_wiped: orgsToWipe.length };
+  console.log(`[admin] hard-deleted user ${userId}; wiped ${orgsToWipe.length} workspace(s); removed ${storageRemoved} stored file(s)`);
+  return {
+    deleted_user: user.email,
+    workspaces_wiped: orgsToWipe.length,
+    storage_removed: storageRemoved,
+    storage_failed: storageFailed.length,
+    groups_deleted: groupsDeleted,
+    // The old personal id became a workspace that stays: the files under it (that
+    // workspace's older ones) were kept, and so were its rows if the person was
+    // still in a team; scripts/find-stranded-solo-rows.sql shows what is left.
+    personal_workspace_kept: convertedIntoStaying,
+  };
+}
+
+// Every file a wiped workspace stored (audit C1-M6): its tree in the private
+// documents bucket, its unit media in the public media bucket, its backups, its
+// logo, and its construction photos, which are filed by project. Never throws;
+// returns what went and the folders that could not be cleared. ownFolders false
+// keeps everything filed under the workspace id itself (see hardDeleteUser).
+async function removeWorkspaceStorage(orgId, projectIds, { ownFolders = true } = {}) {
+  // Construction photos: the older ones are filed by project alone; newer ones (C2-L3)
+  // under the workspace, which the ${orgId}/ prefix below clears — named here too for
+  // the case that keeps the workspace's own folders.
+  const plan = [[documentStorage.MEDIA_BUCKET, [
+    ...projectIds.map((id) => `construction/${id}/`),
+    ...(ownFolders ? [] : projectIds.map((id) => `${orgId}/construction/${id}/`)),
+  ]]];
+  if (ownFolders) {
+    plan.push(
+      [documentStorage.BUCKET, [`${orgId}/`]],
+      [documentStorage.MEDIA_BUCKET, [`${orgId}/`]],
+      [env.storage.backupsBucket, [`${orgId}/`]],
+      [documentStorage.PUBLIC_ASSETS_BUCKET, [`logos/${orgId}/`]],
+    );
+  }
+  let removed = 0;
+  const failed = [];
+  for (const [bucket, prefixes] of plan) {
+    if (!prefixes.length) continue;
+    const result = await documentStorage.removeObjectsUnder(prefixes, { bucket });
+    removed += result.removed;
+    failed.push(...result.failed.map((f) => `${bucket}:${f}`));
+  }
+  return { removed, failed };
 }
 
 // ── Impersonate ─────────────────────────────────────────────────────────────
@@ -416,17 +576,19 @@ async function hardDeleteUser(userId) {
 // respects a lock/removal that happens later the same way every other token
 // does (src/middleware/auth.js).
 //
-// Single source of truth for the TTL, in both the form jwt.sign wants and the
-// form the API response wants — a previous version of this function signed
-// with issueToken(owner) alone (no override existed on that function at all),
-// so the token was silently a full 30-day session while the response claimed
-// 2 hours. Deriving IMPERSONATE_TTL_SECONDS from the same string jwt.sign
-// consumes means the two can never drift apart again.
-const IMPERSONATE_TTL = '2h';
-const IMPERSONATE_TTL_SECONDS = 2 * 60 * 60;
+// Audit C1-M13 (the user's ruling): the token is MARKED (imp, authService.issueToken)
+// and lasts 30 minutes at most — the lifetime comes from authService, which the
+// middleware also enforces, so the response and the token cannot drift apart. While
+// it is used: every audit entry and session row names the administrator, the app shows
+// a banner, and the owner's password, email, 2FA, sign-in methods, sessions and
+// ownership cannot be changed (middleware/auth.refuseWhileImpersonating). The owner is
+// told by email when it can be delivered, otherwise by an in-app notification.
+const IMPERSONATE_TTL_MINUTES = IMPERSONATION_TTL_SECONDS / 60;
 
 async function impersonateWorkspace(orgId) {
-  const { data: team } = await supabaseRaw.from('teams').select('id, owner_id').eq('id', orgId).maybeSingle();
+  const { data: team, error: teamErr } = await supabaseRaw.from('teams').select('id, owner_id').eq('id', orgId).maybeSingle();
+  // A failed read is not "a solo workspace": the owner would be taken to be orgId.
+  if (teamErr) throw teamErr;
 
   const ownerId = team ? team.owner_id : orgId; // no team row → orgId IS the (solo) owner's user id
   if (!ownerId) throw notFound('This workspace has no owner to impersonate.');
@@ -435,7 +597,7 @@ async function impersonateWorkspace(orgId) {
   if (error) throw error;
   if (!owner) throw notFound('Workspace owner not found.');
 
-  const token = issueToken(owner, { expiresIn: IMPERSONATE_TTL });
+  const token = issueToken(owner, { impersonation: true });
 
   // The single most sensitive action this dashboard exposes — minting a
   // working credential indistinguishable from the real owner's own session —
@@ -448,7 +610,8 @@ async function impersonateWorkspace(orgId) {
     action: 'admin.workspace_impersonated',
     entityType: 'organization',
     entityId: null,
-    summary: `Platform admin impersonated workspace owner ${owner.email} for up to ${IMPERSONATE_TTL}.`,
+    summary: `Platform admin impersonated workspace owner ${owner.email} for up to ${IMPERSONATE_TTL_MINUTES} minutes.`,
+    metadata: { expires_in_seconds: IMPERSONATION_TTL_SECONDS },
   });
   console.log(`[admin] impersonation token issued for workspace ${orgId} (owner ${ownerId})`);
 
@@ -463,14 +626,15 @@ async function impersonateWorkspace(orgId) {
   const accessedAt = new Date().toLocaleString('en-GB', {
     day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Africa/Lagos',
   });
-  await notify.sendEmail({
+  const emailed = await notify.sendEmail({
     orgId,
     to: owner.email,
     subject: 'Your Archta account was accessed by an administrator',
     html: notify.emailShell({
       heading: 'Administrator access notice',
-      intro: `Your account was accessed by an Archta administrator at ${accessedAt} (Africa/Lagos time). `
-        + 'This is a routine support action and does not change your password or any of your data. '
+      intro: `Your account was accessed by an Archta administrator at ${accessedAt} (Africa/Lagos time), `
+        + `for up to ${IMPERSONATE_TTL_MINUTES} minutes. Anything they do is recorded in your Log Book as the administrator's, `
+        + 'and they cannot change your password, email, two-factor sign-in or ownership. '
         + 'If you were not expecting this, contact support.',
       // Overrides emailShell's default footer ("...on behalf of your
       // property developer") — backwards for this one email: the
@@ -480,9 +644,22 @@ async function impersonateWorkspace(orgId) {
     }),
     relatedType: 'organization',
     relatedId: orgId,
-  });
+  }).catch(() => ({ status: 'failed' }));
 
-  return { token, user_email: owner.email, expires_in_seconds: IMPERSONATE_TTL_SECONDS };
+  // The user's ruling: email if it can be delivered, otherwise an in-app notice. sendEmail
+  // answers 'sent' only when the provider accepted it ('skipped' without a key, 'failed'
+  // on a refusal — a sandboxed Resend account refuses every address but its owner's).
+  let notice = emailed && emailed.status === 'sent' ? 'email' : null;
+  if (!notice) {
+    const inApp = await require('./pushService').notify(orgId, [owner.id], {
+      title: 'An Archta administrator opened your account',
+      body: `At ${accessedAt} (Lagos), for up to ${IMPERSONATE_TTL_MINUTES} minutes. What they do is in your Log Book as the administrator's.`,
+      url: '#/logs',
+    }).catch(() => ({ logged: 0 }));
+    notice = inApp && inApp.logged ? 'in_app' : 'none';
+  }
+
+  return { token, user_email: owner.email, expires_in_seconds: IMPERSONATION_TTL_SECONDS, owner_notified_by: notice };
 }
 
 // Runs the same generateDailyBrief() jobs/daily.js calls at 07:00, on demand,
@@ -548,6 +725,46 @@ async function resetBriefCache(orgId) {
   });
 
   return { cleared: Boolean(count) };
+}
+
+// ── The portal's "Powered by Archta" line ────────────────────────────────────
+// Shown by default. A workspace can read it and cannot write it: this is the only place it
+// changes, behind ADMIN_SECRET. A later plan will decide who else may; there is no plan system
+// yet, so there is deliberately nothing here that looks like one.
+async function setPoweredBy(orgId, show) {
+  if (typeof show !== 'boolean') throw badRequest('show_powered_by must be true or false.');
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(orgId))) throw badRequest('Workspace id must be a UUID.');
+  const [{ data: team }, { data: soloUser }] = await Promise.all([
+    supabaseRaw.from('teams').select('id').eq('id', orgId).maybeSingle(),
+    supabaseRaw.from('users').select('id').eq('id', orgId).maybeSingle(),
+  ]);
+  if (!team && !soloUser) throw notFound('Workspace not found.');
+
+  const { error } = await supabaseRaw
+    .from('re_org_settings')
+    .upsert({ organization_id: orgId, show_powered_by: show }, { onConflict: 'organization_id' });
+  if (error) {
+    if (require('./brandingService').isMissingBrandColumn(error)) throw Object.assign(new Error('Migration 119 has not been applied yet.'), { statusCode: 503 });
+    throw error;
+  }
+
+  // The workspace's own log names the field and nothing else; the platform's record says which way.
+  await auditSystem({
+    orgId,
+    actorKind: 'admin',
+    action: 'admin.portal_branding_changed',
+    entityType: 're_org_settings',
+    entityId: orgId,
+    summary: 'Platform admin changed portal branding',
+    metadata: { fields: ['show_powered_by'] },
+  });
+  await logAdminAction({
+    action: 'portal_branding_changed',
+    targetOrgId: orgId,
+    summary: show ? 'Showed "Powered by Archta" on the portal' : 'Hid "Powered by Archta" on the portal',
+    metadata: { show_powered_by: show },
+  });
+  return { show_powered_by: show };
 }
 
 // ── Agents ──────────────────────────────────────────────────────────────────
@@ -626,7 +843,7 @@ async function notificationStats() {
 // The scheduled jobs jobs/daily.js records into re_cron_runs. The newest row
 // overall is nearly always an hourly one, so on its own it hid a bad morning
 // within the hour; each job's own latest run is read separately.
-const CRON_JOB_NAMES = ['daily_brief', 'evening_sweep', 'scheduled_messages', 'scheduled_campaigns'];
+const CRON_JOB_NAMES = ['daily_brief', 'evening_sweep', 'scheduled_messages', 'scheduled_campaigns', 'outright_pay_by', 'sales_velocity_snapshot'];
 
 async function latestCronRuns() {
   const results = await Promise.all(CRON_JOB_NAMES.map((name) =>
@@ -639,22 +856,61 @@ async function latestCronRuns() {
   return rows;
 }
 
+// Whether this database is as new as the code (services/schemaGuard.js), looked at afresh: the Health tab
+// is the one place an operator is asking, so it never reads the cached verdict. Never throws: Health
+// must still draw when the look itself fails.
+async function schemaStatus() {
+  const env = require('../config/env');
+  const base = { enforced: Boolean(env.schemaGuard.enforce), skipped: Boolean(env.schemaGuard.skip) };
+  try {
+    const s = await require('./schemaGuard').guard().check({ force: true });
+    return {
+      ...base,
+      status: s.status,
+      reason: s.reason || null,
+      pending: s.pending || [],
+      missing: s.missing || [],
+      unregistered: (s.unregistered || []).map((f) => f.file),
+      newest_file: s.newest_file || null,
+      newest_applied: s.newest_applied === undefined ? null : s.newest_applied,
+      objects_checked: Boolean(s.objects_checked),
+      checked_at: s.checked_at ? new Date(s.checked_at).toISOString() : null,
+    };
+  } catch (e) {
+    return { ...base, status: 'unknown', reason: e && e.message ? e.message : 'could not check', pending: [], missing: [], unregistered: [], objects_checked: false };
+  }
+}
+
 async function health() {
-  const [{ data: lastRun }, { count: openaiCalls }, { count: failedWebhooks }, migrations, cronJobs] = await Promise.all([
+  const [{ data: lastRun }, { count: openaiCalls }, { count: failedWebhooks }, migrations, cronJobs, storage, schema] = await Promise.all([
     supabaseRaw.from('re_cron_runs').select('*').order('started_at', { ascending: false }).limit(1),
     supabaseRaw.from('re_agent_actions').select('id', { count: 'exact', head: true }).gte('created_at', startOfMonth()),
     supabaseRaw.from('re_notifications').select('id', { count: 'exact', head: true })
       .eq('status', 'failed').gte('created_at', sevenDaysAgo()),
     migrationStatus(),
     latestCronRuns(),
+    require('./documentStorage').storageStatus(),
+    schemaStatus(),
   ]);
 
   return {
+    // Is the database as new as the code, and if not, which migrations and which objects.
+    schema,
     last_cron_run: lastRun?.[0] || null,
     cron_jobs: cronJobs,
+    // Whether the jobs are REGISTERED in this process (running / off (RE_DISABLE_CRON) / not started)
+    // and which schedules are, not just the switch (jobs/jobsState.js). Per instance.
+    jobs_state: require('../jobs/jobsState').snapshot(),
     openai_calls_this_month: openaiCalls || 0,
     failed_webhooks_7d: failedWebhooks || 0,
     migrations,
+    storage,
+    // Audit C1-M11: unhandled rejections this process has survived since it started
+    // (each is also in the error feed, as "PROCESS unhandledRejection"). Per instance.
+    process: require('../utils/processGuards').snapshot(),
+    // Audit C2-L11: whether the OpenAI model named by OPENAI_BRIEF_MODEL is one the key
+    // can use, as checked at startup (POST /admin/ai-model-check checks again).
+    ai_model: require('./aiModelCheck').status(),
   };
 }
 
@@ -725,76 +981,55 @@ function version() {
 // Archta, tracked in re_subscriptions (migrations/052), a platform-wide
 // table this file is the only reader of.
 async function revenue() {
-  const monthStartIso = startOfMonth();
+  const today = lagosToday();
+  const thisMonth = monthStartOfDate(today);
+  const monthStartIso = lagosDayStartInstant(thisMonth);
 
-  const [{ data: active, error: activeErr }, { data: endedThisMonth, error: endedErr }, { data: activeStartOfMonth, error: startErr }, { data: allSubs, error: allErr }] = await Promise.all([
-    supabaseRaw.from('re_subscriptions').select('organization_id, plan, monthly_amount').is('ended_at', null),
-    supabaseRaw.from('re_subscriptions').select('id').gte('ended_at', monthStartIso),
-    // "Active at the start of this month" — started before this month began,
-    // and either still active or only ended on/after this month began. This
-    // is the denominator both churn_rate and monthly_growth_rate below read
-    // from, so the two numbers describe the same baseline.
-    supabaseRaw.from('re_subscriptions').select('monthly_amount')
+  // The twelve Lagos months ending with this one, each as the instants it spans.
+  const monthStarts = [];
+  for (let i = 11; i >= 0; i -= 1) {
+    const [y, m] = thisMonth.split('-').map(Number);
+    const d = new Date(Date.UTC(y, m - 1 - i, 1));
+    const next = new Date(Date.UTC(y, m - i, 1));
+    const key = (x) => `${x.getUTCFullYear()}-${String(x.getUTCMonth() + 1).padStart(2, '0')}`;
+    monthStarts.push({ month: key(d), start: lagosDayStartInstant(`${key(d)}-01`), end: lagosDayStartInstant(`${key(next)}-01`) });
+  }
+
+  const [{ data: current, error: currentErr }, { data: atMonthStart, error: startErr }, { data: history, error: historyErr }] = await Promise.all([
+    // Every current subscription, with what the status rules need (a pilot or a lapsed
+    // workspace is not "paying" — see planRules.computeRevenue).
+    supabaseRaw.from('re_subscriptions')
+      .select('organization_id, plan, monthly_amount, status, renewal_date, grace_until, founding_lock').is('ended_at', null),
+    // "Active at the start of this month" — the baseline churn and growth both read, so the
+    // two numbers describe the same moment.
+    supabaseRaw.from('re_subscriptions').select('organization_id, plan, monthly_amount')
       .lt('started_at', monthStartIso)
       .or(`ended_at.is.null,ended_at.gte.${monthStartIso}`),
-    // Every subscription this workspace has ever had, for the 12-month MRR
-    // chart below — cheaper to read once and bucket in memory than to run
-    // twelve separate range queries.
-    supabaseRaw.from('re_subscriptions').select('monthly_amount, started_at, ended_at'),
+    // Every subscription period there has ever been, for the 12-month trend — cheaper to read
+    // once and bucket in memory than twelve range queries.
+    supabaseRaw.from('re_subscriptions').select('plan, monthly_amount, started_at, ended_at'),
   ]);
-  if (activeErr) throw activeErr;
-  if (endedErr) throw endedErr;
+  // A database that has not run migrations/120 has none of the status / renewal columns. The
+  // Revenue tab must not 500 for that (found on staging): fall back to what 052 holds — every
+  // current row is "active", and the two retired plan names (founder, scale) read as growth, the
+  // same conversion 120 makes. MRR is then what it was before plans existed.
+  const missing = (err) => err && require('./entitlements').isMissingSchema(err);
+  if (missing(currentErr) || missing(startErr) || missing(historyErr)) {
+    const legacy = (rows) => (rows || []).map((r) => ({ ...r, plan: r.plan === 'founder' || r.plan === 'scale' ? 'growth' : r.plan }));
+    const [cur, start, hist] = await Promise.all([
+      supabaseRaw.from('re_subscriptions').select('organization_id, plan, monthly_amount').is('ended_at', null),
+      supabaseRaw.from('re_subscriptions').select('organization_id, plan, monthly_amount')
+        .lt('started_at', monthStartIso).or(`ended_at.is.null,ended_at.gte.${monthStartIso}`),
+      supabaseRaw.from('re_subscriptions').select('plan, monthly_amount, started_at, ended_at'),
+    ]);
+    for (const r of [cur, start, hist]) if (r.error) throw r.error;
+    return planRules.computeRevenue({ current: legacy(cur.data), atMonthStart: legacy(start.data), history: legacy(hist.data), today, monthStarts });
+  }
+  if (currentErr) throw currentErr;
   if (startErr) throw startErr;
-  if (allErr) throw allErr;
+  if (historyErr) throw historyErr;
 
-  const activeRows = active || [];
-  const mrr = round2(activeRows.reduce((sum, r) => sum + Number(r.monthly_amount || 0), 0));
-  const payingCustomers = activeRows.length;
-  const mrrStartOfMonth = round2((activeStartOfMonth || []).reduce((sum, r) => sum + Number(r.monthly_amount || 0), 0));
-  const activeCountStartOfMonth = (activeStartOfMonth || []).length;
-
-  const mrrByPlan = {};
-  for (const row of activeRows) {
-    mrrByPlan[row.plan] = round2((mrrByPlan[row.plan] || 0) + Number(row.monthly_amount || 0));
-  }
-
-  // 12-month MRR trend. A subscription counts toward a given month if it
-  // was active at ANY point during that month — started on or before the
-  // month's last day, and either still active or ended after the month's
-  // first day.
-  const now = new Date();
-  const monthlyMrr = [];
-  for (let i = 11; i >= 0; i -= 1) {
-    const monthDate = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    const monthStart = monthDate.toISOString();
-    const monthEnd = new Date(monthDate.getFullYear(), monthDate.getMonth() + 1, 1).toISOString();
-    const monthMrr = (allSubs || [])
-      .filter((r) => r.started_at < monthEnd && (!r.ended_at || r.ended_at > monthStart))
-      .reduce((sum, r) => sum + Number(r.monthly_amount || 0), 0);
-    monthlyMrr.push({ month: monthStart.slice(0, 7), mrr: round2(monthMrr) });
-  }
-
-  return {
-    mrr,
-    total_paying_customers: payingCustomers,
-    average_revenue_per_customer: payingCustomers ? round2(mrr / payingCustomers) : 0,
-    // Subscriptions ended this month ÷ subscriptions active as of the start
-    // of this month — the spec's own formula, verbatim.
-    churn_rate: activeCountStartOfMonth
-      ? round2(((endedThisMonth || []).length / activeCountStartOfMonth) * 100)
-      : 0,
-    // AUDIT FIX (AD8) — null, not 0, when there was no MRR at the start of
-    // this month (the platform's first month, or any month it happened to
-    // start with zero paying customers) — 0 reads as "flat, no growth from
-    // a real baseline", which is a different, false claim from "there is no
-    // baseline to compare against yet". The frontend shows "First month" for
-    // null rather than a misleading "+0%"/"0%".
-    monthly_growth_rate: mrrStartOfMonth
-      ? round2(((mrr - mrrStartOfMonth) / mrrStartOfMonth) * 100)
-      : null,
-    mrr_by_plan: mrrByPlan,
-    monthly_mrr_last_12: monthlyMrr,
-  };
+  return planRules.computeRevenue({ current, atMonthStart, history, today, monthStarts });
 }
 
 // ── SECTION 22 — feature usage across every workspace ───────────────────────
@@ -852,18 +1087,22 @@ async function featureUsage() {
 }
 
 module.exports = {
+  schemaStatus,
   overview,
   listWorkspaces,
   listUsers,
   resetUserPassword,
   hardDeleteUser,
+  removeWorkspaceStorage,
   impersonateWorkspace,
   sendTestBrief,
   resetBriefCache,
+  setPoweredBy,
   agentActionsLog,
   notificationStats,
   health,
   migrationStatus,
+  logAdminAction,
   revenue,
   featureUsage,
   version,

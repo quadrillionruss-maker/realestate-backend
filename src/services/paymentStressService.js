@@ -73,6 +73,7 @@ const { toKobo } = require('../utils/money');
 const decisionLedger = require('./decisionLedgerService');
 const outcomes = require('./outcomeService');
 const { auditSystem } = require('./auditService');
+const { isInstallmentPlan } = require('./saleKind');
 const { mapWithConcurrency } = require('../utils/concurrency');
 
 const asArray = (value) => (Array.isArray(value) ? value : value ? [value] : []);
@@ -104,6 +105,8 @@ function evaluateInstallments(buyer, paymentsBySchedule, now, today) {
   const rows = [];
   for (const reservation of asArray(buyer.reservations)) {
     if (reservation.status === 'cancelled') continue;
+    // An outright sale is a pay-by date, not an installment: no timing evidence either way (saleKind.js).
+    if (!isInstallmentPlan(reservation)) continue;
     for (const plan of asArray(reservation.plans)) {
       if ((plan.status || 'active') !== 'active') continue;
       for (const row of asArray(plan.schedule)) {
@@ -233,6 +236,7 @@ function overdueSummaryFor(buyer, livePaymentsBySchedule, now) {
   const rows = [];
   const payments = [];
   for (const reservation of asArray(buyer.reservations)) {
+    if (!isInstallmentPlan(reservation)) continue; // a cash buyer who has not paid yet is not in arrears
     for (const plan of asArray(reservation.plans)) {
       if (!isLiveReceivable(plan.status || 'active', reservation.status)) continue;
       for (const row of asArray(plan.schedule)) {
@@ -376,7 +380,7 @@ async function gatherStressState(orgId, now = new Date()) {
 
   const reservations = await pagedSelect(() => supabaseAdmin
     .from('re_reservations')
-    .select(`id, customer_id, status,
+    .select(`id, customer_id, status, property_type,
       re_customers(id, full_name, erasure_partial_at, anonymised_at),
       re_installment_plans(id, status, restructured_at,
         re_installment_schedule(id, due_date, amount_due, status))`)
@@ -388,6 +392,9 @@ async function gatherStressState(orgId, now = new Date()) {
   for (const r of reservations) {
     const customer = r.re_customers;
     if (!customer || customer.erasure_partial_at || customer.anonymised_at) continue; // erased buyers are never assessed
+    // An outright sale is never part of a buyer's payment behaviour (saleKind.js): a buyer whose
+    // only open reservation is a cash sale is simply not assessed.
+    if (!isInstallmentPlan(r)) continue;
     if (!buyers.has(customer.id)) buyers.set(customer.id, { id: customer.id, name: customer.full_name, reservations: [] });
     buyers.get(customer.id).reservations.push({
       id: r.id, status: r.status,
@@ -589,7 +596,7 @@ async function overdueFactsFor(orgId, customerIds, now = new Date()) {
   for (const ids of chunk(customerIds, SELECT_CHUNK)) {
     const rows = await pagedSelect(() => supabaseAdmin
       .from('re_installment_schedule')
-      .select('id, due_date, amount_due, status, re_installment_plans!inner(status, re_reservations!inner(customer_id, status))')
+      .select('id, due_date, amount_due, status, re_installment_plans!inner(status, re_reservations!inner(customer_id, status, property_type))')
       .eq('organization_id', orgId)
       .in('status', ['pending', 'overdue'])
       .lte('due_date', through)
@@ -598,7 +605,7 @@ async function overdueFactsFor(orgId, customerIds, now = new Date()) {
       .order('id', { ascending: true }));
     const live = rows.filter((r) => {
       const reservation = r.re_installment_plans && r.re_installment_plans.re_reservations;
-      return reservation && isLiveReceivable(r.re_installment_plans.status, reservation.status);
+      return reservation && isInstallmentPlan(reservation) && isLiveReceivable(r.re_installment_plans.status, reservation.status);
     });
     const payments = [];
     for (const part of chunk(live.map((r) => r.id), SELECT_CHUNK)) {
@@ -826,12 +833,32 @@ async function recordTaskDecision(orgId, task, newStatus) {
   }
 }
 
+// Audit C3-M4 (the paged buyer list): which of this workspace's buyers currently carry a
+// category — the latest snapshot within the freshness window, the same rule getForCustomers
+// applies one buyer at a time. Map customer_id → category, for filtering a list server-side
+// before it is paged; and an empty map says "nothing assessed yet".
+async function currentCategories(orgId, { now = new Date() } = {}) {
+  const freshFloor = addDays(lagosToday(now), -cfg.FRESH_DAYS);
+  const rows = await pagedSelect(() => supabaseAdmin.from('re_payment_stress_snapshots')
+    .select('id, customer_id, generated_on, category, v:evidence->v')
+    .eq('organization_id', orgId).gte('generated_on', freshFloor)
+    .order('id', { ascending: true }));
+  // Only the rules version is read from the evidence (sortedTrim's tie-break), not the whole of it.
+  const slim = rows.map((r) => ({ ...r, evidence: { v: r.v } }));
+  const out = new Map();
+  for (const [customerId, list] of groupBy(slim, 'customer_id')) {
+    const latest = sortedTrim(list)[0];
+    if (latest) out.set(customerId, latest.category);
+  }
+  return out;
+}
+
 module.exports = {
   // pure
   buildStressModel, assessBuyer, evaluateInstallments, isPromptlyRecorded, categoryFor, describeEvidence,
   signalDelays, signalPartial, signalConsistency, signalPromises, signalCommunication, signalRestructuring,
   // io
-  gatherStressState, computeAndStoreForOrg, getForCustomers, buyersNeedingAttention, overdueDaysFor, overdueFactsFor,
+  gatherStressState, computeAndStoreForOrg, getForCustomers, currentCategories, buyersNeedingAttention, overdueDaysFor, overdueFactsFor,
   signalMissed, overdueSummaryFor,
   latestForOrg, categoryDistribution, elevatedShare, categoryBefore, pruneSnapshots,
   recordTaskDecision, isStressTask,

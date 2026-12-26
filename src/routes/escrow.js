@@ -11,6 +11,7 @@
 // delete in this API; a release is never deleted, only voided.
 const express = require('express');
 const { requirePermission } = require('../middleware/rbac');
+const { requireFeature } = require('../middleware/entitlements');
 const escrow = require('../services/escrowService');
 
 const router = express.Router();
@@ -39,31 +40,31 @@ router.get('/:id', requirePermission('escrow.read'), async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-router.post('/', requirePermission('escrow.manage'), async (req, res, next) => {
+router.post('/', requirePermission('escrow.manage'), requireFeature('escrow', { readsOpen: true }), async (req, res, next) => {
   try {
     res.status(201).json(await escrow.createHolding(req, req.body || {}));
   } catch (e) { next(e); }
 });
 
-router.patch('/:id', requirePermission('escrow.manage'), async (req, res, next) => {
+router.patch('/:id', requirePermission('escrow.manage'), requireFeature('escrow', { readsOpen: true }), async (req, res, next) => {
   try {
     res.json(await escrow.updateHolding(req, req.params.id, req.body || {}));
   } catch (e) { next(e); }
 });
 
-router.post('/:id/releases', requirePermission('escrow.manage'), async (req, res, next) => {
+router.post('/:id/releases', requirePermission('escrow.manage'), requireFeature('escrow', { readsOpen: true }), async (req, res, next) => {
   try {
     res.status(201).json(await escrow.recordRelease(req, req.params.id, req.body || {}));
   } catch (e) { next(e); }
 });
 
-router.post('/:id/releases/:releaseId/void', requirePermission('escrow.manage'), async (req, res, next) => {
+router.post('/:id/releases/:releaseId/void', requirePermission('escrow.manage'), requireFeature('escrow', { readsOpen: true }), async (req, res, next) => {
   try {
     res.json(await escrow.voidRelease(req, req.params.id, req.params.releaseId, req.body?.reason));
   } catch (e) { next(e); }
 });
 
-router.post('/:id/documents', requirePermission('escrow.manage'), async (req, res, next) => {
+router.post('/:id/documents', requirePermission('escrow.manage'), requireFeature('escrow', { readsOpen: true }), async (req, res, next) => {
   try {
     res.status(201).json(await escrow.attachDocument(req, req.params.id, req.body || {}));
   } catch (e) { next(e); }

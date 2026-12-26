@@ -30,7 +30,7 @@
   --line-strong: #CBC4B0;
   --text: #1D1B17;
   --text-dim: #4A463D;
-  --text-faint: #8B8577;
+  --text-faint: #645F53;
   --danger: #B23A24;
   --danger-soft: #F7E9E4;
   --good: #2F6B45;
@@ -115,7 +115,7 @@ a { color: var(--accent); }
   width: 20px; height: 20px; flex-shrink: 0;
   display: grid; place-items: center;
   background: var(--accent); border-radius: 5px;
-  color: var(--gold); font-size: 10px;
+  color: var(--gold); font-size: 12px;
 }
 .sidebar nav { flex: 1; }
 .sidebar nav button {
@@ -125,6 +125,11 @@ a { color: var(--accent); }
 .sidebar nav button i { font-size: 15px; color: inherit; }
 .sidebar nav button:hover { background: rgba(255,255,255,0.06); color: #fff; }
 .sidebar nav button.is-active { background: var(--accent); color: #fff; font-weight: 600; }
+/* Pending sign-ups (migrations/134): a count on the nav, the signal that does not depend on email. */
+.nav-count { margin-left: auto; min-width: 20px; padding: 1px 6px; border-radius: 10px; background: #FFFFFF; color: var(--sidebar-bg); font-size: 12px; font-weight: 700; text-align: center; line-height: 18px; }
+.subhead { font-size: 13px; font-weight: 600; margin: 18px 0 8px; color: var(--text-dim); }
+.notice-warn { border: 1px solid rgba(150,99,28,0.35); background: var(--warn-soft); color: var(--text); padding: 10px 12px; border-radius: 4px; margin: 0 0 14px; font-size: 13px; line-height: 1.5; }
+.field-note { color: var(--text-faint); font-size: 12px; margin: 4px 0 0; }
 
 /* Sign out + version, pinned to the bottom of the sidebar via the flex
    column above rather than the nav's own list — neither should scroll
@@ -137,7 +142,7 @@ a { color: var(--accent); }
 }
 .sidebar-signout i { font-size: 15px; }
 .sidebar-signout:hover { background: rgba(178,58,36,0.18); color: #F7B5A8; }
-.sidebar-version { color: rgba(255,255,255,0.35); font-size: 10px; padding: 8px 10px 0; }
+.sidebar-version { color: rgba(255,255,255,0.35); font-size: 12px; padding: 8px 10px 0; }
 
 .main { padding: 28px 32px 60px; max-width: 1280px; }
 .page-title { font-family: var(--display); text-transform: uppercase; font-size: 19px; font-weight: 900; margin: 0 0 20px; }
@@ -155,7 +160,7 @@ a { color: var(--accent); }
 /* ── Cards / KPIs ── */
 .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 24px; }
 .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; }
-.kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-faint); font-weight: 600; }
+.kpi-label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-faint); font-weight: 600; }
 .kpi-value { font-family: var(--mono); font-size: 22px; font-weight: 700; margin-top: 6px; }
 
 .card { background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 20px; overflow: hidden; }
@@ -174,7 +179,7 @@ a { color: var(--accent); }
 .mrr-bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; height: 100%; }
 .mrr-bar-track { width: 100%; height: 100px; display: flex; align-items: flex-end; }
 .mrr-bar { width: 100%; background: var(--accent); border-radius: 2px 2px 0 0; min-height: 2px; }
-.mrr-bar-label { font-size: 9px; color: var(--text-faint); font-family: var(--mono); white-space: nowrap; }
+.mrr-bar-label { font-size: 12px; color: var(--text-faint); font-family: var(--mono); white-space: nowrap; }
 .mrr-bar-h0 { height: 2%; } .mrr-bar-h10 { height: 10%; } .mrr-bar-h20 { height: 20%; }
 .mrr-bar-h30 { height: 30%; } .mrr-bar-h40 { height: 40%; } .mrr-bar-h50 { height: 50%; }
 .mrr-bar-h60 { height: 60%; } .mrr-bar-h70 { height: 70%; } .mrr-bar-h80 { height: 80%; }
@@ -204,7 +209,7 @@ table.data.usage-grid th { white-space: pre-line; line-height: 1.3; }
 .search-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 table.data { width: 100%; border-collapse: collapse; font-size: 13px; }
 table.data th {
-  text-align: left; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-faint);
+  text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-faint);
   padding: 8px 10px; border-bottom: 2px solid var(--line); white-space: nowrap; background: var(--panel);
 }
 table.data td { padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
@@ -214,7 +219,7 @@ table.data tr.is-clickable { cursor: pointer; }
 .table-wrap { overflow-x: auto; }
 .detail-row td { background: var(--panel) !important; padding: 14px 18px; }
 .detail-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 20px; font-size: 12.5px; }
-.detail-grid .k { color: var(--text-faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+.detail-grid .k { color: var(--text-faint); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
 .detail-grid .v { margin-top: 2px; }
 
 /* SECTION 23 — onboarding checklist, shown inside the same expanded detail
@@ -222,7 +227,7 @@ table.data tr.is-clickable { cursor: pointer; }
    reasoning as the MRR/usage buckets above: no inline style, so it survives
    both this app's server.js CSP and the stricter Vercel one. */
 .onboarding-block { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
-.onboarding-block .k { color: var(--text-faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
+.onboarding-block .k { color: var(--text-faint); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
 .onboarding-bar-track { width: 100%; max-width: 320px; height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin-bottom: 10px; }
 .onboarding-bar { height: 100%; background: var(--accent); border-radius: 4px; }
 .onboarding-bar-w0 { width: 0%; } .onboarding-bar-w10 { width: 10%; } .onboarding-bar-w20 { width: 20%; }
@@ -236,12 +241,12 @@ table.data tr.is-clickable { cursor: pointer; }
 /* Client error reporting — the stack trace, verbatim but bounded. */
 .error-stack {
   margin: 0; padding: 10px 12px; background: var(--panel-2); border: 1px solid var(--line-strong);
-  border-radius: var(--radius); font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+  border-radius: var(--radius); font-family: var(--mono); font-size: 12px; line-height: 1.5;
   white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow-y: auto;
 }
 
 /* Square permit tags, matching the operator app's own badge shape. */
-.badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 2px; font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; border: 1px solid transparent; }
+.badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 2px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; border: 1px solid transparent; }
 .badge.good { background: var(--good-soft); color: var(--good); border-color: rgba(47,107,69,0.28); }
 .badge.off { background: var(--panel-2); color: var(--text-faint); border-color: var(--line-strong); }
 .badge.bad { background: var(--danger-soft); color: var(--danger); border-color: rgba(178,58,36,0.28); }
@@ -253,7 +258,7 @@ table.data tr.is-clickable { cursor: pointer; }
 .btn.primary:hover { background: var(--accent-2); }
 .btn.danger { border-color: var(--danger); color: var(--danger); }
 .btn.danger:hover { background: var(--danger-soft); }
-.btn.sm { padding: 4px 9px; font-size: 11.5px; }
+.btn.sm { padding: 4px 9px; font-size: 12px; }
 .btn + .btn { margin-left: 6px; }
 
 .filter-row { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
@@ -261,7 +266,7 @@ select.filter { padding: 7px 10px; border: 1.5px solid var(--line-strong); borde
 
 .empty { text-align: center; padding: 30px; color: var(--text-faint); font-size: 13px; }
 .muted { color: var(--text-faint); font-size: 12px; }
-.cell-sub { display: block; color: var(--text-faint); font-size: 10.5px; margin-top: 2px; }
+.cell-sub { display: block; color: var(--text-faint); font-size: 12px; margin-top: 2px; }
 
 /* Recipient masking (notifications) and inactivity flag (workspaces) share
    the existing .mono/.badge.warn treatment above — nothing new needed for
@@ -282,3 +287,36 @@ select.filter { padding: 7px 10px; border: 1.5px solid var(--line-strong); borde
 .toast { background: var(--accent); color: #fff; padding: 10px 14px; border-radius: var(--radius); font-size: 13px; box-shadow: 0 4px 12px rgba(0,0,0,0.2); }
 .toast.ok { background: var(--good); }
 .toast.err { background: var(--danger); }
+
+/* ── Plans (migrations/120): the plan block, editor and ledger ── */
+.plan-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.plan-actions .btn + .btn { margin-left: 0; }
+.modal.modal-wide { max-width: 760px; max-height: 92vh; overflow-y: auto; }
+.modal:has(.table-wrap) { max-width: 980px; max-height: 92vh; overflow-y: auto; }
+.plan-current { margin-bottom: 12px; }
+.plan-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px 14px; }
+.modal .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; font-size: 12px; color: var(--text-dim, var(--text)); }
+.modal .input, .modal textarea.input, .modal select.input {
+  padding: 7px 10px; border: 1.5px solid var(--line-strong); border-radius: var(--radius);
+  font: inherit; font-size: 13px; background: var(--bg); color: var(--text); width: 100%; box-sizing: border-box;
+}
+.modal .input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.plan-fieldset { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px 4px; margin: 0 0 12px; }
+.plan-fieldset legend { font-size: 12px; font-weight: 600; padding: 0 6px; color: var(--text-faint); }
+.modal .check { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; font-size: 12.5px; }
+.modal .field-error { color: var(--danger); font-size: 12.5px; margin: 0 0 10px; }
+.modal-body > .modal-foot { margin: 14px -18px -18px; }
+@media (max-width: 640px) {
+  .plan-form-grid { grid-template-columns: 1fr; }
+}
+
+/* #22 (audit C2-L4): was an inline style, which the production CSP refuses. */
+.password-box-small { word-break: break-all; font-size: 12px; }
+
+/* Accessibility floor (audit C3-L4): a visible keyboard focus ring on every
+   control, 24px targets on a phone, no text below 12px, --text-faint at 4.5:1. */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 640px) {
+  button, .btn, select, [role="button"] { min-height: 24px; min-width: 24px; }
+  input[type="checkbox"], input[type="radio"] { width: 24px; height: 24px; }
+}

@@ -27,7 +27,8 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 
 const DEFAULT_VAT_RATE = 7.5; // Nigeria standard rate, per the product spec
 
-const round2 = (value) => Math.round(Number(value) * 100) / 100;
+const { toKobo, toNaira } = require('../utils/money');
+const { parsePercent } = require('../utils/amount');
 
 async function getVatSettings(orgId) {
   const { data, error } = await supabaseAdmin
@@ -48,11 +49,7 @@ async function updateVatSettings(orgId, { enabled, rate, inclusive }) {
   if (enabled !== undefined) updates.vat_enabled = Boolean(enabled);
   if (inclusive !== undefined) updates.vat_inclusive = Boolean(inclusive);
   if (rate !== undefined) {
-    const numericRate = Number(rate);
-    if (!Number.isFinite(numericRate) || numericRate < 0 || numericRate > 100) {
-      throw Object.assign(new Error('VAT rate must be a number between 0 and 100.'), { statusCode: 400 });
-    }
-    updates.vat_rate = numericRate;
+    updates.vat_rate = parsePercent(rate, { field: 'VAT rate' });
   }
   if (!Object.keys(updates).length) {
     throw Object.assign(new Error('Nothing to update — provide enabled, rate and/or inclusive.'), { statusCode: 400 });
@@ -69,23 +66,30 @@ async function updateVatSettings(orgId, { enabled, rate, inclusive }) {
 
 // Pure — the actual math, unit-testable without a database. `settings` is
 // exactly what getVatSettings returns above.
+//
+// In integer kobo (money.js): `amount * 0.075` in naira floats rounds ₦0.20's
+// VAT of 1.5 kobo DOWN (0.2 * 0.075 * 100 is 1.4999…), kobo × 7.5 / 100 does
+// not. The rate is applied as (kobo × rate) / 100 so 7.5 never becomes 0.075.
 function computeVatBreakdown(amount, settings) {
-  const numericAmount = round2(amount);
+  const amountKobo = toKobo(amount);
+  const numericAmount = toNaira(amountKobo);
   if (!settings?.enabled) {
     return { applied: false, vat_rate: null, vat_amount: null, vat_inclusive: null, subtotal: numericAmount, total: numericAmount };
   }
 
   const rate = Number(settings.rate) || 0;
   if (settings.inclusive) {
-    const subtotal = round2(numericAmount / (1 + rate / 100));
-    const vatAmount = round2(numericAmount - subtotal);
-    return { applied: true, vat_rate: rate, vat_amount: vatAmount, vat_inclusive: true, subtotal, total: numericAmount };
+    const subtotalKobo = Math.round((amountKobo * 100) / (100 + rate));
+    return {
+      applied: true, vat_rate: rate, vat_amount: toNaira(amountKobo - subtotalKobo), vat_inclusive: true,
+      subtotal: toNaira(subtotalKobo), total: numericAmount,
+    };
   }
 
-  const vatAmount = round2(numericAmount * (rate / 100));
+  const vatKobo = Math.round((amountKobo * rate) / 100);
   return {
-    applied: true, vat_rate: rate, vat_amount: vatAmount, vat_inclusive: false,
-    subtotal: numericAmount, total: round2(numericAmount + vatAmount),
+    applied: true, vat_rate: rate, vat_amount: toNaira(vatKobo), vat_inclusive: false,
+    subtotal: numericAmount, total: toNaira(amountKobo + vatKobo),
   };
 }
 

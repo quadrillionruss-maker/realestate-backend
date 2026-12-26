@@ -19,8 +19,11 @@ const automation = require('./whatsappAutomationService');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const { escapeHtml } = require('../utils/escapeHtml');
 const outcomes = require('./outcomeService');
+const { isInstallmentPlan } = require('./saleKind');
 const paymentStress = require('./paymentStressService');
 const stressCfg = require('../config/paymentStress');
+const env = require('../config/env');
+const entitlements = require('./entitlements');
 
 const TYPES = ['email', 'sms', 'whatsapp'];
 // 'credit_below' (a threshold on the 0-100 credit score) is RETIRED: the staff-facing
@@ -34,7 +37,33 @@ const AUDIENCES = ['all', 'overdue', 'project', 'payment_stress'];
 const STRESS_FLOORS = ['watch', 'elevated', 'critical'];
 const SEND_CONCURRENCY = 8;
 
-const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
+const badRequest = (message, extra = {}) => Object.assign(new Error(message), { statusCode: 400, ...extra });
+
+// #19 (audit C2-H2). An SMS campaign needs the workspace's OWN Termii key: there is no
+// platform SMS account. Refused when it is created, scheduled and sent — before the
+// claim in send(), so a refusal never leaves a campaign marked sent to nobody.
+async function assertSmsAvailable(orgId) {
+  const sms = await notify.smsAvailability(orgId);
+  if (!sms.available) throw badRequest(sms.reason || notify.SMS_NEEDS_KEY, { code: 'SMS_NOT_CONFIGURED' });
+}
+
+// #19. The most buyers one campaign may reach (CAMPAIGN_MAX_RECIPIENTS, default 1000). A
+// larger audience is refused whole, never cut short: a campaign that silently reached the
+// first thousand would leave nobody able to say who was not told.
+const maxRecipients = () => env.campaigns.maxRecipients;
+function tooManyRecipients(count) {
+  const max = maxRecipients();
+  return badRequest(
+    `This campaign would reach ${count} buyers; one campaign can reach at most ${max}. Narrow the audience (a project, or payment stress) and send it in parts.`,
+    { code: 'CAMPAIGN_TOO_LARGE', recipients: count, max_recipients: max },
+  );
+}
+
+// What the New campaign form needs to know before it offers a channel.
+async function channels(orgId) {
+  const sms = await notify.smsAvailability(orgId);
+  return { sms, max_recipients: maxRecipients() };
+}
 
 async function list(orgId) {
   const { data, error } = await supabaseAdmin
@@ -70,6 +99,7 @@ async function create(req, { name, type, message_body: messageBody, target_filte
   if (!TYPES.includes(type)) throw badRequest(`type must be one of: ${TYPES.join(', ')}`);
   if (!messageBody || !String(messageBody).trim()) throw badRequest('message_body is required');
   validateFilter(targetFilter);
+  if (type === 'sms') await assertSmsAvailable(req.orgId);
 
   const { data, error } = await supabaseAdmin
     .from('re_campaigns')
@@ -100,6 +130,7 @@ async function update(orgId, id, updates = {}) {
     allowed.target_filter = updates.target_filter;
   }
   if (updates.scheduled_for !== undefined) {
+    if (updates.scheduled_for && existing.type === 'sms') await assertSmsAvailable(orgId);
     allowed.scheduled_for = updates.scheduled_for;
     allowed.status = updates.scheduled_for ? 'scheduled' : 'draft';
   }
@@ -133,11 +164,13 @@ async function resolveAudience(orgId, filter = {}) {
   if (audience === 'overdue') {
     const { data, error } = await supabaseAdmin
       .from('re_installment_schedule')
-      .select('re_installment_plans!inner(re_reservations!inner(customer_id))')
+      .select('re_installment_plans!inner(re_reservations!inner(customer_id, property_type))')
       .eq('organization_id', orgId)
       .eq('status', 'overdue');
     if (error) throw error;
+    // "Buyers who are overdue" never includes a cash buyer who has not paid yet (saleKind.js).
     const ids = [...new Set((data || [])
+      .filter((row) => isInstallmentPlan(row.re_installment_plans?.re_reservations))
       .map((row) => row.re_installment_plans?.re_reservations?.customer_id)
       .filter(Boolean))];
     return fetchCustomersByIds(orgId, ids);
@@ -176,8 +209,18 @@ async function resolveAudience(orgId, filter = {}) {
 // a draft is actually sent — no side effects, just who this would reach.
 async function previewAudience(orgId, filter) {
   const customers = await resolveAudience(orgId, filter);
-  return { count: customers.length, sample: customers.slice(0, 20).map((c) => ({ id: c.id, full_name: c.full_name })) };
+  return {
+    count: customers.length,
+    max_recipients: maxRecipients(),
+    over_limit: customers.length > maxRecipients(),
+    sample: customers.slice(0, 20).map((c) => ({ id: c.id, full_name: c.full_name })),
+  };
 }
+
+// A campaign's messages count towards each buyer's automated messages for the day, but a
+// campaign is a decision a person made, so it is not limited by the agents' cap; and it is
+// never held message by message (send() refuses quiet hours as a whole).
+const CAMPAIGN_AUTOMATION = Object.freeze({ capped: false, cleared: true });
 
 async function sendToOne(orgId, campaign, customer) {
   // NDPR — a buyer who has asked to be erased, or has otherwise opted out of
@@ -193,6 +236,8 @@ async function sendToOne(orgId, campaign, customer) {
       html: `<p>${escapeHtml(campaign.message_body).replace(/\n/g, '<br>')}</p>`,
       text: campaign.message_body,
       template: 'campaign', relatedType: 're_campaigns', relatedId: campaign.id,
+      // Audit C2-L1: counted towards the buyer's day (never held: send() refuses quiet hours).
+      customerId: customer.id, automation: CAMPAIGN_AUTOMATION,
     });
   }
 
@@ -206,8 +251,8 @@ async function sendToOne(orgId, campaign, customer) {
   }
 
   return campaign.type === 'whatsapp'
-    ? notify.sendWhatsApp({ orgId, to: customer.phone, body: campaign.message_body, template: 'campaign', relatedType: 're_campaigns', relatedId: campaign.id, initiator: 'automated', customerId: customer.id })
-    : notify.sendSms({ orgId, to: customer.phone, body: campaign.message_body, template: 'campaign', relatedType: 're_campaigns', relatedId: campaign.id });
+    ? notify.sendWhatsApp({ orgId, to: customer.phone, body: campaign.message_body, template: 'campaign', relatedType: 're_campaigns', relatedId: campaign.id, initiator: 'automated', customerId: customer.id, automation: CAMPAIGN_AUTOMATION })
+    : notify.sendSms({ orgId, to: customer.phone, body: campaign.message_body, template: 'campaign', relatedType: 're_campaigns', relatedId: campaign.id, customerId: customer.id, automation: CAMPAIGN_AUTOMATION });
 }
 
 // Takes orgId directly, not req — AUDIT FIX (D5) needs to call this from
@@ -223,12 +268,28 @@ async function send(orgId, campaignId) {
   // sit at status 'sending' forever with nobody having been messaged.
   validateFilter(campaign.target_filter || {});
 
+  // Audit C2-L1 — quiet hours. A campaign is not sent inside the workspace's quiet hours
+  // (20:00–08:00 Lagos by default): refused here, before the claim, so it can be scheduled
+  // for the morning instead of thousands of messages each being held one by one.
+  // Unknown settings (migration 133 not applied) do not refuse.
+  const quiet = require('./quietHoursService');
+  const quietSettings = await quiet.settingsFor(orgId).catch(() => null);
+  if (quietSettings && quiet.isQuietAt(new Date(), quietSettings)) {
+    const hh = (h) => `${String(h).padStart(2, '0')}:00`;
+    throw Object.assign(new Error(
+      `Campaigns are not sent during quiet hours (${hh(quietSettings.start)}–${hh(quietSettings.end)} Lagos). `
+      + `Send it after ${hh(quietSettings.end)}, or schedule it for then.`),
+    { statusCode: 409, code: 'QUIET_HOURS' });
+  }
+
   // A WhatsApp campaign is a bulk automated send: it needs WhatsApp connected
   // and automatic sending switched on, and then reaches only buyers whose
   // consent is recorded as granted (sendWhatsApp checks each one). Refused HERE,
   // before the claim below, because a campaign is sent once: letting it "send"
   // to nobody would leave it marked sent with every recipient skipped and no way
   // to send it properly afterwards.
+  if (campaign.type === 'sms') await assertSmsAvailable(orgId);
+
   if (campaign.type === 'whatsapp') {
     const { token, phoneNumberId } = await notify.resolveWhatsAppCredentials(orgId);
     if (!token || !phoneNumberId) {
@@ -267,6 +328,13 @@ async function send(orgId, campaignId) {
     await supabaseAdmin.from('re_campaigns').update({ status: campaign.status })
       .eq('id', campaign.id).eq('organization_id', orgId).eq('status', 'sending');
     throw err;
+  }
+
+  // #19: over the per-campaign cap → nobody is messaged and the claim is given back.
+  if (customers.length > maxRecipients()) {
+    await supabaseAdmin.from('re_campaigns').update({ status: campaign.status })
+      .eq('id', campaign.id).eq('organization_id', orgId).eq('status', 'sending');
+    throw tooManyRecipients(customers.length);
   }
 
   let sent = 0;
@@ -352,8 +420,22 @@ async function sendDueScheduledCampaigns() {
 
   let sent = 0;
   let failed = 0;
+  let waiting = 0;
   for (const row of data || []) {
     try {
+      // Audit C2-L1: inside the workspace's quiet hours it stays scheduled and goes at the
+      // first sweep after they end.
+      const quiet = require('./quietHoursService');
+      const quietSettings = await quiet.settingsFor(row.organization_id).catch(() => null);
+      if (quietSettings && quiet.isQuietAt(new Date(), quietSettings)) { waiting += 1; continue; }
+      // #19: the plan gate the routes apply, applied here too — a workspace whose plan no
+      // longer includes campaigns does not send one it scheduled earlier. It stays
+      // scheduled, so moving to a plan that includes it sends it at the next sweep.
+      if (!(await entitlements.backgroundAllows(row.organization_id, 'campaigns'))) {
+        failed += 1;
+        console.warn('[campaigns] scheduled campaign', row.id, 'not sent: the workspace plan does not include campaigns');
+        continue;
+      }
       await send(row.organization_id, row.id);
       sent += 1;
     } catch (err) {
@@ -361,7 +443,7 @@ async function sendDueScheduledCampaigns() {
       console.warn('[campaigns] scheduled send failed for campaign', row.id, ':', err.message);
     }
   }
-  return { evaluated: (data || []).length, sent, failed };
+  return { evaluated: (data || []).length, sent, failed, waiting_for_quiet_hours: waiting };
 }
 
 // AUDIT FIX (P5) — a campaign sent to "all buyers" on an established
@@ -386,5 +468,5 @@ async function deliveries(orgId, campaignId, { limit = DELIVERIES_PAGE_SIZE, off
 
 module.exports = {
   TYPES, AUDIENCES, list, get, create, update, previewAudience, resolveAudience, send, deliveries,
-  sendDueScheduledCampaigns,
+  sendDueScheduledCampaigns, channels,
 };

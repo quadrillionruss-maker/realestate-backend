@@ -1,16 +1,34 @@
 const express = require('express');
+const rateLimit = require('express-rate-limit');
 const { toKobo, toNaira } = require('../utils/money');
+const { parseNaira } = require('../utils/amount');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission, can, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
-const { initInstallmentPayment, recordManualPayment, reallocateOverpayment, voidPayment, staffPaymentLinkFailure, loadReviewFlags, markPaymentReviewed, isMissingColumn } = require('../services/paystackService');
+const { initInstallmentPayment, recordManualPayment, reallocateOverpayment, voidPayment, staffPaymentLinkFailure, loadReviewFlags, markPaymentReviewed, isMissingColumn, dateCoveredInstallment } = require('../services/paystackService');
 const clientErrors = require('../services/clientErrorService');
 const { onPaymentRecorded } = require('../services/paymentEvents');
 const { generateReceipt } = require('../services/receiptService');
 const { getDownloadUrl } = require('../services/documentService');
 const { audit } = require('../services/auditService');
-const { dateRangeBounds } = require('../utils/lagosTime');
+const { dateRangeBounds, isBareDate, lagosTodayDate } = require('../utils/lagosTime');
+const { UNDATED_PAID_AT } = require('../utils/paidDate');
 const approvals = require('../services/approvalService');
+const finance = require('../services/financeFigures');
 const router = express.Router();
+
+// A receipt render runs Chromium (pdfAdapter.js), on a renderer every workspace
+// shares. Keyed by WORKSPACE, not by user: the thing being protected is the shared
+// renderer, and a workspace with ten staff is still one workspace (audit C1-M10).
+// 60 per 15 minutes is far above a real office re-sending receipts by hand; bulk
+// receipts are not done through this route.
+const receiptLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `receipt:${req.orgId || req.ip}`,
+  message: { error: 'Too many receipts generated for this workspace. Wait a few minutes and try again.' },
+});
 
 const PAYMENT_METHODS = ['paystack', 'bank_transfer', 'cash', 'pos'];
 const SCHEDULE_STATUSES = ['pending', 'paid', 'overdue', 'waived'];
@@ -32,11 +50,19 @@ const PAYMENT_LIST_BASE = [
   'vat_rate', 'vat_amount', 'vat_inclusive',
 ];
 const PAYMENT_LIST_M104 = ['provider_currency', 'review_reason'];
+// The date a manual payment was received and, when more than 30 days back, why
+// (migrations/126, audit C1-M9). paid_at is that date; created_at is when it was recorded.
+const PAYMENT_LIST_M126 = ['received_on', 'received_reason'];
+// What Paystack reported after the charge — refunded, disputed and so on
+// (migrations/127, audit C3-M2). A flag for a person; the payment is not voided.
+const PAYMENT_LIST_M127 = ['provider_status', 'provider_status_at'];
 // `reviewed_at` is what draws "Reviewed" instead of "Needs review", so every
 // reader gets it. `reviewed_by` is WHO — only a person who may review sees it.
 function paymentListColumnSets(canSeeReviewer) {
   const m105 = canSeeReviewer ? ['reviewed_at', 'reviewed_by'] : ['reviewed_at'];
   return [
+    [...PAYMENT_LIST_BASE, ...PAYMENT_LIST_M104, ...m105, ...PAYMENT_LIST_M126, ...PAYMENT_LIST_M127],
+    [...PAYMENT_LIST_BASE, ...PAYMENT_LIST_M104, ...m105, ...PAYMENT_LIST_M126],
     [...PAYMENT_LIST_BASE, ...PAYMENT_LIST_M104, ...m105],
     [...PAYMENT_LIST_BASE, ...PAYMENT_LIST_M104],
     PAYMENT_LIST_BASE,
@@ -115,6 +141,35 @@ router.get('/', requirePermission('payments.read'), async (req, res, next) => {
 // actually browsing. Before this existed, the only way to find the schedule id
 // you needed was to open a customer and read it out of their nested history,
 // which is why recording a payment required Postman.
+router.get('/summary', requirePermission('payments.schedule'), async (req, res, next) => {
+  try {
+    const projectId = req.query.project_id || null;
+    const book = await finance.loadBook(req.orgId);
+    let repIds = null;
+    if (isOwnRecordsOnly(req.orgRole)) {
+      const ids = await salesRepIdsFor(req);
+      repIds = ids.length ? ids : [MATCHES_NOTHING];
+    }
+    const scope = { projectId, repIds };
+    const money = can(req, 'financial.view');
+    const figures = finance.summarize(book, scope);
+    // Per reservation, for the buyer list: what is still owed after credit, the credit
+    // itself, and credit received but not yet put on an installment.
+    const byReservation = {};
+    for (const row of book.rows) {
+      if (row.cancelled || (projectId && row.project_id !== projectId)) continue;
+      if (repIds && !repIds.includes(row.sales_rep_id)) continue;
+      byReservation[row.reservation_id] = {
+        outstanding: money ? row.outstanding / 100 : null,
+        overdue: money ? row.overdue / 100 : null,
+        credit: money ? row.credit / 100 : null,
+        unallocated_credit: money ? row.unallocated_credit / 100 : null,
+      };
+    }
+    res.json({ figures: money ? figures : finance.redactSummary(figures), by_reservation: byReservation });
+  } catch (e) { next(e); }
+});
+
 router.get('/schedule', requirePermission('payments.schedule'), async (req, res, next) => {
   try {
     let query = supabaseAdmin
@@ -138,8 +193,14 @@ router.get('/schedule', requirePermission('payments.schedule'), async (req, res,
       // are not, so they are excluded here rather than by every caller
       // separately.
       .eq('re_installment_plans.status', 'active')
-      .order('due_date', { ascending: true })
-      .limit(Math.min(Number(req.query.limit) || 200, 1000));
+      .order('due_date', { ascending: true });
+    // `limit=all` is every row (the client pages it); a number is a page of that size.
+    if (req.query.limit !== 'all') query = query.limit(Math.min(Number(req.query.limit) || 200, 1000));
+    // A cancelled sale owes nothing. Asking for one reservation or buyer by id still shows
+    // its history.
+    if (!req.query.reservation_id && !req.query.customer_id) {
+      query = query.neq('re_installment_plans.re_reservations.status', 'cancelled');
+    }
 
     if (req.query.status) {
       if (!SCHEDULE_STATUSES.includes(req.query.status)) {
@@ -272,12 +333,15 @@ router.post('/:scheduleId/init', requirePermission('payments.init'), async (req,
 // path — it is the common one.
 router.post('/:scheduleId/record', requirePermission('payments.record'), async (req, res, next) => {
   try {
-    const { amount, method, reference, payer_name } = req.body || {};
-    if (amount == null) return res.status(400).json({ error: 'amount is required' });
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res.status(400).json({ error: 'Amount must be greater than zero.' });
-    }
+    // received_on: the Lagos date the money arrived (C1-M9) — today if absent;
+    // never in the future; more than 30 days back needs payments.backdate and
+    // received_reason. Checked in recordManualPayment and again in the database.
+    const { amount, method, reference, payer_name, received_on, received_reason } = req.body || {};
+    // ONE amount rule (utils/amount.js, cleanup item 1): a plain decimal — digits, one dot, two
+    // decimals, no exponent/sign/space — between 0.01 and the ceiling. Judged before anything is
+    // read, so "5e26" is a 400 here and can never reach the database function's bigint cast.
+    // (Throws AmountError → errorHandler answers 400 with code INVALID_AMOUNT.)
+    const numericAmount = parseNaira(amount, { field: 'amount' });
     if (method && !PAYMENT_METHODS.includes(method)) {
       return res.status(400).json({ error: `method must be one of: ${PAYMENT_METHODS.join(', ')}` });
     }
@@ -320,7 +384,9 @@ router.post('/:scheduleId/record', requirePermission('payments.record'), async (
     let payment;
     try {
       payment = await recordManualPayment(req.orgId, req.params.scheduleId, {
-        amount, method, reference, payerName: payer_name, idempotencyKey,
+        amount: numericAmount, method, reference, payerName: payer_name, idempotencyKey,
+        receivedOn: received_on, receivedReason: received_reason,
+        mayBackdate: can(req, 'payments.backdate'),
       });
     } catch (err) {
       if (err.code === 'BALANCE_EXCEEDED') return res.status(400).json({ error: err.message });
@@ -390,8 +456,8 @@ router.post('/:paymentId/reallocate', requirePermission('payments.reallocate'), 
 
     // Same post-payment work as any other payment — a receipt and a buyer
     // notification are still correct here (the buyer should know their
-    // credit was applied). Commission is not: commissionService recognizes
-    // reallocated_from_payment_id and skips accrual on its own.
+    // credit was applied), and so is commission: the payment the credit came
+    // from earned none on it, so applying it now earns it (audit C1-M7).
     const effects = await onPaymentRecorded({
       orgId: req.orgId,
       paymentId: payment.id,
@@ -532,6 +598,75 @@ router.post('/:paymentId/void', requirePermission('payments.void'), async (req, 
 // accepted. Requires a reason: unlike a payment, there is no receipt behind
 // this to explain later why the money stopped being owed. Owner only — even
 // a Sales Director cannot write off debt.
+// ── Payments imported without a date ───────────────────────────────────────
+// A history import that gave no date is stored as "date unknown" (utils/paidDate.js):
+// counted in all-time totals, left out of every period figure. These list them and let
+// an owner or director supply the real date, once.
+router.get('/undated', requirePermission('payments.backdate'), async (req, res, next) => {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('re_payments')
+      .select(`
+        id, amount, method, paid_at,
+        re_installment_schedule(installment_number, re_installment_plans(re_reservations(
+          re_customers(full_name), re_units(unit_number, project_id, re_projects(name)))))`)
+      .eq('organization_id', req.orgId)
+      .eq('paid_at', UNDATED_PAID_AT)
+      .is('voided_at', null)
+      .order('id');
+    if (error) throw error;
+    res.json((data || []).map((p) => {
+      const row = p.re_installment_schedule;
+      const reservation = row?.re_installment_plans?.re_reservations;
+      return {
+        id: p.id,
+        amount: Number(p.amount),
+        installment_number: row?.installment_number ?? null,
+        buyer: reservation?.re_customers?.full_name || null,
+        unit_number: reservation?.re_units?.unit_number || null,
+        project: reservation?.re_units?.re_projects?.name || null,
+      };
+    }));
+  } catch (e) { next(e); }
+});
+
+router.post('/undated/dates', requirePermission('payments.backdate'), async (req, res, next) => {
+  try {
+    const { ids, paid_on: paidOn } = req.body || {};
+    if (!Array.isArray(ids) || !ids.length || ids.length > 500 || !ids.every((id) => typeof id === 'string' && id)) {
+      return res.status(400).json({ error: 'ids must be a list of 1 to 500 payment ids.' });
+    }
+    if (!isBareDate(paidOn) || paidOn < '1990-01-01' || paidOn > lagosTodayDate()) {
+      return res.status(400).json({ error: 'paid_on must be a real date (YYYY-MM-DD) that is not in the future.' });
+    }
+    // Noon UTC is the same calendar day in Lagos. The `paid_at = marker` filter is what
+    // makes this one-way: a payment that has a date is never changed.
+    const { data: dated, error } = await supabaseAdmin
+      .from('re_payments')
+      .update({ paid_at: `${paidOn}T12:00:00.000Z` })
+      .eq('organization_id', req.orgId)
+      .in('id', ids)
+      .eq('paid_at', UNDATED_PAID_AT)
+      .is('voided_at', null)
+      .select('id, schedule_id, amount');
+    if (error) throw error;
+
+    for (const scheduleId of [...new Set((dated || []).map((p) => p.schedule_id))]) {
+      await dateCoveredInstallment(req.orgId, scheduleId);
+    }
+    if (dated?.length) {
+      audit(req, {
+        action: 'payment.dated',
+        entityType: 're_payments',
+        entityId: dated[0].id,
+        summary: `Added the payment date ${paidOn} to ${dated.length} imported payment(s)`,
+        metadata: { count: dated.length, paid_on: paidOn },
+      });
+    }
+    res.json({ updated: dated?.length || 0, skipped: ids.length - (dated?.length || 0) });
+  } catch (e) { next(e); }
+});
+
 router.patch('/:scheduleId/waive', requirePermission('payments.waive'), async (req, res, next) => {
   try {
     const reason = String(req.body?.reason || '').trim();
@@ -701,7 +836,7 @@ router.post('/bulk-waive-next-overdue', requirePermission('payments.waive'), asy
 // each render at its own versioned storage path — so this doubles as "the
 // buyer lost it, send it again" without producing a second receipt for one
 // payment, and without the earlier render's exact bytes being lost.
-router.post('/:id/receipt', requirePermission('payments.receipt'), async (req, res, next) => {
+router.post('/:id/receipt', receiptLimiter, requirePermission('payments.receipt'), async (req, res, next) => {
   try {
     const result = await generateReceipt(req.orgId, req.params.id);
     if (result.notFound) return res.status(404).json({ error: 'Payment not found' });

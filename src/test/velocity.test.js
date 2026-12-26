@@ -7,7 +7,7 @@
 //
 // Every expected number below is worked out by hand from the records that produce it.
 
-process.env.SUPABASE_URL = process.env.SUPABASE_URL || 'http://localhost:54321';
+require('./support/testEnv').apply(); // a production SUPABASE_URL stops the run; anything else is forced local (item 8)
 process.env.SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || 'test-service-role-key';
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret-at-least-thirty-two-characters-long';
 process.env.RE_DISABLE_CRON = 'true';

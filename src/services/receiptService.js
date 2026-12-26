@@ -17,6 +17,8 @@ const { resolveBranding, safeLogoUrl, contactLine } = require('./brandingService
 const { uploadPdf, createSignedUrl } = require('./documentStorage');
 const { escapeHtml } = require('../utils/escapeHtml');
 const { amountInWords } = require('../utils/amountInWords');
+const { toKobo, toNaira } = require('../utils/money');
+const { isUndated } = require('../utils/paidDate');
 
 const TEMPLATE_PATH = path.join(__dirname, '../templates/receipt.html');
 
@@ -44,7 +46,11 @@ const nairaExact = (amount) => {
 // (UTC on Render). Without it, a receipt generated in the 23:00-23:59 UTC
 // window — already past midnight in Lagos — printed yesterday's date.
 const formatDate = (value) =>
-  new Date(value).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Africa/Lagos' });
+  isUndated(value) ? 'Date unknown' : new Date(value).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Africa/Lagos' });
+
+// "19 December 2026, 14:05" in Lagos — the moment a receipt's totals describe.
+const formatDateTime = (value) =>
+  new Date(value).toLocaleString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Africa/Lagos' });
 
 const METHOD_LABELS = {
   paystack: 'Paystack (card / online transfer)',
@@ -59,7 +65,7 @@ async function loadPaymentContext(orgId, paymentId) {
   const { data, error } = await supabaseAdmin
     .from('re_payments')
     .select(`
-      id, amount, method, paystack_reference, paid_at, overpayment, reallocated_from_payment_id,
+      id, amount, method, paystack_reference, paid_at, created_at, overpayment, reallocated_from_payment_id,
       re_installment_schedule(
         id, installment_number, due_date, amount_due, status,
         re_installment_plans(
@@ -91,19 +97,20 @@ async function loadPaymentContext(orgId, paymentId) {
   // Total paid against the whole plan, not just this installment — a receipt
   // that cannot answer "so how much is left?" sends the buyer to the phone,
   // which is the call this product exists to prevent.
-  const { data: planPayments } = await supabaseAdmin
-    .from('re_payments')
-    .select('amount, reallocated_from_payment_id, voided_at, re_installment_schedule!inner(plan_id)')
-    .eq('organization_id', orgId)
-    .eq('re_installment_schedule.plan_id', plan.id);
-
-  // A reallocation row moves credit that was already counted once, on the
-  // payment it came from — summing it again here would show the buyer they
-  // paid more than they actually transferred. A voided row is a payment that
-  // turned out not to be real.
-  const totalPaid = (planPayments || [])
-    .filter((row) => !row.reallocated_from_payment_id && !row.voided_at)
-    .reduce((sum, row) => sum + Number(row.amount || 0), 0);
+  const [{ data: planPayments, error: payErr }, { data: planRows, error: rowErr }] = await Promise.all([
+    supabaseAdmin
+      .from('re_payments')
+      .select('amount, created_at, reallocated_from_payment_id, voided_at, re_installment_schedule!inner(plan_id)')
+      .eq('organization_id', orgId)
+      .eq('re_installment_schedule.plan_id', plan.id),
+    supabaseAdmin
+      .from('re_installment_schedule')
+      .select('amount_due, status')
+      .eq('organization_id', orgId)
+      .eq('plan_id', plan.id),
+  ]);
+  if (payErr) throw payErr;
+  if (rowErr) throw rowErr;
 
   return {
     payment: data,
@@ -114,8 +121,40 @@ async function loadPaymentContext(orgId, paymentId) {
     unit: reservation.re_units || {},
     project: reservation.re_units?.re_projects || {},
     salesRep: reservation.re_sales_reps || null,
-    totalPaid,
-    balance: Math.max(0, Number(plan.total_amount || 0) - totalPaid),
+    ...receiptFigures(data, planPayments || [], planRows || []),
+  };
+}
+
+// The totals a receipt states (audit C1-L1), pure:
+//   * in kobo — sums of naira floats drift (0.1 + 0.2), and these are figures a
+//     buyer adds up by hand;
+//   * a waived installment is no longer owed — "of ₦X" is what is payable, the
+//     waived amount is said on its own line, and the balance is what remains;
+//   * AS OF this payment being recorded — only payments recorded at or before it
+//     count, so regenerating last March's receipt in June prints March's figures,
+//     not June's, and the receipt says which moment its figures describe.
+// A reallocation row moves credit that was already counted once, on the payment
+// it came from — summing it again would show the buyer they paid more than they
+// transferred. A voided row is a payment that turned out not to be real.
+function receiptFigures(payment, planPayments, planRows) {
+  const asOf = payment.created_at || payment.paid_at || null;
+  const cutoff = asOf ? Date.parse(asOf) : Infinity;
+  const paidKobo = planPayments
+    .filter((row) => !row.reallocated_from_payment_id && !row.voided_at)
+    .filter((row) => !row.created_at || !Number.isFinite(cutoff) || Date.parse(row.created_at) <= cutoff)
+    .reduce((sum, row) => sum + toKobo(row.amount || 0), 0);
+  let payableKobo = 0;
+  let waivedKobo = 0;
+  for (const row of planRows) {
+    if (row.status === 'waived') waivedKobo += toKobo(row.amount_due || 0);
+    else payableKobo += toKobo(row.amount_due || 0);
+  }
+  return {
+    totalPaid: toNaira(paidKobo),
+    planPayable: toNaira(payableKobo),
+    waivedTotal: toNaira(waivedKobo),
+    balance: toNaira(Math.max(0, payableKobo - paidKobo)),
+    figuresAsOf: asOf,
   };
 }
 
@@ -127,11 +166,17 @@ async function loadPaymentContext(orgId, paymentId) {
 function buildReceiptHtml(context, branding = {}, receiptNumber, receiptTemplate = null) {
   const template = fs.readFileSync(TEMPLATE_PATH, 'utf8');
   const { payment, schedule, plan, customer, unit, project, totalPaid, balance } = context;
+  // Contexts built before C1-L1 (and some tests) carry no payable figure: the plan total, as before.
+  const planPayable = context.planPayable ?? plan.total_amount;
+  const waivedTotal = Number(context.waivedTotal || 0);
+  const figuresAsOf = context.figuresAsOf || payment.created_at || payment.paid_at || null;
+  const asOfLine = (figuresAsOf ? `Figures as of ${formatDateTime(figuresAsOf)}, when this payment was recorded.` : '')
+    + (waivedTotal > 0 ? ` ${nairaExact(waivedTotal)} of the plan was waived and is not owed.` : '');
 
   const companyName = branding.company_name || branding.brand_company_name
     || branding.full_name || 'Our Company';
 
-  const logo = safeLogoUrl(branding.logo_url || branding.brand_logo_url);
+  const logo = safeLogoUrl(branding.logo_url) || safeLogoUrl(branding.brand_logo_url);
   // show_logo only governs the DEFAULT header — a workspace that supplied
   // its own header_html has already decided for itself whether a logo
   // appears, and where.
@@ -173,13 +218,17 @@ function buildReceiptHtml(context, branding = {}, receiptNumber, receiptTemplate
   // informational rather than a claim that more money was collected.
   let vatRowsBlock = '';
   if (payment.vat_amount != null) {
-    const amount = Number(payment.amount);
-    const vatAmount = Number(payment.vat_amount);
-    const subtotal = payment.vat_inclusive ? amount - vatAmount : amount;
-    const total = payment.vat_inclusive ? amount : amount + vatAmount;
-    vatRowsBlock = `<tr><td>Subtotal</td><td>${naira(subtotal)}</td></tr>`
-      + `<tr><td>VAT (${payment.vat_rate}%)</td><td>${naira(vatAmount)}</td></tr>`
-      + `<tr><td>Total${payment.vat_inclusive ? '' : ' (incl. VAT)'}</td><td>${naira(total)}</td></tr>`;
+    // Kobo arithmetic (money.js), and printed to the kobo like the headline
+    // amount (N3): whole-naira rounding here printed a ₦75,000.08 VAT line as
+    // ₦75,000 under a headline that states the exact figure.
+    const amountKobo = toKobo(payment.amount);
+    const vatKobo = toKobo(payment.vat_amount);
+    const subtotal = toNaira(payment.vat_inclusive ? amountKobo - vatKobo : amountKobo);
+    const vatAmount = toNaira(vatKobo);
+    const total = toNaira(payment.vat_inclusive ? amountKobo : amountKobo + vatKobo);
+    vatRowsBlock = `<tr><td>Subtotal</td><td>${nairaExact(subtotal)}</td></tr>`
+      + `<tr><td>VAT (${payment.vat_rate}%)</td><td>${nairaExact(vatAmount)}</td></tr>`
+      + `<tr><td>Total${payment.vat_inclusive ? '' : ' (incl. VAT)'}</td><td>${nairaExact(total)}</td></tr>`;
     // AUDIT FIX (C7) — exclusive mode's "Total (incl. VAT)" row above reads,
     // on its own, like ₦${subtotal+vat} changed hands — this file's own
     // header on why that line is "informational... does not imply more
@@ -190,7 +239,7 @@ function buildReceiptHtml(context, branding = {}, receiptNumber, receiptTemplate
     // inclusive mode has no such gap, since amount received IS the total.
     if (!payment.vat_inclusive) {
       vatRowsBlock += `<tr><td colspan="2" style="font-size:9.5pt;color:#555;padding-top:6px;">`
-        + `Note: ${naira(subtotal)} is the amount actually received. The VAT line above is the tax `
+        + `Note: ${nairaExact(subtotal)} is the amount actually received. The VAT line above is the tax `
         + `component computed on this amount for disclosure — it was not collected as a separate or `
         + `additional charge.</td></tr>`;
     }
@@ -210,7 +259,7 @@ function buildReceiptHtml(context, branding = {}, receiptNumber, receiptTemplate
 
   const installmentStatus = schedule?.status === 'paid'
     ? `Installment ${schedule.installment_number} settled in full`
-    : `Installment ${schedule.installment_number} part-paid — ${naira(Number(schedule.amount_due) )} was due`;
+    : `Installment ${schedule.installment_number} part-paid — ${nairaExact(schedule.amount_due)} was due`;
 
   return template
     .replace(/{{COMPANY_NAME}}/g, escapeHtml(companyName))
@@ -229,9 +278,10 @@ function buildReceiptHtml(context, branding = {}, receiptNumber, receiptTemplate
     .replace(/{{REFERENCE_ROW_BLOCK}}/g, referenceRowBlock)
     .replace(/{{PAID_AT}}/g, formatDate(payment.paid_at || new Date()))
     .replace(/{{INSTALLMENT_STATUS}}/g, escapeHtml(installmentStatus))
-    .replace(/{{TOTAL_PAID}}/g, naira(totalPaid))
-    .replace(/{{PLAN_TOTAL}}/g, naira(plan.total_amount))
-    .replace(/{{BALANCE_OUTSTANDING}}/g, naira(balance));
+    .replace(/{{TOTAL_PAID}}/g, nairaExact(totalPaid))
+    .replace(/{{PLAN_TOTAL}}/g, nairaExact(planPayable))
+    .replace(/{{BALANCE_OUTSTANDING}}/g, nairaExact(balance))
+    .replace(/{{FIGURES_AS_OF}}/g, escapeHtml(asOfLine.trim()));
 }
 
 // SECTION 5 — a workspace's own header/footer override, if it saved one.
@@ -298,7 +348,7 @@ async function generateReceipt(orgId, paymentId) {
     resolveBranding(orgId),
     resolveReceiptTemplate(orgId),
   ]);
-  const pdf = await renderHtmlToPdf(buildReceiptHtml(context, branding, receiptNumber, receiptTemplate));
+  const pdf = await renderHtmlToPdf(buildReceiptHtml(context, branding, receiptNumber, receiptTemplate), { orgId, branding });
 
   // Timestamped rather than a deterministic {documentId}.pdf — see
   // documentService.generateDocument for why: the DB row is correctly
@@ -329,6 +379,7 @@ async function generateReceipt(orgId, paymentId) {
 }
 
 module.exports = {
+  receiptFigures,
   generateReceipt, buildReceiptHtml, loadPaymentContext, naira, METHOD_LABELS,
   // SECTION 5
   resolveReceiptTemplate,

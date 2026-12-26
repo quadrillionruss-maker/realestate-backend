@@ -617,6 +617,10 @@ async function resolveCustomer(req, body) {
     return { customer: open(same), created: false, phoneStatus: ph.status };
   }
 
+  // A person who is not in the workspace yet becomes a new re_customers row — a PROSPECT, which
+  // does not count against the plan's buyer limit and is never refused for it (audit C1-L5,
+  // ruled). They count from their first reservation (entitlements.countBuyers).
+
   const { data: created, error } = await supabaseAdmin.from('re_customers').insert({
     organization_id: req.orgId, full_name: fullName,
     phone: phoneRaw,                         // exactly as entered; the normal form lives beside it

@@ -17,6 +17,7 @@
 // re_org_settings.logo_url, then the user's own brand_logo_url.
 
 const { supabaseAdmin } = require('../middleware/orgContext');
+const brandLib = require('../utils/brand');
 
 const PROFILE_COLUMNS =
   'full_name, company_name, brand_company_name, brand_logo_url, brand_address, brand_phone, brand_website';
@@ -126,13 +127,91 @@ const fromProfile = (user) => shape({
   website: user.brand_website,
 });
 
-// Only https logos are embedded. A data: or file: URL inside a Puppeteer page
-// is a way to pull local content into a customer-facing document.
+// A logo is used only if it is a file in our own public-assets bucket (audit C2-L9 —
+// documentStorage.isOwnPublicAssetUrl says exactly what passes). Anything else — another
+// host, a data: or file: URL, a value stored before the rule — is treated as no logo,
+// in the app, on the buyer portal and signing page, and in every generated document.
 const safeLogoUrl = (url) =>
-  typeof url === 'string' && url.startsWith('https://') ? url : null;
+  require('./documentStorage').isOwnPublicAssetUrl(url) ? url : null;
 
 // The line along the bottom of every generated document.
 const contactLine = (branding) =>
   [branding.registration_number, branding.address, branding.phone, branding.website].filter(Boolean).join(' · ');
 
-module.exports = { resolveBranding, safeLogoUrl, contactLine, PROFILE_COLUMNS };
+// ── The buyer-facing brand ─────────────────────────────────────────────────
+// What a buyer sees on the portal and the signing page: the developer's name, logo
+// and accent colour, and whether the "Powered by Archta" line is shown. It extends
+// the letterhead resolution above rather than repeating it — the name falls back to
+// the letterhead company name and the logo IS the letterhead logo — so a document
+// and the page that links to it can never name two different companies.
+//
+// orgId is always the BUYER'S OWN workspace: the portal passes the organization_id
+// of the customer row its verified token names, the signing page passes the one
+// the signed token names. Nothing here accepts an id from a URL or a body.
+//
+// Everything stored is validated again on the way out. The columns have CHECK
+// constraints and the settings route validates first, but a value that arrives any
+// other way (a restored backup, a hand-run SQL) must not be able to reach a buyer's
+// page as anything but a colour and a name.
+// PostgREST reports a column that does not exist two ways: 42703 (Postgres itself, on a read) and
+// PGRST204 ("Could not find the 'x' column … in the schema cache", on a write). Either one, on
+// a brand column, means migrations/119 has not been applied.
+function isMissingBrandColumn(error) {
+  if (!error) return false;
+  if (error.code === '42703' || error.code === 'PGRST204') return true;
+  return /schema cache|does not exist/i.test(error.message || '') && /brand_|show_powered_by/.test(error.message || '');
+}
+
+// OFF. The footer is shown by default and only a platform admin switches it off. No plan hides
+// it: portalNoFooter is a RESERVED flag (config/plans.js) that no plan includes. A pilot holds
+// every flag, reserved ones too, so turning this on would hide "Powered by Archta" from every
+// pilot's buyers — plans.test.js and brand.test.js both fail if anything does.
+const PLAN_MAY_HIDE_FOOTER = false;
+
+async function resolvePortalBrand(orgId) {
+  const { data: stored, error } = await supabaseAdmin
+    .from('re_org_settings')
+    .select('brand_display_name, brand_accent_color, show_powered_by')
+    .eq('organization_id', orgId)
+    .maybeSingle();
+  // Until migrations/119 is applied the columns do not exist. The portal must not fail
+  // for it: it shows the default brand and the default footer, as it did before.
+  if (error && !isMissingBrandColumn(error)) throw error;
+  const settings = error ? null : stored;
+
+  const branding = await resolveBranding(orgId);
+
+  let name = null;
+  if (settings?.brand_display_name) {
+    const checked = brandLib.validateDisplayName(settings.brand_display_name);
+    if (checked.ok) name = checked.value;
+  }
+  // The letterhead name is free text from before this feature: trimmed and capped,
+  // and escaped wherever it is drawn, but not held to the stricter brand-name rules.
+  if (!name && branding.company_name) {
+    name = String(branding.company_name).replace(/\s+/g, ' ').trim().slice(0, 120) || null;
+  }
+
+  let theme = null;
+  if (settings?.brand_accent_color) {
+    const t = brandLib.themeFor(settings.brand_accent_color);
+    if (t.ok) {
+      theme = {
+        accent: t.accent, accent_2: t.accent_2, accent_soft: t.accent_soft, accent_faint: t.accent_faint,
+        on_accent: t.on_accent, accent_rgb: t.accent_rgb,
+      };
+    }
+  }
+
+  return {
+    name,
+    logo_url: safeLogoUrl(branding.logo_url),
+    theme,
+    // Only an explicit false (the platform admin's switch) hides it; a missing column or row
+    // means "shown". No plan has a say: PLAN_MAY_HIDE_FOOTER above.
+    show_powered_by: (settings ? settings.show_powered_by !== false : true)
+      && !(PLAN_MAY_HIDE_FOOTER && await require('./entitlements').portalFooterHidden(orgId)),
+  };
+}
+
+module.exports = { resolveBranding, resolvePortalBrand, isMissingBrandColumn, safeLogoUrl, contactLine, PROFILE_COLUMNS };

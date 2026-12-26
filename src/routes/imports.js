@@ -22,14 +22,24 @@
 // exactly what would happen without writing at all — the preview a developer
 // needs before trusting a spreadsheet they last edited in 2024.
 
+const { UNDATED_PAID_AT } = require('../utils/paidDate');
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission } = require('../middleware/rbac');
+const { requireFeature } = require('../middleware/entitlements');
+const entitlements = require('../services/entitlements');
 const { parseCsvToObjects, parseAmount, parseDate } = require('../utils/csv');
+const { moneyCell } = require('../utils/amount');
 const { createPlanWithSchedule } = require('../services/installmentService');
 const { audit } = require('../services/auditService');
 const featureUsage = require('../services/featureUsageService');
+const phoneRules = require('../utils/phone');
+const { outrightStatus } = require('../services/saleKind');
+const { lagosToday } = require('../services/overdueService');
+const { addDays, isBareDate } = require('../utils/lagosTime');
+const outrightSale = require('../services/outrightSaleService');
+const { toKobo, toNaira } = require('../utils/money');
 const router = express.Router();
 
 const MAX_ROWS = 1000;
@@ -54,10 +64,13 @@ const TEMPLATES = {
   customers: {
     headers: ['full_name', 'phone', 'email', 'source', 'project', 'unit_number', 'unit_type',
       'size_sqm', 'list_price', 'total_amount', 'number_of_installments', 'frequency',
-      'start_date', 'amount_paid_to_date'],
+      'start_date', 'amount_paid_to_date', 'sale_type', 'pay_by_date', 'paid_date'],
+    // Off-plan is the default and the example. For an outright sale write `outright` in sale_type,
+    // give the price in total_amount, leave number_of_installments / frequency / start_date empty,
+    // and give pay_by_date (still owing) or paid_date (paid in full on that date).
     example: ['Mrs Adeyemi Okonkwo', '08031234567', 'adeyemi@example.com', 'referral',
       'Lekki Gardens Phase 2', 'B12', '3-bed terrace', '145', '45000000', '45000000',
-      '18', 'monthly', '2026-02-01', '7500000'],
+      '18', 'monthly', '2026-02-01', '7500000', 'off_plan', '', ''],
   },
   units: {
     headers: ['unit_number', 'unit_type', 'size_sqm', 'list_price'],
@@ -90,13 +103,24 @@ const quote = (value) => /[",\n]/.test(String(value)) ? `"${String(value).replac
 // check constraint allows it, so this warns rather than rejects the row).
 const suspiciousZero = (raw, parsed) => parsed === 0 && String(raw ?? '').trim() !== '';
 
+// One money cell of an uploaded file (utils/amount.js, cleanup item 1): → { value } with null for a
+// blank cell, or { error } naming the column and the reason. "₦1,500,000.00" and "NGN250000" are
+// formatting and read; "5E+26" (what a spreadsheet writes for a long number), "-5", "$5" and
+// "250000.505" are refused. Zero is read as zero — the callers decide what a zero means.
+function moneyField(record, field) {
+  const raw = record[field];
+  if (raw == null || String(raw).trim() === '') return { value: null };
+  const cell = moneyCell(raw, { field, allowZero: true });
+  return cell.ok ? { value: cell.naira } : { error: cell.message };
+}
+
 // ── Units, into a default project unless a row names its own ───────────────
 // project_id (the dropdown in the import modal) is REQUIRED and is the
 // default every row gets — but a row carrying its own "project" column
 // overrides that default for itself alone, exactly the way the customers
 // import already lets a row's own project name route it, just inverted: here
 // the dropdown wins only when a row is silent, not the other way round.
-router.post('/units', importLimiter, requirePermission('imports.write'), async (req, res, next) => {
+router.post('/units', importLimiter, requirePermission('imports.write'), requireFeature('importWizard'), async (req, res, next) => {
   try {
     const { project_id, csv, dry_run } = req.body || {};
     if (!project_id) return res.status(400).json({ error: 'project_id is required' });
@@ -128,10 +152,12 @@ router.post('/units', importLimiter, requirePermission('imports.write'), async (
 
     for (const record of records) {
       const unitNumber = (record.unit_number || '').trim();
-      const price = parseAmount(record.list_price);
+      const priceCell = moneyField(record, 'list_price');
+      const price = priceCell.value;
 
       if (!unitNumber) { errors.push({ row: record.__row, error: 'unit_number is required' }); continue; }
-      if (price == null || price < 0) { errors.push({ row: record.__row, error: 'list_price must be a number' }); continue; }
+      if (priceCell.error) { errors.push({ row: record.__row, error: priceCell.error }); continue; }
+      if (price == null) { errors.push({ row: record.__row, error: 'list_price must be a number' }); continue; }
       if (suspiciousZero(record.list_price, price)) {
         warnings.push({ row: record.__row, warning: `list_price parsed as ₦0 from "${record.list_price}" — check this row` });
       }
@@ -198,8 +224,33 @@ router.post('/units', importLimiter, requirePermission('imports.write'), async (
   } catch (e) { next(e); }
 });
 
+// ── Sale type ──────────────────────────────────────────────────────────────
+// A row is an off-plan installment sale unless it says otherwise. Anything it says that is not
+// one of the two is refused with the value quoted — a typo must never quietly become an
+// installment plan (or an outright sale).
+const SALE_TYPES = { off_plan: 'off_plan', outright: 'outright' };
+function parseSaleType(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return { value: 'off_plan' };
+  const key = text.toLowerCase().replace(/[\s-]+/g, '_');
+  if (SALE_TYPES[key]) return { value: SALE_TYPES[key] };
+  return { error: `sale_type "${text}" is not recognised — use off_plan or outright, or leave it blank for off_plan.` };
+}
+
+// A spreadsheet that has stripped the "+" from an international number leaves digits that read
+// as a malformed Nigerian number. Said once, in the same words wherever a number is previewed.
+function phoneNote(raw) {
+  const p = phoneRules.parsePhone(raw);
+  if (p.kind === 'empty') return null;
+  if (!p.valid) {
+    const hint = phoneRules.droppedPlusHint(raw);
+    return { status: 'invalid', note: `${p.message}${hint ? ' ' + hint : ''} The buyer is still imported; nothing is sent to this number until it is corrected.` };
+  }
+  return p.verified ? null : { status: 'international', note: 'International number, not verified.' };
+}
+
 // ── Buyers, with their unit, plan and payment history ─────────────────────
-router.post('/customers', importLimiter, requirePermission('imports.write'), async (req, res, next) => {
+router.post('/customers', importLimiter, requirePermission('imports.write'), requireFeature('importWizard'), async (req, res, next) => {
   try {
     const { csv, project_id, dry_run } = req.body || {};
     if (!csv) return res.status(400).json({ error: 'csv is required' });
@@ -251,13 +302,26 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
 
     const plan = [];
     const errors = [];
+    const warnings = [];
 
     for (const record of records) {
       const fullName = (record.full_name || record.name || '').trim();
       if (!fullName) { errors.push({ row: record.__row, error: 'full_name is required' }); continue; }
 
+      const saleType = parseSaleType(record.sale_type);
+      if (saleType.error) { errors.push({ row: record.__row, error: saleType.error }); continue; }
+      const outright = saleType.value === 'outright';
+
+      // Every money cell on the row is judged before anything is built from it.
+      const paidCell = moneyField(record, 'amount_paid_to_date');
+      const totalCell = moneyField(record, 'total_amount');
+      const listCell = moneyField(record, 'list_price');
+      const badCell = [paidCell, totalCell, listCell].find((c) => c.error);
+      if (badCell) { errors.push({ row: record.__row, error: badCell.error }); continue; }
+
       const entry = {
         row: record.__row,
+        sale_type: saleType.value,
         full_name: fullName,
         phone: (record.phone || '').trim() || null,
         email: (record.email || '').trim().toLowerCase() || null,
@@ -266,7 +330,7 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
         unit_number: (record.unit_number || '').trim() || null,
         project: null,
         plan: null,
-        amount_paid: parseAmount(record.amount_paid_to_date) || 0,
+        amount_paid: paidCell.value || 0,
         actions: [],
         conflict: null,
         // buyer_only | buyer_and_reservation | buyer_and_plan — what this row
@@ -274,6 +338,13 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
         // making someone read the action list to work it out.
         outcome: 'buyer_only',
       };
+
+      const phoneIssue = entry.phone ? phoneNote(entry.phone) : null;
+      if (phoneIssue) {
+        entry.phone_status = phoneIssue.status;
+        entry.phone_note = phoneIssue.note;
+        warnings.push({ row: record.__row, warning: `phone "${entry.phone}": ${phoneIssue.note}` });
+      }
 
       const match = (digits(entry.phone) && customerByPhone.get(digits(entry.phone)))
         || (entry.email && customerByEmail.get(entry.email));
@@ -321,11 +392,91 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
         }
       }
 
-      const total = parseAmount(record.total_amount);
+      const total = totalCell.value;
       const count = record.number_of_installments ? Number(record.number_of_installments) : null;
       const startDate = parseDate(record.start_date);
 
-      if (total || count || startDate) {
+      const payByRaw = (record.pay_by_date || record.pay_by || '').trim();
+      const paidOnRaw = (record.paid_date || record.paid_on || '').trim();
+
+      if (!outright && payByRaw) {
+        errors.push({ row: record.__row, error: 'pay_by_date is for outright sales — this row\'s sale_type is off_plan. Set sale_type to outright, or clear it.' });
+        continue;
+      }
+      // On an installment row paid_date is when amount_paid_to_date was received.
+      const receivedOn = !outright && paidOnRaw ? parseDate(paidOnRaw) : null;
+      if (!outright && paidOnRaw) {
+        if (!isBareDate(receivedOn)) {
+          errors.push({ row: record.__row, error: `paid_date "${paidOnRaw}" is not a date (write it as 2026-03-01 or 01/03/2026)` });
+          continue;
+        }
+        if (receivedOn > lagosToday()) {
+          errors.push({ row: record.__row, error: `paid_date ${receivedOn} is in the future` });
+          continue;
+        }
+        if (!(entry.amount_paid > 0)) {
+          errors.push({ row: record.__row, error: 'paid_date is the date amount_paid_to_date was received — fill that in, or clear paid_date.' });
+          continue;
+        }
+      }
+
+      if (outright) {
+        // An outright sale is one amount owed by one date, not a payment plan.
+        if (count || startDate || (record.frequency || '').trim()) {
+          errors.push({ row: record.__row, error: 'an outright sale has no installments — leave number_of_installments, frequency and start_date empty and give pay_by_date or paid_date instead.' });
+          continue;
+        }
+        if (!entry.unit_number) {
+          errors.push({ row: record.__row, error: 'an outright sale needs a unit_number' });
+          continue;
+        }
+        const price = total || listCell.value;
+        if (suspiciousZero(record.total_amount, total)) {
+          errors.push({ row: record.__row, error: `total_amount parsed as ₦0 from "${record.total_amount}" — check this value` });
+          continue;
+        }
+        if (!price || price <= 0) {
+          errors.push({ row: record.__row, error: 'an outright sale needs its price in total_amount (or list_price)' });
+          continue;
+        }
+        const payBy = payByRaw ? parseDate(payByRaw) : null;
+        const paidOn = paidOnRaw ? parseDate(paidOnRaw) : null;
+        if (payByRaw && !isBareDate(payBy)) {
+          errors.push({ row: record.__row, error: `pay_by_date "${payByRaw}" is not a date (write it as 2026-03-01 or 01/03/2026)` });
+          continue;
+        }
+        if (paidOnRaw && !isBareDate(paidOn)) {
+          errors.push({ row: record.__row, error: `paid_date "${paidOnRaw}" is not a date (write it as 2026-03-01 or 01/03/2026)` });
+          continue;
+        }
+        if (paidOn && paidOn > lagosToday()) {
+          errors.push({ row: record.__row, error: `paid_date ${paidOn} is in the future` });
+          continue;
+        }
+        // A paid date says "paid in full on that day"; a part payment is amount_paid_to_date alone.
+        if (paidOn && entry.amount_paid > 0 && toKobo(entry.amount_paid) !== toKobo(price)) {
+          errors.push({ row: record.__row, error: `paid_date means paid in full, but amount_paid_to_date (₦${entry.amount_paid.toLocaleString('en-NG')}) is not the price (₦${price.toLocaleString('en-NG')}) — clear one of them.` });
+          continue;
+        }
+        if (paidOn) entry.amount_paid = price;
+
+        if (entry.conflict) {
+          errors.push({ row: record.__row, error: `unit ${entry.unit_number} conflict — outright sale not created for this row` });
+        } else {
+          const payByDate = payByRaw ? payBy : (paidOn || addDays(lagosToday(), await outrightSale.getPayByDays(req.orgId)));
+          const status = outrightStatus({ amountDue: price, paid: entry.amount_paid, payBy: payByDate });
+          entry.plan = {
+            total_amount: price, number_of_installments: 1, frequency: 'monthly', start_date: payByDate,
+            outright: true, paid_on: paidOn,
+          };
+          entry.outright_status = status.label;
+          entry.actions.push(status.key === 'paid'
+            ? `outright sale ₦${price.toLocaleString('en-NG')}, paid in full${paidOn ? ` on ${paidOn}` : ''}`
+            : `outright sale ₦${price.toLocaleString('en-NG')}, pay by ${payByDate} — ${status.label}` +
+              (status.part_paid ? ` (₦${status.balance.toLocaleString('en-NG')} balance)` : ''));
+          entry.outcome = 'outright_sale';
+        }
+      } else if (total || count || startDate) {
         // AUDIT FIX (N4) — a plainer, more specific message than "needs
         // total_amount" for the one case that message actively misleads: a
         // value WAS given, it just parsed to ₦0 (a typo, a formula gone
@@ -363,19 +514,55 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
           entry.actions.push(`${count} ${entry.plan.frequency} installments totalling ₦${total.toLocaleString('en-NG')}`);
           entry.outcome = 'buyer_and_plan';
           if (entry.amount_paid > 0) {
-            entry.actions.push(`apply ₦${entry.amount_paid.toLocaleString('en-NG')} already paid`);
+            entry.plan.paid_on = receivedOn;
+            entry.actions.push(`apply ₦${entry.amount_paid.toLocaleString('en-NG')} already paid${receivedOn ? ` (received ${receivedOn})` : ' — payment date unknown'}`);
           }
         }
+      }
+
+      // Never guess when money arrived. Without paid_date it is kept as "date unknown":
+      // in the all-time total, out of the monthly figures, and you can add the date later.
+      if (entry.plan && entry.amount_paid > 0 && !entry.plan.paid_on) {
+        warnings.push({ row: record.__row, warning: 'no paid_date — the amount paid will be recorded with its date unknown. It counts in all-time totals, not in any month. You can add the date later.' });
       }
 
       plan.push(entry);
     }
 
+    // Plans: how many NEW buyers this file would create, replaying the run's own reuse rules
+    // (a later row with an earlier row's phone or email reuses that buyer). If that goes past
+    // the workspace's buyer limit the preview says so, and the real run writes NOTHING — not
+    // the part that would have fit.
+    const simPhones = new Set();
+    const simEmails = new Set();
+    let newBuyers = 0;
+    for (const entry of plan) {
+      if (entry.existing_customer) continue;
+      const p = digits(entry.phone);
+      if ((p && simPhones.has(p)) || (entry.email && simEmails.has(entry.email))) continue;
+      newBuyers += 1;
+      if (p) simPhones.add(p);
+      if (entry.email) simEmails.add(entry.email);
+    }
+    const buyerRoom = newBuyers
+      ? await entitlements.checkAdd(req.orgId, 'buyers', { adding: newBuyers, batch: true })
+      : { allowed: true };
+    const planLimit = {
+      new_buyers: newBuyers,
+      allowed: buyerRoom.allowed,
+      used: buyerRoom.used ?? null,
+      max: buyerRoom.max ?? null,
+      room: buyerRoom.room ?? (buyerRoom.max === null || buyerRoom.max === undefined ? null : Math.max(0, buyerRoom.max - (buyerRoom.used || 0))),
+      message: buyerRoom.allowed ? null : buyerRoom.message,
+    };
+
     if (dry_run) {
       return res.json({
         dry_run: true,
         rows: plan.length,
+        plan_limit: planLimit,
         errors,
+        warnings,
         // Everything, not a sample: this is the screen where someone decides
         // whether to trust the file, and a sample hides the row that is wrong.
         preview: plan,
@@ -383,8 +570,9 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
     }
 
     if (!plan.length) return res.status(400).json({ error: 'Nothing valid to import.', errors });
+    if (!buyerRoom.allowed) return res.status(403).json(entitlements.denialBody(buyerRoom));
 
-    const result = { customers_created: 0, customers_reused: 0, reservations: 0, plans: 0, payments: 0, errors: [...errors] };
+    const result = { customers_created: 0, customers_reused: 0, reservations: 0, plans: 0, payments: 0, outright_sales: 0, errors: [...errors], warnings };
     // Every historical payment this run creates, so the batch-level audit
     // entry below can answer "which rows" and not just "how many" — the
     // import itself is one event, but a dispute over one buyer's history
@@ -414,18 +602,26 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
         let customerId = entry.existing_customer;
 
         if (!customerId) {
-          const { data: customer, error } = await supabaseAdmin
-            .from('re_customers')
-            .insert({
-              organization_id: req.orgId,
-              full_name: entry.full_name,
-              phone: entry.phone,
-              email: entry.email,
-              source: entry.source || 'import',
-            })
-            .select('id')
-            .single();
+          const buyer = {
+            organization_id: req.orgId,
+            full_name: entry.full_name,
+            phone: entry.phone,
+            email: entry.email,
+            source: entry.source || 'import',
+          };
+          // Audit C1-L4: the batch was checked once above; each buyer is still counted and
+          // written under one lock (migrations/131), against the same ceiling, so a buyer added
+          // elsewhere meanwhile cannot take the workspace past it. A refusal skips this row
+          // with its reason, like any other row error.
+          const { data: written, error } = await entitlements.writeWithinLimit(req.orgId, 'buyers', {
+            rows: [buyer], adding: 1, verdict: buyerRoom,
+            fallback: async () => {
+              const r = await supabaseAdmin.from('re_customers').insert(buyer).select('id');
+              return { data: r.data, error: r.error };
+            },
+          });
           if (error) throw error;
+          const customer = written[0];
           customerId = customer.id;
           result.customers_created += 1;
           if (digits(entry.phone)) customerByPhone.set(digits(entry.phone), { id: customerId });
@@ -456,7 +652,7 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
               organization_id: req.orgId,
               project_id: entry.project.id,
               unit_number: entry.unit_number,
-              list_price: entry.plan?.total_amount || 0,
+              list_price: entry.plan?.total_amount || 0, // an outright row's price is its list price here
             })
             .select('id, status')
             .single();
@@ -504,6 +700,7 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
           .from('re_reservations')
           .insert({
             organization_id: req.orgId, unit_id: unit.id, customer_id: customerId,
+            ...(entry.plan?.outright ? { property_type: 'outright' } : {}),
             ...(withMarker ? { created_via: 'import' } : {}),
           })
           .select('id')
@@ -575,7 +772,9 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
             schedule_id: row.id,
             amount: applied,
             method: 'bank_transfer',
-            paid_at: row.due_date,
+            // The date the file gives, else "date unknown" (utils/paidDate.js). Never the
+            // due date: that is when money was owed, not when it came in.
+            paid_at: entry.plan.paid_on || UNDATED_PAID_AT,
           });
           // Kobo comparison, like everywhere else money is compared here —
           // floating point equality would leave a fully-paid row stuck
@@ -614,10 +813,24 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), asy
           if (fullyPaidScheduleIds.length) {
             const { error: statusErr } = await supabaseAdmin
               .from('re_installment_schedule')
-              .update({ status: 'paid', paid_at: new Date().toISOString() })
+              .update({ status: 'paid', paid_at: entry.plan.paid_on || null })
               .in('id', fullyPaidScheduleIds)
               .eq('organization_id', req.orgId);
             if (statusErr) throw statusErr;
+          }
+        }
+
+        if (entry.plan.outright) {
+          result.outright_sales += 1;
+          // Paid in full: the sale is complete, so the reservation reads completed and the unit sold
+          // (what paymentEvents.completeOutrightSale does for a live payment). No allocation letter is
+          // rendered here — like receipts, a PDF per imported row is not what a history import is for;
+          // one can be generated from Documents.
+          if (fullyPaidScheduleIds.length) {
+            await supabaseAdmin.from('re_reservations').update({ status: 'completed' })
+              .eq('id', reservation.id).eq('organization_id', req.orgId);
+            await supabaseAdmin.from('re_units').update({ status: 'sold' })
+              .eq('id', unit.id).eq('organization_id', req.orgId);
           }
         }
       } catch (err) {

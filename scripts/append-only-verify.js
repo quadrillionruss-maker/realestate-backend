@@ -4,9 +4,11 @@
 // work? (It needs no database password: everything goes through the REST API with the
 // staging service-role key, the same key and the same door the application uses.)
 //
-//   node scripts/append-only-verify.js probe [--expect before|after] [--all] [--with-113] [--with-117]
+//   node scripts/append-only-verify.js probe [--expect before|after] [--all] [--with-113] [--with-117] [--with-118] [--with-125] [--with-127] [--with-134] [--with-135]
 //   node scripts/append-only-verify.js flows [--expect before|after]
 //   node scripts/append-only-verify.js sql
+//   node scripts/append-only-verify.js wipe
+//   node scripts/append-only-verify.js wipe-sql
 //
 // probe  — for every table in src/config/appendOnlyTables.js (and re_portal_notifications as the
 //          deletable control) sends a DELETE and an UPDATE that match NO row. Postgres checks the
@@ -23,19 +25,31 @@
 //          with no money, a reservation delete that cascades, and the admin wipe — checking after
 //          each what was kept and what went. ALWAYS deletes the account, even on failure.
 // sql    — prints the TRUNCATE (and DELETE/UPDATE) privilege query for the SQL editor.
+// wipe   — (audit C1-M16) asks the staging database, through re_wipe_coverage() (migration 130),
+//          which workspace tables admin_wipe_organization clears. Fails if any table with an
+//          organization_id column is not cleared (named in the function, or reached by a NOT NULL
+//          ON DELETE CASCADE chain from one that is — the Phase 1 query P8), and if any workspace
+//          table created by migration 113 or later (read from the files in migrations/) is missing
+//          from the database or not cleared. Re-running an older migration on its own puts back an
+//          older, shorter wipe; this is how that is caught. Writes nothing.
+// wipe-sql — prints the same check as one read-only query for the SQL editor (production, or a
+//          database without 130).
 //
 // Staging only: refuses if .env.staging is missing or its SUPABASE_URL is the production project
 // or the one in .env. Prints no secret.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { approveIfPending } = require('../tests/e2e/support/signupApproval');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..');
 const dotenv = require(path.join(REPO, 'node_modules', 'dotenv'));
 const { APPEND_ONLY_BY_MIGRATION, APPEND_ONLY_TABLES, IMMUTABLE_TABLES } = require('../src/config/appendOnlyTables');
 
-const PROD_REF = 'zerxjalgbsftiwhtiaim';
+const projectRefs = require('../src/config/projectRefs'); // the ONE place the project refs are written (src/config/projectRefs.js)
+const { stagingChildEnv } = require('../src/config/stagingGuard'); // a staging server must not inherit production's keys (item 6)
+const PROD_REF = projectRefs.PRODUCTION_REF;
 const NIL = '00000000-0000-0000-0000-000000000000';
 const CONTROL = 're_portal_notifications';   // deliberately deletable
 const F107 = '107_append_only_privileges.sql';
@@ -45,6 +59,12 @@ const F113 = '113_sales_funnel_foundation.sql';
 const IMMUTABLE_113 = ['re_unit_status_events', 're_reservation_status_events'];
 // Likewise migration 117's four, only with --with-117.
 const IMMUTABLE_117 = ['re_velocity_snapshots', 're_velocity_recommendations', 're_velocity_decisions', 're_velocity_narrations'];
+// Migration 118's discount record, only with --with-118.
+const IMMUTABLE_118 = ['re_outright_discounts'];
+// Migration 125's closure record, only with --with-125.
+const IMMUTABLE_125 = ['re_reservation_closures'];
+// Migration 127's Paystack refund and dispute events, only with --with-127.
+const IMMUTABLE_127 = ['re_payment_provider_events'];
 const PORT = 4001;
 const BASE = `http://localhost:${PORT}`;
 
@@ -53,10 +73,71 @@ const mode = argv[0];
 const flag = (n) => argv.includes(`--${n}`);
 const expectIdx = argv.indexOf('--expect');
 const expect = expectIdx >= 0 ? argv[expectIdx + 1] : null;
-if (!['probe', 'flows', 'sql'].includes(mode) || (expect && !['before', 'after'].includes(expect))) {
-  console.error('usage: append-only-verify.js probe|flows|sql [--expect before|after] [--all]');
+if (!['probe', 'flows', 'sql', 'wipe', 'wipe-sql'].includes(mode) || (expect && !['before', 'after'].includes(expect))) {
+  console.error('usage: append-only-verify.js probe|flows|sql|wipe|wipe-sql [--expect before|after] [--all]');
   process.exit(2);
 }
+
+// ── Workspace tables the migrations create (audit C1-M16) ────────────────────
+// Every table a migration numbered WIPE_FROM or later creates with an organization_id
+// column, or gives one later. Read from the files, so a new migration is picked up with
+// no list to maintain here. 113 is where the wipe started being redefined by feature
+// migrations (113, 117, 120, 124), each copying the previous one: a re-run of an older
+// file on its own puts back a wipe that lacks the tables added after it.
+const WIPE_FROM = 113;
+function migrationWorkspaceTables(dir = path.join(REPO, 'migrations')) {
+  const found = new Map();
+  for (const file of fs.readdirSync(dir).filter((f) => /^\d{3}_.+\.sql$/.test(f)).sort()) {
+    if (Number(file.slice(0, 3)) < WIPE_FROM) continue;
+    const sql = fs.readFileSync(path.join(dir, file), 'utf8').replace(/--[^\n]*/g, '');
+    const create = /create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?([a-z_][a-z0-9_]*)\s*\(([\s\S]*?)\n\s*\)\s*;/gi;
+    for (let m; (m = create.exec(sql));) {
+      if (/\borganization_id\b/i.test(m[2]) && !found.has(m[1].toLowerCase())) found.set(m[1].toLowerCase(), file);
+    }
+    const alter = /alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?:public\.)?([a-z_][a-z0-9_]*)\s+add\s+column\s+(?:if\s+not\s+exists\s+)?organization_id\b/gi;
+    for (let m; (m = alter.exec(sql));) if (!found.has(m[1].toLowerCase())) found.set(m[1].toLowerCase(), file);
+  }
+  return found;
+}
+
+// The same check as re_wipe_coverage() plus the migration list, as ONE read-only query for
+// the SQL editor — runs on a database that has not had 130 (production today). One row per
+// problem; no rows back = the wipe clears every workspace table.
+function wipeSql() {
+  const known = [...migrationWorkspaceTables()].map(([t, f]) => `('${t}', '${f}')`).join(',\n    ');
+  return `-- Read-only. Run in the Supabase SQL editor. Returns ONE ROW PER PROBLEM; no rows = admin_wipe_organization
+-- clears every table with an organization_id column, and every workspace table migrations ${WIPE_FROM}+ create.
+with recursive
+wipe as (
+  select regexp_replace(regexp_replace(coalesce(string_agg(p.prosrc, ' '), ''), '--[^\\n]*', '', 'g'), '/\\*.*?\\*/', '', 'g') as src
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace and n.nspname = 'public'
+   where p.proname = 'admin_wipe_organization'),
+org_tables as (
+  select distinct c.relname::text as t
+    from pg_attribute a
+    join pg_class c on c.oid = a.attrelid and c.relkind in ('r', 'p')
+    join pg_namespace n on n.oid = c.relnamespace and n.nspname = 'public'
+   where a.attname = 'organization_id' and a.attnum > 0 and not a.attisdropped),
+named as (select o.t from org_tables o, wipe w where w.src ~ ('\\m' || o.t || '\\M')),
+cascades as (
+  select cl.relname::text as child, pcl.relname::text as parent
+    from pg_constraint con
+    join pg_class cl on cl.oid = con.conrelid
+    join pg_namespace n on n.oid = cl.relnamespace and n.nspname = 'public'
+    join pg_class pcl on pcl.oid = con.confrelid
+   where con.contype = 'f' and con.confdeltype = 'c'
+     and not exists (select 1 from unnest(con.conkey) k join pg_attribute a on a.attrelid = con.conrelid and a.attnum = k where not a.attnotnull)),
+reach(t) as (select t from named union select c.child from cascades c join reach r on c.parent = r.t),
+known(t, migration) as (values
+    ${known})
+select o.t as table_name, 'not cleared by admin_wipe_organization' as problem, null::text as migration
+  from org_tables o where o.t not in (select t from reach)
+union all
+select k.t, 'created by a migration but not in this database (migration not applied?)', k.migration
+  from known k where k.t not in (select t from org_tables)
+order by 1;`;
+}
+if (mode === 'wipe-sql') { console.log(wipeSql()); process.exit(0); }
 
 // ── the SQL for the editor ───────────────────────────────────────────────────
 function privilegeSql() {
@@ -87,7 +168,14 @@ checked as (
 select tbl, class, role, privilege, held, should_hold
   from checked
  where held is distinct from should_hold
- order by tbl, role, privilege;`;
+union all
+-- Functions (migrations/136): none in public may be executable by anon, authenticated or PUBLIC.
+select p.oid::regprocedure::text, 'function', r.r, 'EXECUTE', true, false
+  from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+  cross join (values ('anon'), ('authenticated'), ('public')) r(r)
+ where n.nspname = 'public' and has_function_privilege(r.r, p.oid, 'EXECUTE')
+   and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+ order by 1, 3, 4;`;
 }
 if (mode === 'sql') { console.log(privilegeSql()); process.exit(0); }
 
@@ -153,7 +241,11 @@ async function runProbe() {
   const tables = [
     ...APPEND_ONLY_BY_MIGRATION[F107], ...APPEND_ONLY_BY_MIGRATION[F112],
     ...(with113 ? APPEND_ONLY_BY_MIGRATION[F113] : []),
-    ...IMMUTABLE_TABLES.filter((t) => (with113 || !IMMUTABLE_113.includes(t)) && (flag('with-117') || !IMMUTABLE_117.includes(t))),
+    // Migration 134's sign-up queue and blocks, only with --with-134.
+    ...(flag('with-134') ? APPEND_ONLY_BY_MIGRATION['134_signup_approval.sql'] : []),
+    // Migration 135's platform alerts, only with --with-135.
+    ...(flag('with-135') ? APPEND_ONLY_BY_MIGRATION['135_platform_alerts.sql'] : []),
+    ...IMMUTABLE_TABLES.filter((t) => (with113 || !IMMUTABLE_113.includes(t)) && (flag('with-117') || !IMMUTABLE_117.includes(t)) && (flag('with-118') || !IMMUTABLE_118.includes(t)) && (flag('with-125') || !IMMUTABLE_125.includes(t)) && (flag('with-127') || !IMMUTABLE_127.includes(t))),
     CONTROL,
   ];
   const results = [];
@@ -185,7 +277,11 @@ async function runProbe() {
 
 // ── flows ────────────────────────────────────────────────────────────────────
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const PROTECTED = APPEND_ONLY_TABLES.filter((t) => t !== 're_admin_actions');     // the admin trace has no organization_id
+// The platform-level tables have no organization_id: the admin trace, and the sign-up queue and
+// blocks (migrations/134), and the platform alerts (migrations/135). They are probed like the
+// rest, but no workspace flow writes to them.
+const PLATFORM_TABLES = ['re_admin_actions', 're_signup_requests', 're_signup_blocks', 're_platform_alerts', 're_alert_deliveries', 're_process_starts'];
+const PROTECTED = APPEND_ONLY_TABLES.filter((t) => !PLATFORM_TABLES.includes(t));
 const results = [];
 function record(ok, name, detail) { results.push({ ok, name, detail }); console.log(`  ${ok ? '✔' : '✘'} ${name}${detail ? ` — ${detail}` : ''}`); }
 const D = (v) => (typeof v === 'string' ? v : JSON.stringify(v)).slice(0, 300);
@@ -209,7 +305,7 @@ async function runFlows() {
   let log = '';
   const server = spawn(process.execPath, ['-r', 'dotenv/config', 'server.js'], {
     cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging', RE_DISABLE_CRON: 'true', ADMIN_SECRET: adminSecret, NODE_ENV: 'development', ALLOWED_ORIGINS: BASE },
+    env: stagingChildEnv(process.env, { PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging', RE_DISABLE_CRON: 'true', SIGNUP_LIMIT_PER_IP_PER_HOUR: '1000', ADMIN_SECRET: adminSecret, NODE_ENV: 'development', ALLOWED_ORIGINS: BASE }),
   });
   server.stdout.on('data', (d) => { log += d; }); server.stderr.on('data', (d) => { log += d; });
   let healthy = false;
@@ -221,6 +317,7 @@ async function runFlows() {
     console.log('\n▶ 1. A disposable solo workspace with data');
     email = `aov-${Date.now()}-${crypto.randomBytes(3).toString('hex')}@example.com`;
     const reg = need(await api('POST', '/auth/register', { body: { email, password: 'Test1234!', full_name: 'Verify Tester', company_name: 'Verify Co', accepted_terms: true } }), 'register');
+    await approveIfPending(api, adminSecret, reg);   // migrations/134: a new workspace waits for approval
     token = reg.token; userId = reg.user?.id || JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).sub;
     oldOrg = userId; org = userId;
     const T = { token };
@@ -271,12 +368,18 @@ async function runFlows() {
     await ins('re_decision_ledger', { organization_id: o, customer_id: buyers.A, recommendation_type: 'stress_review', archta_recommendation: {}, human_decision: {}, was_override: false });
     await ins('re_forecast_snapshots', { organization_id: o, project_id: projectId, generated_on: '2027-01-01', period_start: '2027-01-01', period_end: '2027-01-31', methodology_version: 'rules-v1', data_sufficient: false });
     await ins('re_admin_actions', { action: 'admin.verify_script', target_org_id: o, target_user_email: email, summary: 'append-only-verify.js disposable account' });
+    // Migration 113's two (an inquiry and its first stage event) are filled through the API, which
+    // writes both. Buyer C, because steps 5 and 6 count what erasure leaves for A and B.
+    const inq = await api('POST', '/re/inquiries', { ...T, body: { source: 'walk_in', notice_given: true, project_id: projectId, customer_id: buyers.C } });
+    const no113 = inq.status === 503 && !flag('with-113');
+    if (no113) console.log('  · inquiries: migration 113 is not applied on staging (pass --with-113 once it is)');
+    else need(inq, 'inquiry');
     void schedC;
 
     const orgTables = Object.entries(await definitions()).filter(([, d]) => d.properties && d.properties.organization_id).map(([t]) => t).sort();
     const snapshot = async (id) => { const s = {}; for (const t of orgTables) s[t] = await countRows(t, `organization_id=eq.${id}`); return s; };
     const before = await snapshot(o);
-    const missing = PROTECTED.filter((t) => !before[t]);
+    const missing = PROTECTED.filter((t) => !before[t] && !(no113 && APPEND_ONLY_BY_MIGRATION[F113].includes(t)));
     record(missing.length === 0, `a row exists in every one of the ${PROTECTED.length} protected workspace tables`, missing.length ? `missing: ${missing.join(', ')}` : `${Object.values(before).filter(Boolean).length} of ${orgTables.length} organization_id tables hold rows`);
 
     console.log('\n▶ 3. Convert the solo workspace to a team (migration 111)');
@@ -373,8 +476,36 @@ async function runFlows() {
   return failed.length === 0;
 }
 
+// ── wipe ─────────────────────────────────────────────────────────────────────
+// Checks THROW on a failed query: a coverage check that cannot read the catalogue must not
+// pass by reading nothing.
+async function runWipe() {
+  console.log(`admin_wipe_organization coverage on staging (${new URL(stg.SUPABASE_URL).host})\n`);
+  const r = await rest('POST', '/rpc/re_wipe_coverage', {});
+  if (!r.ok) {
+    if (r.code === 'PGRST202' || r.status === 404) throw new Error('re_wipe_coverage() is not on this database: apply migrations/130_security_hygiene.sql first (or use `wipe-sql` in the SQL editor).');
+    throw new Error(`re_wipe_coverage() → HTTP ${r.status} ${r.code || ''}`.trim());
+  }
+  const rows = Array.isArray(r.json) ? r.json : [];
+  if (rows.length < 10) throw new Error(`re_wipe_coverage() returned ${rows.length} rows; expected every workspace table`);
+  const byName = new Map(rows.map((row) => [row.table_name, row]));
+  const uncovered = rows.filter((row) => row.covered !== true).map((row) => row.table_name);
+  const known = migrationWorkspaceTables();
+  const absent = [...known].filter(([t]) => !byName.has(t)).map(([t, f]) => `${t} (${f})`);
+  const lacking = [...known].filter(([t]) => byName.has(t) && byName.get(t).covered !== true).map(([t, f]) => `${t} (${f})`);
+  record(uncovered.length === 0, `every one of the ${rows.length} tables with an organization_id column is cleared by the wipe (named, or reached by a NOT NULL ON DELETE CASCADE chain)`,
+    uncovered.length ? `NOT CLEARED: ${uncovered.join(', ')}` : `${rows.filter((row) => row.named).length} named in the function`);
+  record(absent.length === 0, `every workspace table migrations ${WIPE_FROM}+ create is in the database (${known.size} found in the files)`,
+    absent.length ? `MISSING (migration not applied?): ${absent.join(', ')}` : '');
+  record(lacking.length === 0, `the wipe clears every one of them`, lacking.length ? `NOT CLEARED: ${lacking.join(', ')}` : '');
+  const failed = results.filter((x) => !x.ok);
+  console.log(`\n════ ${results.length - failed.length} passed, ${failed.length} failed ════`);
+  return failed.length === 0;
+}
+
 (async () => {
   let ok = true;
+  if (mode === 'wipe') ok = await runWipe();
   if (mode === 'probe') ok = await runProbe();
   if (mode === 'flows') { if (expect) ok = (await runProbe()) && ok; ok = (await runFlows()) && ok; }
   process.exit(ok ? 0 : 1);

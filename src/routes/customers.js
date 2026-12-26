@@ -1,6 +1,8 @@
 const express = require('express');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, requirePermission, isOwnRecordsOnly, assertPermission, MATCHES_NOTHING } = require('../middleware/rbac');
+const { requireFeature, requireRoom } = require('../middleware/entitlements');
+const entitlements = require('../services/entitlements');
 const { issuePortalToken, portalUrl } = require('../services/portalService');
 const notify = require('../services/notificationService');
 const { audit } = require('../services/auditService');
@@ -14,13 +16,17 @@ const outcomes = require('../services/outcomeService');
 const behavioralFingerprint = require('../services/behavioralFingerprintService');
 const decisionLedger = require('../services/decisionLedgerService');
 const { lagosToday } = require('../services/overdueService');
+const { isOutright } = require('../services/saleKind');
+const outrightSale = require('../services/outrightSaleService');
 const { loadReviewFlags } = require('../services/paystackService');
 const paymentStress = require('../services/paymentStressService');
 const { toKobo, toNaira } = require('../utils/money');
+const finance = require('../services/financeFigures');
 const rateLimit = require('express-rate-limit');
 const simpleImport = require('../services/simpleImportService');
 const featureUsage = require('../services/featureUsageService');
 const erasure = require('../services/erasureService');
+const buyerExport = require('../services/buyerExportService');
 const router = express.Router();
 
 // AUDIT FIX — every route below keys off :id, and a request built from a
@@ -83,8 +89,106 @@ async function sendPortalLinkEmail(orgId, customer, url, settings) {
   });
 }
 
+// ── The Buyers screen's list, one page at a time (audit C3-M4) ─────────────────
+// GET /customers?view=list&page=&per_page=&search=&project_id=&stress=&blacklisted=true
+// Only the columns the list draws, one page of them, and the total — the full record is
+// read by the drawer (GET /customers/:id). Every filter the screen offers is applied here,
+// before paging, so page 3 of "Critical" is page 3 of the Critical buyers, not page 3 of
+// everybody with the non-Critical ones hidden. The own-records rule is the same as below.
+const LIST_COLUMNS = 'id, full_name, phone, email, source, created_at, blacklisted';
+const LIST_PER_PAGE_DEFAULT = 50;
+const LIST_PER_PAGE_MAX = 200;   // the New Reservation picker's first page
+const STRESS_CATEGORIES = ['stable', 'watch', 'elevated', 'critical', 'insufficient_data'];
+const LIST_FETCH_PAGE = 1000;
+
+const wholeNumber = (value, fallback, min, max) => {
+  const n = Number(value);
+  return Number.isInteger(n) ? Math.min(Math.max(n, min), max) : fallback;
+};
+
+async function buyerListPage(req) {
+  const perPage = wholeNumber(req.query.per_page, LIST_PER_PAGE_DEFAULT, 1, LIST_PER_PAGE_MAX);
+  const page = wholeNumber(req.query.page, 1, 1, 1_000_000);
+  const stress = req.query.stress ? String(req.query.stress) : '';
+  const showStress = can(req, 'paymentStress.read');
+  if (stress && !STRESS_CATEGORIES.includes(stress)) throw Object.assign(new Error('Unknown payment stress category.'), { statusCode: 400 });
+  if (stress && !showStress) throw Object.assign(new Error('You cannot filter by payment stress.'), { statusCode: 403 });
+
+  let projectBuyerIds = null;
+  if (req.query.project_id) {
+    const { data: matches, error: matchErr } = await supabaseAdmin
+      .from('re_reservations')
+      .select('customer_id, re_units!inner(project_id)')
+      .eq('organization_id', req.orgId)
+      .eq('re_units.project_id', req.query.project_id);
+    if (matchErr) throw matchErr;
+    projectBuyerIds = [...new Set((matches || []).map((r) => r.customer_id))];
+  }
+  const term = req.query.search ? sanitizeSearchTerm(req.query.search) : '';
+
+  const base = (options) => {
+    let q = supabaseAdmin.from('re_customers').select(LIST_COLUMNS, options).eq('organization_id', req.orgId);
+    if (isOwnRecordsOnly(req.orgRole)) q = q.eq('created_by_user_id', req.userId);
+    if (projectBuyerIds) q = q.in('id', projectBuyerIds.length ? projectBuyerIds : [MATCHES_NOTHING]);
+    if (term) q = q.or(`full_name.ilike.%${term}%,phone.ilike.%${term}%,email.ilike.%${term}%`);
+    if (req.query.blacklisted === 'true') q = q.eq('blacklisted', true);
+    return q.order('created_at', { ascending: false }).order('id', { ascending: false });
+  };
+
+  // The categories are needed for the filter, and to say whether anything has been assessed.
+  let categories = null;
+  if (showStress) {
+    try { categories = await paymentStress.currentCategories(req.orgId); } catch (err) {
+      if (stress) throw err;   // a filter that cannot be applied must not answer "nobody"
+      console.warn('[payment-stress] could not read categories for the buyer list:', err.message);
+    }
+  }
+
+  let rows; let total;
+  if (stress) {
+    // A category lives in another table: read the (slim) filtered list whole, keep the
+    // category, then page. Bounded by the workspace's buyer count; only the page is sent.
+    const all = [];
+    for (let offset = 0; ; offset += LIST_FETCH_PAGE) {
+      const { data, error } = await base().range(offset, offset + LIST_FETCH_PAGE - 1);
+      if (error) throw error;
+      all.push(...(data || []));
+      if (!data || data.length < LIST_FETCH_PAGE) break;
+    }
+    const matching = all.filter((c) => categories.get(c.id) === stress);
+    total = matching.length;
+    rows = matching.slice((page - 1) * perPage, page * perPage);
+  } else {
+    const from = (page - 1) * perPage;
+    const { data, error, count } = await base({ count: 'exact' }).range(from, from + perPage - 1);
+    if (error && error.code === 'PGRST103') {
+      // A page past the end (the list shrank, or a stale link): PostgREST answers 416 rather
+      // than an empty page. Say how many there are, so the screen can go to the last page.
+      const head = await base({ count: 'exact', head: true });
+      if (head.error) throw head.error;
+      rows = [];
+      total = head.count || 0;
+    } else {
+      if (error) throw error;
+      rows = data || [];
+      total = count || 0;
+    }
+  }
+
+  if (showStress) await attachStressToList(req.orgId, rows);
+  return {
+    rows,
+    total,
+    page,
+    per_page: perPage,
+    stress_assessed: showStress ? Boolean(categories && categories.size) : false,
+  };
+}
+
 router.get('/', requirePermission('customers.read'), async (req, res, next) => {
   try {
+    if (req.query.view === 'list') return res.json(await buyerListPage(req));
+
     // Unbounded until now — a developer several years in has thousands of
     // buyers, and every one of them came back on every load of this screen.
     // Same cap shape as payments.js: a default that covers a normal
@@ -206,6 +310,49 @@ async function maybeRecordBriefOrderDecision(req, openedCustomerId) {
 
 // Full buyer history: every reservation, its plan, and every installment.
 // This is the screen a rep opens with the customer on the phone.
+// ── One buyer's complete data, for an NDPA access request (audit C1-L15) ─────
+// JSON or CSV (?format=csv), owner and sales director only, audited every time with
+// counts and the format — never the buyer's name. Its own per-person limit: an export
+// is every word and every naira on one person, not something to pull in a loop.
+const exportLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.userId || req.ip,
+  message: { error: 'Too many buyer exports. Wait a while and try again.' },
+});
+
+router.get('/:id/export', exportLimiter, requirePermission('customers.exportData'), async (req, res, next) => {
+  try {
+    const format = String(req.query.format || 'json').toLowerCase();
+    if (!['json', 'csv'].includes(format)) return res.status(400).json({ error: 'format must be json or csv.' });
+    if (!/^[0-9a-f-]{36}$/i.test(String(req.params.id))) return res.status(404).json({ error: 'Customer not found' });
+
+    const raw = await buyerExport.gatherBuyerData(req.orgId, req.params.id);
+    if (!raw) return res.status(404).json({ error: 'Customer not found' });
+    const exported = buyerExport.shape(raw);
+
+    audit(req, {
+      action: 'customer.data_exported',
+      entityType: 're_customers',
+      entityId: req.params.id,
+      summary: `Buyer data exported (${format.toUpperCase()}) for a data access request`,
+      metadata: { format, counts: exported.counts },
+    });
+
+    const stamp = exported.exported_at.slice(0, 10);
+    const name = `buyer-${req.params.id.slice(0, 8)}-${stamp}.${format}`;
+    res.set('Cache-Control', 'no-store');
+    res.set('Content-Disposition', `attachment; filename="${name}"`);
+    if (format === 'csv') {
+      res.type('text/csv; charset=utf-8').send(buyerExport.toCsvText(exported));
+    } else {
+      res.type('application/json; charset=utf-8').send(JSON.stringify(exported, null, 2));
+    }
+  } catch (e) { next(e); }
+});
+
 router.get('/:id', requirePermission('customers.read'), async (req, res, next) => {
   try {
     const { data, error } = await supabaseAdmin
@@ -259,6 +406,30 @@ router.get('/:id', requirePermission('customers.read'), async (req, res, next) =
       // omitted outright, so the screen still shows which unit and which
       // installment is due WHEN without saying how much it is due for.
       stripFinancials(data);
+    }
+
+    // An outright sale shows ONE status — Awaiting payment / Part paid / Paid / Past pay-by date
+    // (outrightSaleService) — and, if it was priced below list, the discount record. Statuses are
+    // visible to every role that can open this buyer; the naira figures only with financial.view.
+    {
+      const outrightRows = (data.re_reservations || []).filter(isOutright);
+      if (outrightRows.length) {
+        const withMoney = can(req, 'financial.view');
+        const statuses = await outrightSale.statusesFor(req.orgId, outrightRows);
+        const discounts = withMoney ? await outrightSale.discountsFor(req.orgId, outrightRows.map((r) => r.id)) : new Map();
+        for (const r of outrightRows) {
+          const status = statuses.get(r.id) || null;
+          r.outright_status = status && !withMoney ? { ...status, amount_due: null, amount_paid: null, balance: null } : status;
+          r.outright_discount = discounts.get(r.id) || null;
+        }
+      }
+    }
+
+    // Contracted, paid, outstanding and overdue for this buyer, from the same arithmetic as
+    // every other page (superseded plans are never added twice).
+    {
+      const figures = finance.summarize(await finance.loadCustomerBook(req.orgId, data.id), { customerId: data.id });
+      data.figures = can(req, 'financial.view') ? figures : finance.redactSummary(figures);
     }
 
     // "Needs review" badges on the installments, for whoever can read payments
@@ -521,7 +692,7 @@ const importLimiter = rateLimit({
   message: { error: 'Too many imports. Wait a few minutes and try again.' },
 });
 
-router.post('/import', importLimiter, requirePermission('imports.write'), async (req, res, next) => {
+router.post('/import', importLimiter, requirePermission('imports.write'), requireFeature('importWizard'), async (req, res, next) => {
   try {
     const rows = req.body?.rows;
     if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'rows must be a non-empty array' });
@@ -535,15 +706,43 @@ router.post('/import', importLimiter, requirePermission('imports.write'), async 
     const existingPhones = new Set(existing.map((c) => simpleImport.normalizePhone(c.phone)).filter(Boolean));
 
     const { valid, errors } = simpleImport.validateRows('customers', rows, existingPhones);
+    // Plans: if these rows would take the workspace past its buyer limit, NOTHING is imported
+    // — not the first 50 that would have fit. The wizard's preview says so before this point;
+    // this is the enforcement (a client can skip the preview).
+    const room = valid.length
+      ? await entitlements.checkAdd(req.orgId, 'buyers', { adding: valid.length, batch: true })
+      : { allowed: true };
+
+    // dry_run: what the import WOULD do, writing nothing. Only the server knows which rows are
+    // buyers already here (they are skipped, so they take no room) — a preview that counted
+    // every valid row refused files that fit.
+    if (req.body?.dry_run) {
+      return res.json({
+        dry_run: true,
+        would_import: valid.length,
+        skipped: errors.length,
+        errors,
+        plan_limit: room.allowed
+          ? { allowed: true }
+          : { allowed: false, reason: room.reason, plan_label: entitlements.planLabel(room.plan), used: room.used, max: room.max, room: room.room ?? 0, message: room.message },
+      });
+    }
+    if (!room.allowed) return res.status(403).json(entitlements.denialBody(room));
     let imported = 0;
     if (valid.length) {
-      const { data, error } = await supabaseAdmin.from('re_customers').insert(valid.map((v) => ({
+      const rows = valid.map((v) => ({
         organization_id: req.orgId,
         full_name: v.full_name,
         phone: v.phone,
         email: v.email,
         created_by_user_id: req.userId,
-      }))).select('id');
+      }));
+      // Audit C1-L4: counted and written under one lock (migrations/131), all or nothing, so a
+      // second import or a buyer added at the same moment cannot take the batch past the limit.
+      const { data, error } = await entitlements.writeWithinLimit(req.orgId, 'buyers', {
+        rows, batch: true, verdict: room,
+        fallback: () => supabaseAdmin.from('re_customers').insert(rows).select('id'),
+      });
       if (error) throw error;
       imported = data.length;
     }
@@ -562,31 +761,38 @@ router.post('/import', importLimiter, requirePermission('imports.write'), async 
   } catch (e) { next(e); }
 });
 
-router.post('/', requirePermission('customers.create'), async (req, res, next) => {
+router.post('/', requirePermission('customers.create'), requireRoom('buyers'), async (req, res, next) => {
   try {
     const { full_name, email, phone, source, referral_code: referralCode } = req.body || {};
     if (!full_name) return res.status(400).json({ error: 'full_name is required' });
 
-    const { data, error } = await supabaseAdmin
-      .from('re_customers')
-      .insert({
-        organization_id: req.orgId,
-        full_name,
-        email: email || null,
-        phone: phone || null,
-        source: source || null,
-        // Who added this buyer — the fact "a Sales Executive sees only their
-        // own buyers" is built on (migrations/016). Recorded for every role,
-        // not only sales_rep: it is provenance either way, and an owner or
-        // director who adds a buyer today should not read as "nobody" if a
-        // rep is added to the workspace tomorrow.
-        created_by_user_id: req.userId,
-      })
-      // referral_code itself is left to the column's own DB default
-      // (migrations/024) — same convention as never setting `id` by hand.
-      .select()
-      .single();
-    if (error) throw error;
+    const row = {
+      organization_id: req.orgId,
+      full_name,
+      email: email || null,
+      phone: phone || null,
+      source: source || null,
+      // Who added this buyer — the fact "a Sales Executive sees only their
+      // own buyers" is built on (migrations/016). Recorded for every role,
+      // not only sales_rep: it is provenance either way, and an owner or
+      // director who adds a buyer today should not read as "nobody" if a
+      // rep is added to the workspace tomorrow.
+      created_by_user_id: req.userId,
+    };
+    // referral_code itself is left to the column's own DB default
+    // (migrations/024) — same convention as never setting `id` by hand.
+    // requireRoom answers the usual refusal early; the write itself is counted and
+    // made under one lock (audit C1-L4, migrations/131), so two adds at the limit
+    // cannot both get in.
+    const written = await entitlements.writeWithinLimit(req.orgId, 'buyers', {
+      rows: [row],
+      fallback: async () => {
+        const r = await supabaseAdmin.from('re_customers').insert(row).select();
+        return { data: r.data, error: r.error };
+      },
+    });
+    if (written.error) throw written.error;
+    const data = written.data[0];
 
     // SECTION 5 — links referred_by_customer_id and opens the
     // re_customer_referrals workflow row. Never blocks buyer creation on a

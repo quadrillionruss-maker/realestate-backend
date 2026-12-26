@@ -4,8 +4,10 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, requirePermission } = require('../middleware/rbac');
 const { uploadMedia, MEDIA_TYPES, MAX_MEDIA_BYTES } = require('../services/documentStorage');
 const { audit } = require('../services/auditService');
+const { parseNaira } = require('../utils/amount');
 const simpleImport = require('../services/simpleImportService');
 const featureUsage = require('../services/featureUsageService');
+const { requireFeature } = require('../middleware/entitlements');
 const router = express.Router();
 
 const UNIT_STATUSES = ['available', 'reserved', 'sold'];
@@ -131,6 +133,8 @@ router.post('/', requirePermission('inventory.write'), async (req, res, next) =>
     if (!project_id || !unit_number || list_price == null) {
       return res.status(400).json({ error: 'project_id, unit_number and list_price are required' });
     }
+    // utils/amount.js: a plain decimal, above zero, under the ceiling — before any lookup or write.
+    const price = parseNaira(list_price, { field: 'list_price' });
     if (!(await assertProjectInOrg(project_id, req.orgId))) {
       return res.status(404).json({ error: 'Project not found' });
     }
@@ -143,7 +147,7 @@ router.post('/', requirePermission('inventory.write'), async (req, res, next) =>
         unit_number,
         unit_type: unit_type || null,
         size_sqm: size_sqm ?? null,
-        list_price,
+        list_price: price,
         metadata: sanitizeMetadata(metadata),
         ...detailFields(req.body || {}),
       })
@@ -190,7 +194,9 @@ const importLimiter = rateLimit({
   message: { error: 'Too many imports. Wait a few minutes and try again.' },
 });
 
-router.post('/import', importLimiter, requirePermission('imports.write'), async (req, res, next) => {
+// Audit C2-L2: the same plan gate as the buyer import (routes/customers.js) — the wizard is one
+// feature, whichever list it is importing.
+router.post('/import', importLimiter, requirePermission('imports.write'), requireFeature('importWizard'), async (req, res, next) => {
   try {
     const { project_id: projectId, rows } = req.body || {};
     if (!projectId) return res.status(400).json({ error: 'project_id is required' });
@@ -261,13 +267,15 @@ router.post('/bulk', requirePermission('inventory.write'), async (req, res, next
       if (!unit || !unit.unit_number || unit.list_price == null) {
         return res.status(400).json({ error: `units[${index}] requires unit_number and list_price` });
       }
+      // the offending row by index, like every other refusal in this loop (an AmountError is a 400)
+      const price = parseNaira(unit.list_price, { field: `units[${index}].list_price` });
       rows.push({
         organization_id: req.orgId,
         project_id,
         unit_number: unit.unit_number,
         unit_type: unit.unit_type || null,
         size_sqm: unit.size_sqm ?? null,
-        list_price: unit.list_price,
+        list_price: price,
         metadata: sanitizeMetadata(unit.metadata),
       });
     }
@@ -310,8 +318,9 @@ router.patch('/:id', requirePermission('inventory.write'), async (req, res, next
     if (unit_type !== undefined) updates.unit_type = unit_type || null;
     if (size_sqm !== undefined) updates.size_sqm = size_sqm ?? null;
     if (list_price !== undefined) {
-      if (Number(list_price) < 0) return res.status(400).json({ error: 'list_price cannot be negative' });
-      updates.list_price = list_price;
+      // the same rule as creating a unit: a plain decimal above zero (a price of 0 is not a price —
+      // the screen has always asked for at least 1), under the ceiling.
+      updates.list_price = parseNaira(list_price, { field: 'list_price' });
     }
     if (metadata !== undefined) updates.metadata = sanitizeMetadata(metadata);
     Object.assign(updates, detailFields(req.body || {}));

@@ -43,6 +43,16 @@ router.post('/', requirePermission('legal.manage'), async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// Prepare (or re-prepare) the case's demand letter. It renders after the
+// response, as on opening (audit C1-L12); the letter appears on the case.
+router.post('/:id/demand-letter', requirePermission('legal.manage'), async (req, res, next) => {
+  try {
+    const result = await legal.requestDemandLetter(req.orgId, req.params.id);
+    if (result.notFound) return res.status(404).json({ error: 'Legal case not found' });
+    res.status(202).json(result);
+  } catch (e) { next(e); }
+});
+
 router.patch('/:id', requirePermission('legal.manage'), async (req, res, next) => {
   try {
     const result = await legal.updateCase(req, req.params.id, req.body || {});

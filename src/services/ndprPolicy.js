@@ -79,6 +79,11 @@ const SCRUB_LABELS = [
   ['inquiry_stage_events', 'Inquiry stage history, including any loss reason and objection'],
   // Since migrations/116 an inquiry is kept without the person rather than removed.
   ['inquiries_anonymised', 'Sales inquiries (the person is removed; source, project and stage dates are kept anonymously)'],
+  // migrations/129: free text added since 100, and the project timeline.
+  ['closure_reasons', 'Why a sale with money on it was cancelled or completed (the outcome and figures stay)'],
+  ['received_reasons', 'Why a payment was recorded as received on an earlier date (the date and amount stay)'],
+  ['discount_reasons', 'Why an outright price was discounted (the figures stay)'],
+  ['project_events', 'Project timeline entries (the entry and its amounts stay; the name becomes "buyer #<id>")'],
   ['audit_entries', 'Audit-log entries (the entry stays; the name becomes "buyer #<id>")'],
 ];
 
@@ -169,7 +174,7 @@ function buildPreview({ footprint, scrub, years, today = new Date() }) {
     ],
     afterwards: [
       `On ${until} (or the first daily run after it) the name becomes "Erased buyer", the phone and email are cleared, and the payer name is removed from their payments.`,
-      'At the same time their stored PDFs (receipts, allocation letters and other documents, escrow files, snag photos) are deleted from storage and their storage paths cleared, and the signature and signing IP captured on their documents are cleared, and the IP is removed from the audit entry of the signing (that a document was signed, and when, is kept, and so is the entry). The records themselves remain.',
+      'At the same time their stored PDFs (receipts, allocation letters and other documents, escrow files, snag photos), every earlier version of each and the file of any voided receipt, are deleted from storage and their storage paths cleared, and the signature and signing IP captured on their documents are cleared, and the IP is removed from the audit entry of the signing (that a document was signed, and when, is kept, and so is the entry). The records themselves remain.',
       'Until then no receipt or letter is regenerated, redacted or removed, and no captured signature is cleared. Payment amounts, dates and references are never altered.',
     ],
     limitations: LIMITATIONS,

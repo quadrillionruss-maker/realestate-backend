@@ -22,6 +22,7 @@
 // (collectionsAgent.js) falls back to the default send time, exactly as
 // asked. This mirrors creditScoreService/defaultRiskService's own rule that
 // an absence of evidence must never itself read as a signal.
+const { isUndated } = require('../utils/paidDate');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosParts } = require('./overdueService');
 
@@ -109,7 +110,7 @@ async function loadContactHistory(orgId, customerId) {
   ]);
   if (payErr) throw payErr;
   if (actErr) throw actErr;
-  return { payments: (payments || []).filter((p) => p.paid_at), activities: activities || [] };
+  return { payments: (payments || []).filter((p) => p.paid_at && !isUndated(p)), activities: activities || [] };
 }
 
 // Called after every payment event and every activity logged — never

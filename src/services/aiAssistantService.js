@@ -25,12 +25,15 @@
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosToday } = require('./overdueService');
+const { isInstallmentPlan } = require('./saleKind');
+const finance = require('./financeFigures');
 const { monthStartOfDate, lagosDayStartInstant, addDays } = require('../utils/lagosTime');
 const paymentStress = require('./paymentStressService');
 const projectHealth = require('./projectHealthService');
 const commissions = require('./commissionService');
 const escrow = require('./escrowService');
 const outcomes = require('./outcomeService');
+const aiUsage = require('./aiUsage');
 const recoveryPlaybook = require('./recoveryPlaybookService');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
@@ -130,24 +133,16 @@ async function gatherBaseContext(orgId, tokenizer, now = new Date()) {
   const lastMonthDate = new Date(`${thisMonthStart}T00:00:00Z`);
   lastMonthDate.setUTCMonth(lastMonthDate.getUTCMonth() - 1);
   const lastMonthStart = lastMonthDate.toISOString().slice(0, 7) + '-01';
-  // paid_at is a timestamptz: a bare date in a filter is read as midnight UTC
-  // (01:00 Lagos), so the month's first hour would fall out of it. Filter on the
-  // instant the Lagos month actually begins (utils/lagosTime).
-  const thisMonthStartAt = lagosDayStartInstant(thisMonthStart);
-  const lastMonthStartAt = lagosDayStartInstant(lastMonthStart);
 
   const [
-    { data: thisMonthPayments }, { data: lastMonthPayments },
-    { data: overdueRows }, stressAttention, stressDistribution,
+    book, { data: overdueRows }, stressAttention, stressDistribution,
     { data: agentActions }, communicationEffectiveness, playbook,
   ] = await Promise.all([
-    supabaseAdmin.from('re_payments').select('amount').eq('organization_id', orgId)
-      .gte('paid_at', thisMonthStartAt).is('voided_at', null),
-    supabaseAdmin.from('re_payments').select('amount').eq('organization_id', orgId)
-      .gte('paid_at', lastMonthStartAt).lt('paid_at', thisMonthStartAt).is('voided_at', null),
+    // Collections and overdue from financeFigures: the same arithmetic as every page.
+    finance.loadBook(orgId, { now }),
     supabaseAdmin.from('re_installment_schedule')
-      .select(`amount_due, due_date, re_installment_plans!inner(re_reservations!inner(
-        id, re_customers(id, full_name)))`)
+      .select(`id, amount_due, due_date, re_installment_plans!inner(status, re_reservations!inner(
+        id, status, property_type, re_customers(id, full_name)))`)
       .eq('organization_id', orgId)
       .eq('status', 'overdue'),
     // The Payment Stress category (the one rating every screen shows), never the
@@ -163,9 +158,11 @@ async function gatherBaseContext(orgId, tokenizer, now = new Date()) {
   ]);
 
   const overdueByCustomer = new Map();
-  for (const row of overdueRows || []) {
+  for (const row of await finance.netOwedRows(orgId, overdueRows)) {
     const customer = row.re_installment_plans?.re_reservations?.re_customers;
     if (!customer) continue;
+    // A cash buyer who has not paid yet is not an at-risk buyer (saleKind.js).
+    if (!isInstallmentPlan(row.re_installment_plans?.re_reservations)) continue;
     const ref = tokenizer.refFor(customer.id, customer.full_name);
     const entry = overdueByCustomer.get(ref) || { customer_ref: ref, overdue_amount: 0, count: 0, oldest_due: row.due_date };
     entry.overdue_amount = round2(entry.overdue_amount + Number(row.amount_due || 0));
@@ -189,11 +186,13 @@ async function gatherBaseContext(orgId, tokenizer, now = new Date()) {
   // changing them. Unreadable → no footnote (the answer must not depend on it).
   const escrowPosition = await escrow.escrowPosition(orgId, { month: today.slice(0, 7) }).catch(() => null);
 
+  const monthly = finance.monthlyCollected(book, 2);
+
   return {
     today,
     collections: {
-      this_month: round2((thisMonthPayments || []).reduce((s, p) => s + Number(p.amount || 0), 0)),
-      last_month: round2((lastMonthPayments || []).reduce((s, p) => s + Number(p.amount || 0), 0)),
+      this_month: monthly[1].amount,
+      last_month: monthly[0].amount,
       // Of this_month, the part still held by a custodian (not yet the developer's to spend).
       this_month_of_which_in_escrow: escrowPosition ? escrowPosition.in_escrow_matched_in_month : 0,
       in_escrow_total: escrowPosition ? escrowPosition.in_escrow_total : 0,
@@ -235,6 +234,7 @@ async function gatherCategoryContext(orgId, category, tokenizer, now = new Date(
       .select('amount, re_installment_schedule!inner(re_installment_plans!inner(re_reservations!inner(re_units!inner(re_projects(name)))))')
       .eq('organization_id', orgId)
       .is('voided_at', null)
+      .is('reallocated_from_payment_id', null)
       .gte('paid_at', lagosDayStartInstant(monthStartOfDate(lagosToday(now))));
     const byProject = new Map();
     for (const row of data || []) {
@@ -459,7 +459,13 @@ async function askAssistant(orgId, userId, question, conversationHistory = []) {
   // it was looking at.
   let fallbackReason = null;
 
-  if (env.openai.apiKey) {
+  // #19 (C2-M5): the workspace's stored daily allowance, taken before the call.
+  const quota = env.openai.apiKey ? await aiUsage.takeModelCall(orgId, 'assistant') : null;
+
+  if (env.openai.apiKey && !quota.allowed) {
+    lastError = new Error(`AI allowance: ${quota.reason}`);
+    fallbackReason = quota.reason === 'daily_cap' ? 'daily_cap' : 'model_error';
+  } else if (env.openai.apiKey) {
     for (let attempt = 0; attempt < RETRY_DELAYS_MS.length; attempt += 1) {
       if (RETRY_DELAYS_MS[attempt]) await sleep(RETRY_DELAYS_MS[attempt]);
       try {
@@ -649,19 +655,11 @@ async function sameDayMonthOverMonthCollections(orgId, now = new Date()) {
   const candidate = addDays(lastMonthStart, dayOfMonth - 1);
   const lastMonthSameDay = candidate > lastMonthLastDay ? lastMonthLastDay : candidate;
 
-  // Instants, not bare dates (a bare date is midnight UTC = 01:00 Lagos). Last
-  // month's window runs to the END of that Lagos day: before this, `lte` a bare
-  // date stopped at its midnight and left the whole of "the same day" out.
-  const [{ data: thisMonth }, { data: lastMonth }] = await Promise.all([
-    supabaseAdmin.from('re_payments').select('amount').eq('organization_id', orgId)
-      .gte('paid_at', lagosDayStartInstant(thisMonthStart)).is('voided_at', null),
-    supabaseAdmin.from('re_payments').select('amount').eq('organization_id', orgId)
-      .gte('paid_at', lagosDayStartInstant(lastMonthStart))
-      .lt('paid_at', lagosDayStartInstant(addDays(lastMonthSameDay, 1))).is('voided_at', null),
-  ]);
+  // Lagos days, both ends inclusive, from financeFigures (dated money only).
+  const book = await finance.loadBook(orgId, { now });
   return {
-    this_month_to_date: round2((thisMonth || []).reduce((s, p) => s + Number(p.amount || 0), 0)),
-    last_month_same_point: round2((lastMonth || []).reduce((s, p) => s + Number(p.amount || 0), 0)),
+    this_month_to_date: finance.collectedBetween(book, thisMonthStart, book.today).amount,
+    last_month_same_point: finance.collectedBetween(book, lastMonthStart, lastMonthSameDay).amount,
   };
 }
 
@@ -672,13 +670,14 @@ async function findNewlyMissedStableBuyers(orgId, now = new Date()) {
   const { data } = await supabaseAdmin
     .from('re_installment_schedule')
     .select(`due_date, re_installment_plans!inner(re_reservations!inner(
-      re_customers!inner(id, full_name)))`)
+      property_type, re_customers!inner(id, full_name)))`)
     .eq('organization_id', orgId)
     .eq('status', 'overdue')
     .eq('due_date', yesterday);
 
   const missed = new Map();
   for (const row of data || []) {
+    if (!isInstallmentPlan(row.re_installment_plans?.re_reservations)) continue;
     const customer = row.re_installment_plans?.re_reservations?.re_customers;
     if (customer) missed.set(customer.id, customer.full_name);
   }

@@ -177,6 +177,36 @@
       var el = document.querySelector('.sidebar-version');
       if (el && result.version) el.textContent = 'v' + result.version;
     }).catch(function () {});
+    refreshSignupCount();
+    refreshAlertCount();
+  }
+
+  // Open (not yet acknowledged) platform alerts on the Health menu entry (migrations/135),
+  // so an alert is visible even when it cannot be emailed.
+  function refreshAlertCount() {
+    return api('/alerts').then(function (a) {
+      var badge = document.getElementById('nav-health-count');
+      var n = a && a.available && a.counts ? a.counts.open : 0;
+      if (badge) {
+        badge.hidden = !(n > 0);
+        badge.textContent = n > 99 ? '99+' : String(n);
+        badge.setAttribute('aria-label', n + ' open alerts');
+      }
+      return a;
+    }).catch(function () { return null; });
+  }
+
+  // The pending sign-ups count on the nav (migrations/134). Shown whether or not the notice
+  // email can be delivered, so the queue is never only in somebody's inbox.
+  function refreshSignupCount() {
+    return api('/signups/summary').then(function (s) {
+      var badge = document.getElementById('nav-signups-count');
+      if (!badge) return s;
+      badge.hidden = !(s && s.pending > 0);
+      badge.textContent = s && s.pending > 99 ? '99+' : String((s && s.pending) || 0);
+      badge.setAttribute('aria-label', ((s && s.pending) || 0) + ' sign-ups waiting');
+      return s;
+    }).catch(function () { return null; });
   }
 
   document.getElementById('btn-sign-out').addEventListener('click', function () {
@@ -265,6 +295,7 @@
   }
   var SECTIONS = {
     overview: renderOverview,
+    signups: renderSignups,
     workspaces: renderWorkspaces,
     users: renderUsers,
     agents: renderAgents,
@@ -393,6 +424,12 @@
             ? 'First month'
             : (d.monthly_growth_rate > 0 ? '+' : '') + d.monthly_growth_rate + '%') +
           kpi('Plans represented', Object.keys(d.mrr_by_plan).length) +
+        '</div>' +
+        '<div class="kpi-grid">' +
+          kpi('Pilot workspaces (not counted)', d.pilot_rows || 0) +
+          kpi('In grace (still counted)', d.grace_customers || 0) +
+          kpi('Lapsed (not counted)', d.lapsed_customers || 0) +
+          kpi('Founding-customer prices', d.founding_customers || 0) +
         '</div>' +
 
         '<div class="card"><div class="card-head"><h2>MRR by plan</h2></div><div class="card-body">' +
@@ -666,9 +703,9 @@
       pageTitleRow('Workspaces') +
       '<div class="filter-row"><input class="search-input" id="ws-search" placeholder="Search by name or owner email…" value="' + esc(filterText) + '"></div>' +
       '<div class="table-wrap"><table class="data"><thead><tr>' +
-        '<th>Name</th><th>Owner</th><th>Last login</th><th>Buyers</th><th>Brief last generated</th><th>WhatsApp</th><th>Paystack</th><th></th>' +
+        '<th>Name</th><th>Owner</th><th>Plan</th><th>Last login</th><th>Buyers</th><th>Brief last generated</th><th>WhatsApp</th><th>Paystack</th><th></th>' +
       '</tr></thead><tbody>' +
-      (filtered.length ? filtered.map(workspaceRow).join('') : '<tr><td colspan="8"><div class="empty">No workspaces match.</div></td></tr>') +
+      (filtered.length ? filtered.map(workspaceRow).join('') : '<tr><td colspan="9"><div class="empty">No workspaces match.</div></td></tr>') +
       '</tbody></table></div>';
 
     var wsSearchInput = document.getElementById('ws-search');
@@ -720,6 +757,29 @@
         });
       });
     });
+    // The buyer portal's "Powered by Archta" line: shown by default, switched off only here.
+    Array.prototype.forEach.call(document.querySelectorAll('[data-toggle-powered-by]'), function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var orgId = btn.dataset.togglePoweredBy;
+        var next = btn.dataset.show === 'true';
+        btn.disabled = true;
+        api('/workspaces/' + orgId + '/branding', { method: 'PATCH', body: { show_powered_by: next } }).then(function (result) {
+          workspacesCache.forEach(function (w) { if (w.organization_id === orgId) w.show_powered_by = result.show_powered_by; });
+          toast(result.show_powered_by ? '"Powered by Archta" is shown again.' : '"Powered by Archta" is hidden.', 'ok');
+          paintWorkspaces(filterText, false);
+        }).catch(function (err) {
+          toast(err.message, 'err');
+          btn.disabled = false;
+        });
+      });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-edit-plan]'), function (btn) {
+      btn.addEventListener('click', function (e) { e.stopPropagation(); openPlanEditor(btn.dataset.editPlan, btn.dataset.name); });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-plan-ledger]'), function (btn) {
+      btn.addEventListener('click', function (e) { e.stopPropagation(); openPlanLedger(btn.dataset.planLedger, btn.dataset.name); });
+    });
     Array.prototype.forEach.call(document.querySelectorAll('[data-reset-brief-cache]'), function (btn) {
       btn.addEventListener('click', function (e) {
         e.stopPropagation();
@@ -739,6 +799,164 @@
     });
   }
 
+  // ── Plans (migrations/120) ─────────────────────────────────────────────────
+  // Billing is MANUAL: the operator records a plan, its dates and its status here, and every
+  // change is written to an insert-only ledger with a reason. Nothing here talks to a payment
+  // provider. The rules live on the server (services/planRules.js); this only collects input.
+  var PLAN_STATUS_TEXT = { active: 'Active', grace: 'Grace', lapsed: 'Lapsed' };
+  function planCell(info) {
+    if (!info) return '<span class="muted">—</span>';
+    var tone = info.status === 'lapsed' ? 'bad' : info.status === 'grace' ? 'warn' : 'good';
+    return esc(info.plan_label) +
+      (info.plan === 'pilot' ? '' : ' <span class="badge ' + tone + '">' + esc(PLAN_STATUS_TEXT[info.status] || info.status) + '</span>') +
+      (info.founding_customer ? ' <span class="badge">Founding</span>' : '');
+  }
+  function planBlock(w) {
+    var info = w.plan_info;
+    return '<div class="onboarding-block" data-plan-block="' + esc(w.organization_id) + '">' +
+      '<div class="k">Plan</div>' +
+      '<div>' + planCell(info) +
+        (info && info.plan !== 'pilot'
+          ? ' <span class="muted">' + esc(info.billing_period) + ' · ' + naira(info.monthly_amount) + '/month' +
+            (info.renewal_date ? ' · renews ' + esc(info.renewal_date) : '') + '</span>'
+          : ' <span class="muted">every feature, no limits, no expiry</span>') + '</div>' +
+      '<div class="plan-actions">' +
+        '<button class="btn sm primary" data-edit-plan="' + esc(w.organization_id) + '" data-name="' + esc(w.name) + '">Edit plan</button>' +
+        '<button class="btn sm" data-plan-ledger="' + esc(w.organization_id) + '" data-name="' + esc(w.name) + '">Plan history</button>' +
+      '</div></div>';
+  }
+
+  function optionList(values, selected, labelOf) {
+    return values.map(function (v) {
+      return '<option value="' + esc(v) + '"' + (v === selected ? ' selected' : '') + '>' + esc(labelOf ? labelOf(v) : v) + '</option>';
+    }).join('');
+  }
+
+  // A modal that stays open on a validation error (openModal closes on any failure).
+  function openPlanEditor(orgId, name) {
+    var overlay = document.getElementById('overlay');
+    overlay.innerHTML = '<div class="scrim" id="scrim"><div class="modal modal-wide"><div class="modal-head">Plan — ' + esc(name) + '</div>' +
+      '<div class="modal-body"><div class="empty">Loading…</div></div></div></div>';
+    function close() { overlay.innerHTML = ''; }
+    document.getElementById('scrim').addEventListener('click', function (e) { if (e.target.id === 'scrim') close(); });
+
+    Promise.all([api('/plans'), api('/workspaces/' + orgId + '/plan')]).then(function (res) {
+      var catalog = res[0], data = res[1], sub = data.subscription, d = data.describe;
+      var planLabels = {}; catalog.plans.forEach(function (p) { planLabels[p.key] = p.label; });
+      var toggles = catalog.features.filter(function (f) { return !f.always_on && !f.reserved; });
+      var lo = sub.limit_overrides || {}, fo = sub.feature_overrides || {};
+      var limitInput = function (key) {
+        var has = Object.prototype.hasOwnProperty.call(lo, key);
+        var val = has ? (lo[key] === null ? 'unlimited' : String(lo[key])) : '';
+        return '<label class="field"><span>' + esc(key) + '</span><input class="input" data-limit="' + esc(key) + '" value="' + esc(val) + '" placeholder="plan default"></label>';
+      };
+      var featureSelect = function (f) {
+        var cur = Object.prototype.hasOwnProperty.call(fo, f.key) ? (fo[f.key] ? 'on' : 'off') : '';
+        return '<label class="field"><span>' + esc(f.label) + ' <span class="muted">(' + esc(planLabels[f.min_plan] || f.min_plan) + ')</span></span>' +
+          '<select class="input" data-feature="' + esc(f.key) + '">' +
+            '<option value=""' + (cur === '' ? ' selected' : '') + '>Plan default</option>' +
+            '<option value="on"' + (cur === 'on' ? ' selected' : '') + '>Switched on</option>' +
+            '<option value="off"' + (cur === 'off' ? ' selected' : '') + '>Switched off</option></select></label>';
+      };
+      var foundingLine = data.founding.held + ' of ' + data.founding.cap + ' founding-customer locks in use' + (sub.founding_lock ? ' (including this workspace)' : '');
+      var box = overlay.querySelector('.modal-body');
+      box.innerHTML =
+        '<div class="muted plan-current">Now: <b>' + esc(d.plan_label) + '</b> · ' + esc(PLAN_STATUS_TEXT[d.status] || d.status) +
+          ' · ' + d.limits.map(function (l) { return esc(l.label) + ' ' + l.used + (l.max === null ? '' : '/' + l.max); }).join(' · ') + '</div>' +
+        '<div class="plan-form-grid">' +
+          '<label class="field"><span>Plan</span><select class="input" id="pf-plan">' + optionList(catalog.plans.map(function (p) { return p.key; }), sub.plan, function (k) { return planLabels[k]; }) + '</select></label>' +
+          '<label class="field"><span>Billing period</span><select class="input" id="pf-period">' + optionList(catalog.billing_periods, sub.billing_period, function (k) { return k === 'annual' ? 'Annual' : 'Monthly'; }) + '</select></label>' +
+          '<label class="field"><span>Status</span><select class="input" id="pf-status">' + optionList(catalog.statuses, sub.status, function (k) { return PLAN_STATUS_TEXT[k]; }) + '</select></label>' +
+          '<label class="field"><span>Renewal date</span><input class="input" id="pf-renewal" type="date" value="' + esc(sub.renewal_date || '') + '"></label>' +
+          '<label class="field"><span>Grace until</span><input class="input" id="pf-grace" type="date" value="' + esc(sub.grace_until || '') + '"></label>' +
+          '<label class="field"><span>Agreed amount per period (₦, blank = list price)</span><input class="input" id="pf-amount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money placeholder="' + esc(sub.plan === 'pilot' ? '0' : String(sub.period_amount)) + '"></label>' +
+        '</div>' +
+        '<fieldset class="plan-fieldset"><legend>Founding-customer price lock</legend>' +
+          '<label class="check"><input type="checkbox" id="pf-lock"' + (sub.founding_lock ? ' checked' : '') + '> Locked price (changes the price only, never features or limits)</label>' +
+          '<label class="field"><span>Locked amount per period (₦)</span><input class="input" id="pf-locked" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money value="' + esc(sub.locked_amount == null ? '' : sub.locked_amount) + '"></label>' +
+          '<div class="muted">' + esc(foundingLine) + '</div></fieldset>' +
+        '<fieldset class="plan-fieldset"><legend>Limit overrides (win over the plan; a number, “unlimited”, or blank for the plan default)</legend>' +
+          '<div class="plan-form-grid">' + catalog.limit_keys.map(limitInput).join('') + '</div></fieldset>' +
+        '<fieldset class="plan-fieldset"><legend>Feature overrides (win over the plan)</legend>' +
+          '<div class="plan-form-grid">' + toggles.map(featureSelect).join('') + '</div></fieldset>' +
+        '<label class="field"><span>Reason (required — written to the ledger)</span><textarea class="input" id="pf-reason" rows="2" maxlength="1000"></textarea></label>' +
+        '<label class="field"><span>Your name (recorded with the change)</span><input class="input" id="pf-actor" maxlength="60" value="' + esc(sessionStorage.getItem('archta_admin_actor') || '') + '"></label>' +
+        '<p class="field-error" id="pf-error" role="alert" hidden></p>' +
+        '<div class="modal-foot"><button class="btn" id="pf-cancel" type="button">Cancel</button><button class="btn primary" id="pf-save" type="button">Save plan</button></div>';
+      document.getElementById('pf-cancel').addEventListener('click', close);
+      document.getElementById('pf-save').addEventListener('click', function () {
+        var err = document.getElementById('pf-error');
+        var saveBtn = document.getElementById('pf-save');
+        function fail(message) { err.textContent = message; err.hidden = false; saveBtn.disabled = false; saveBtn.textContent = 'Save plan'; }
+        var reason = document.getElementById('pf-reason').value.trim();
+        if (!reason) return fail('Say why this is changing — it goes in the ledger.');
+        var limits = {};
+        var bad = null;
+        Array.prototype.forEach.call(box.querySelectorAll('[data-limit]'), function (inp) {
+          var v = inp.value.trim().toLowerCase();
+          if (!v) return;
+          if (v === 'unlimited') { limits[inp.dataset.limit] = null; return; }
+          if (!/^\d+$/.test(v)) { bad = inp.dataset.limit + ' must be a whole number or “unlimited”.'; return; }
+          limits[inp.dataset.limit] = Number(v);
+        });
+        if (bad) return fail(bad);
+        var features = {};
+        Array.prototype.forEach.call(box.querySelectorAll('[data-feature]'), function (sel) {
+          if (sel.value) features[sel.dataset.feature] = sel.value === 'on';
+        });
+        // Both amounts exactly as typed, judged by the one amount rule (amount.js; the server judges again).
+        var lockedAmount, agreedAmount;
+        try {
+          lockedAmount = window.AmountRule.parse(document.getElementById('pf-locked').value, { required: false, allowZero: true });
+          agreedAmount = window.AmountRule.parse(document.getElementById('pf-amount').value, { required: false, allowZero: true });
+        } catch (e) { return fail(e.message); }
+        var body = {
+          plan: document.getElementById('pf-plan').value,
+          billing_period: document.getElementById('pf-period').value,
+          status: document.getElementById('pf-status').value,
+          renewal_date: document.getElementById('pf-renewal').value || null,
+          grace_until: document.getElementById('pf-grace').value || null,
+          founding_lock: document.getElementById('pf-lock').checked,
+          locked_amount: lockedAmount,
+          limit_overrides: limits,
+          feature_overrides: features,
+          reason: reason,
+          actor: document.getElementById('pf-actor').value.trim() || undefined,
+        };
+        if (agreedAmount !== null) body.amount = agreedAmount;
+        if (body.actor) sessionStorage.setItem('archta_admin_actor', body.actor);
+        err.hidden = true;
+        saveBtn.disabled = true; saveBtn.textContent = 'Saving…';
+        api('/workspaces/' + orgId + '/plan', { method: 'PUT', body: body }).then(function (result) {
+          toast(result.unchanged ? 'Nothing changed — no ledger entry written.' : 'Plan saved and recorded in the ledger.', 'ok');
+          close();
+          renderWorkspaces().catch(function () {});
+        }).catch(function (e) { fail(e.message); });
+      });
+    }).catch(function (e) { overlay.querySelector('.modal-body').innerHTML = '<div class="empty">' + esc(e.message) + '</div><div class="modal-foot"><button class="btn" id="pf-close">Close</button></div>'; var c = document.getElementById('pf-close'); if (c) c.addEventListener('click', close); });
+  }
+
+  function describeState(st) {
+    if (!st) return '—';
+    return esc(st.plan) + ' · ' + esc(st.billing_period || '') + ' · ' + naira(st.monthly_amount) + '/mo · ' + esc(st.status || '') +
+      (st.renewal_date ? ' · renews ' + esc(st.renewal_date) : '') + (st.founding_lock ? ' · founding lock' : '');
+  }
+  function openPlanLedger(orgId, name) {
+    api('/workspaces/' + orgId + '/plan/ledger').then(function (rows) {
+      openModal({
+        title: 'Plan history — ' + name,
+        okOnly: true,
+        body: rows.length
+          ? '<div class="table-wrap"><table class="data"><thead><tr><th>When</th><th>Who</th><th>From</th><th>To</th><th>Reason</th></tr></thead><tbody>' +
+              rows.map(function (r) {
+                return '<tr><td>' + fmtDate(r.created_at) + '</td><td>' + esc(r.changed_by) + '</td><td>' + describeState(r.from_state) + '</td><td>' +
+                  describeState(r.to_state) + '<div class="muted">' + esc((r.changed_fields || []).join(', ')) + '</div></td><td>' + esc(r.reason) + '</td></tr>';
+              }).join('') + '</tbody></table></div>'
+          : '<div class="empty">No plan changes recorded. This workspace is on the default pilot.</div>',
+      });
+    }).catch(function (err) { toast(err.message, 'err'); });
+  }
+
   var INACTIVE_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000;
   function isWorkspaceInactive(w) {
     return !w.owner_last_login || (Date.now() - new Date(w.owner_last_login).getTime()) > INACTIVE_THRESHOLD_MS;
@@ -749,6 +967,7 @@
     var rows = '<tr data-ws-row="' + esc(w.organization_id) + '" class="is-clickable">' +
       '<td>' + esc(w.name) + '</td>' +
       '<td>' + esc(w.owner_email || '—') + '</td>' +
+      '<td>' + planCell(w.plan_info) + '</td>' +
       '<td>' + timeAgo(w.owner_last_login) +
         (isWorkspaceInactive(w) ? ' <span class="badge warn">Inactive</span>' : '') + '</td>' +
       '<td class="mono">' + esc(w.buyer_count) + '</td>' +
@@ -759,7 +978,7 @@
       '</tr>';
 
     if (isOpen) {
-      rows += '<tr class="detail-row"><td colspan="8"><div class="detail-grid">' +
+      rows += '<tr class="detail-row"><td colspan="9"><div class="detail-grid">' +
         detail('Created', fmtDate(w.created_at)) +
         detail('Members', w.member_count) +
         detail('Projects', w.project_count) +
@@ -769,11 +988,14 @@
         detail('Agent actions (7d)', w.agent_actions_7d) +
         detail('Organization id', w.organization_id) +
         '</div>' +
+        planBlock(w) +
         onboardingBlock(onboardingCache[w.organization_id]) +
         '<div class="onboarding-block">' +
           '<div class="k">Quick actions</div>' +
           '<button class="btn sm" data-send-test-brief="' + esc(w.organization_id) + '">Send test brief</button>' +
           '<button class="btn sm" data-reset-brief-cache="' + esc(w.organization_id) + '">Reset brief cache</button>' +
+          '<button class="btn sm" data-toggle-powered-by="' + esc(w.organization_id) + '" data-show="' + (w.show_powered_by === false ? 'true' : 'false') + '">' +
+            (w.show_powered_by === false ? 'Show “Powered by Archta”' : 'Hide “Powered by Archta”') + '</button>' +
         '</div>' +
         '</td></tr>';
     }
@@ -823,9 +1045,13 @@
         openModal({
           title: 'Impersonation token copied',
           body:
-            '<p>A 2-hour token for <b>' + esc(result.user_email) + '</b> (' + esc(name) + ') is on your clipboard as a ready-to-run snippet.</p>' +
-            '<p>Open the app, open the browser console (F12), paste it, and press Enter. You will be signed in as this workspace\'s owner until the token expires.</p>' +
-            '<div class="password-box mono" style="word-break:break-all;font-size:11px;">' + esc(instructions) + '</div>',
+            '<p>A ' + Math.round((result.expires_in_seconds || 1800) / 60) + '-minute token for <b>' + esc(result.user_email) + '</b> (' + esc(name) + ') is on your clipboard as a ready-to-run snippet.</p>' +
+            '<p>Open the app, open the browser console (F12), paste it, and press Enter. You will be signed in as this workspace\'s owner until the token expires. ' +
+              'Everything you do is recorded as yours, the app shows a banner, and the owner\'s password, email, two-factor sign-in and ownership cannot be changed.</p>' +
+            '<p>' + (result.owner_notified_by === 'email' ? 'The owner was emailed.'
+              : result.owner_notified_by === 'in_app' ? 'The owner could not be emailed, so they were sent an in-app notification.'
+              : 'The owner could not be notified — tell them yourself.') + '</p>' +
+            '<div class="password-box mono password-box-small">' + esc(instructions) + '</div>',
           okOnly: true,
         });
       });
@@ -923,6 +1149,167 @@
         return api('/users/' + userId, { method: 'DELETE' }).then(function (result) {
           toast('Deleted ' + result.deleted_user + (result.workspaces_wiped ? ' and ' + result.workspaces_wiped + ' workspace(s)' : '') + '.', 'ok');
           return renderUsers();
+        });
+      },
+    });
+  }
+
+  // ── Sign-ups (migrations/134) ──────────────────────────────────────────
+  // A new sign-up's workspace waits here until approved. Approving assigns the pilot plan;
+  // rejecting needs a reason (kept for the platform team, never shown to the applicant) and
+  // blocks the address. Every decision is written to re_admin_actions.
+  var signupsGuard = staleGuard();
+
+  function renderSignups() {
+    var mine = signupsGuard.start();
+    return Promise.all([
+      api('/signups/summary'),
+      api('/signups?status=pending'),
+      api('/signups?status=decided&limit=50'),
+      api('/signup-blocks?limit=100'),
+    ]).then(function (r) {
+      if (signupsGuard.isStale(mine)) return;
+      paintSignups(r[0], r[1], r[2], r[3]);
+      refreshSignupCount();
+    });
+  }
+
+  function emailOutcome(status, error) {
+    if (status === 'sent') return '<span class="badge good">Emailed</span>';
+    if (!status) return '<span class="badge off">—</span>';
+    return '<span class="badge bad" title="' + esc(error || '') + '">Not emailed</span>';
+  }
+
+  function paintSignups(summary, pending, decided, blocks) {
+    var notify = (summary && summary.notify) || {};
+    var unavailable = summary && summary.available === false;
+    var warn = '';
+    if (unavailable) {
+      warn = '<div class="notice-warn">Sign-up approval is not set up on this database yet: apply migrations/134_signup_approval.sql. Until then every new account opens at once, as before.</div>';
+    } else if (!notify.configured) {
+      warn = '<div class="notice-warn">' + esc(notify.problem || 'New sign-ups are not emailed.') + ' The count on Sign-ups in the menu is the only signal: check here.</div>';
+    } else if (notify.undelivered > 0) {
+      warn = '<div class="notice-warn">' + notify.undelivered + ' new sign-up notice' + (notify.undelivered === 1 ? ' was' : 's were') +
+        ' not delivered by email (see "Notice" below). The count on Sign-ups in the menu is the signal to rely on.</div>';
+    }
+    var p = (pending && pending.rows) || [];
+    var d = (decided && decided.rows) || [];
+    var b = (blocks && blocks.rows) || [];
+    view.innerHTML =
+      pageTitleRow('Sign-ups') + warn +
+      '<div class="card"><div class="card-head"><h2>Waiting for approval (' + p.length + ')</h2></div><div class="card-body">' +
+      '<div class="table-wrap"><table class="data"><thead><tr>' +
+        '<th>Name</th><th>Email</th><th>Company</th><th>Signed up</th><th>IP</th><th>Notice</th><th></th>' +
+      '</tr></thead><tbody>' +
+      (p.length ? p.map(function (s) {
+        return '<tr>' +
+          '<td>' + esc(s.full_name || '—') + (s.method === 'google' ? ' <span class="muted">(Google)</span>' : '') + '</td>' +
+          '<td>' + esc(s.email) + '</td>' +
+          '<td>' + esc(s.company_name || '—') + '</td>' +
+          '<td>' + fmtDate(s.created_at) + '</td>' +
+          '<td class="mono">' + esc(s.ip || '—') + '</td>' +
+          '<td>' + emailOutcome(s.admin_email_status, s.admin_email_error) + '</td>' +
+          '<td>' +
+            '<button class="btn sm primary" type="button" data-approve="' + esc(s.user_id) + '" data-email="' + esc(s.email) + '">Approve</button> ' +
+            '<button class="btn sm danger" type="button" data-reject="' + esc(s.user_id) + '" data-email="' + esc(s.email) + '">Reject</button>' +
+          '</td></tr>';
+      }).join('') : '<tr><td colspan="7"><div class="empty">Nobody is waiting.</div></td></tr>') +
+      '</tbody></table></div></div></div>' +
+      '<div class="card"><div class="card-head"><h2>Recent decisions</h2></div><div class="card-body">' +
+      '<div class="table-wrap"><table class="data"><thead><tr>' +
+        '<th>Name</th><th>Email</th><th>Company</th><th>Decision</th><th>When</th><th>Reason</th><th>Applicant told</th>' +
+      '</tr></thead><tbody>' +
+      (d.length ? d.map(function (s) {
+        var label = s.decision === 'approved' ? '<span class="badge good">Approved</span>'
+          : s.decision === 'rejected' ? '<span class="badge bad">Rejected</span>'
+          : '<span class="badge off">Joined by invitation</span>';
+        return '<tr>' +
+          '<td>' + esc(s.full_name || '—') + '</td>' +
+          '<td>' + esc(s.email) + '</td>' +
+          '<td>' + esc(s.company_name || '—') + '</td>' +
+          '<td>' + label + '</td>' +
+          '<td>' + fmtDate(s.decided_at) + '</td>' +
+          '<td>' + esc(s.reason || '—') + '</td>' +
+          '<td>' + (s.decision === 'invited' ? '<span class="badge off">—</span>' : emailOutcome(s.applicant_email_status, s.applicant_email_error)) + '</td>' +
+          '</tr>';
+      }).join('') : '<tr><td colspan="7"><div class="empty">No decisions yet.</div></td></tr>') +
+      '</tbody></table></div></div></div>' +
+      '<div class="card"><div class="card-head"><h2>Blocked addresses</h2></div><div class="card-body">' +
+      '<p class="muted">A rejected address cannot sign up again (an invitation still works). Stored as a fingerprint, not the address.</p>' +
+      '<div class="table-wrap"><table class="data"><thead><tr>' +
+        '<th>Address</th><th>Reason</th><th>Blocked</th><th>Status</th><th></th>' +
+      '</tr></thead><tbody>' +
+      (b.length ? b.map(function (x) {
+        return '<tr>' +
+          '<td class="mono">' + esc(x.email_hint || '—') + '</td>' +
+          '<td>' + esc(x.reason) + '</td>' +
+          '<td>' + fmtDate(x.created_at) + '</td>' +
+          '<td>' + (x.lifted_at ? '<span class="badge off" title="' + esc(x.lift_reason || '') + '">Lifted ' + esc(fmtDate(x.lifted_at)) + '</span>' : '<span class="badge bad">Blocked</span>') + '</td>' +
+          '<td>' + (x.lifted_at ? '' : '<button class="btn sm" type="button" data-lift="' + esc(x.id) + '" data-hint="' + esc(x.email_hint || '') + '">Lift</button>') + '</td>' +
+          '</tr>';
+      }).join('') : '<tr><td colspan="5"><div class="empty">No blocked addresses.</div></td></tr>') +
+      '</tbody></table></div></div></div>';
+
+    Array.prototype.forEach.call(document.querySelectorAll('[data-approve]'), function (btn) {
+      btn.addEventListener('click', function () { confirmSignup('approve', btn.dataset.approve, btn.dataset.email); });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-reject]'), function (btn) {
+      btn.addEventListener('click', function () { confirmSignup('reject', btn.dataset.reject, btn.dataset.email); });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-lift]'), function (btn) {
+      btn.addEventListener('click', function () { confirmLift(btn.dataset.lift, btn.dataset.hint); });
+    });
+  }
+
+  function actorField() {
+    return '<label class="field"><span>Your name (recorded with the decision)</span>' +
+      '<input class="input" id="su-actor" maxlength="60" value="' + esc(sessionStorage.getItem('archta_admin_actor') || '') + '"></label>';
+  }
+
+  function readActor() {
+    var actor = (document.getElementById('su-actor').value || '').trim();
+    if (actor) sessionStorage.setItem('archta_admin_actor', actor);
+    return actor || undefined;
+  }
+
+  function confirmSignup(kind, userId, email) {
+    var rejecting = kind === 'reject';
+    openModal({
+      title: (rejecting ? 'Reject ' : 'Approve ') + email + '?',
+      body: rejecting
+        ? '<p>Their workspace stays closed and the address is blocked from signing up again. They are emailed that it was not approved, if email can reach them.</p>' +
+          '<label class="field"><span>Reason (required)</span><textarea class="input" id="su-reason" rows="3" maxlength="1000"></textarea></label>' +
+          '<p class="field-note">Kept for the platform team. It is not shown or emailed to the applicant.</p>' + actorField()
+        : '<p>Their workspace opens on their next request, on the pilot plan. They are emailed that it is approved, if email can reach them.</p>' + actorField(),
+      confirmLabel: rejecting ? 'Reject' : 'Approve',
+      danger: rejecting,
+      onConfirm: function () {
+        var body = { actor: readActor() };
+        if (rejecting) {
+          body.reason = (document.getElementById('su-reason').value || '').trim();
+          if (!body.reason) return Promise.reject(new Error('A reason is required to reject a sign-up.'));
+        }
+        return api('/signups/' + encodeURIComponent(userId) + '/' + kind, { method: 'POST', body: body }).then(function (r) {
+          var told = r.applicant_email === 'sent' ? ' They were emailed.' : ' They could not be emailed (' + (r.applicant_email_reason || r.applicant_email) + ').';
+          toast((rejecting ? 'Rejected ' : 'Approved ') + email + '.' + (r.plan_assigned ? ' Pilot plan assigned.' : '') + told, 'ok');
+          return renderSignups();
+        });
+      },
+    });
+  }
+
+  function confirmLift(id, hint) {
+    openModal({
+      title: 'Lift the block on ' + (hint || 'this address') + '?',
+      body: '<p>The address can sign up again; a new sign-up waits for approval as usual.</p>' +
+        '<label class="field"><span>Reason (required)</span><textarea class="input" id="su-reason" rows="2" maxlength="1000"></textarea></label>' + actorField(),
+      confirmLabel: 'Lift block',
+      onConfirm: function () {
+        var reason = (document.getElementById('su-reason').value || '').trim();
+        if (!reason) return Promise.reject(new Error('A reason is required to lift a block.'));
+        return api('/signup-blocks/' + encodeURIComponent(id) + '/lift', { method: 'POST', body: { reason: reason, actor: readActor() } }).then(function () {
+          toast('Block lifted.', 'ok');
+          return renderSignups();
         });
       },
     });
@@ -1068,10 +1455,111 @@
   var healthGuard = staleGuard();
   function renderHealth() {
     var mine = healthGuard.start();
-    return api('/health').then(function (d) {
+    return Promise.all([
+      api('/health'),
+      api('/plan-health').catch(function () { return null; }),
+      api('/alerts').catch(function () { return null; }),
+    ]).then(function (res) {
       if (healthGuard.isStale(mine)) return;
-      healthCache = d;
+      healthCache = res[0];
+      healthCache.plan_health = res[1];
+      healthCache.alerts = res[2];
       paintHealth();
+    });
+  }
+
+  // ── Alerts (Batch I, migrations/135) ───────────────────────────────────
+  var ALERT_EMAIL_LABELS = {
+    sent: 'Emailed', failed: 'Email failed', skipped: 'Not emailed', capped: 'Over the hourly cap: in the digest', claimed: 'Sending',
+  };
+  var alertsChecking = false;
+
+  function severityBadge(s) {
+    return '<span class="badge ' + (s === 'critical' ? 'bad' : 'warn') + '">' + (s === 'critical' ? 'Critical' : 'Warning') + '</span>';
+  }
+
+  function alertsCard(a) {
+    var head = '<div class="card-head"><h2>Alerts</h2>' +
+      '<button class="btn sm" id="btn-alerts-check"' + (alertsChecking ? ' disabled' : '') + '>' + (alertsChecking ? 'Checking…' : 'Check now') + '</button></div>';
+    if (!a) return '<div class="card">' + head + '<div class="card-body"><p class="muted">The alerts could not be loaded.</p></div></div>';
+    if (a.available === false) {
+      return '<div class="card">' + head + '<div class="card-body"><div class="notice-warn">Alerts are not set up on this database yet: apply migrations/135_platform_alerts.sql. Until then nothing is checked or emailed.</div></div></div>';
+    }
+    var notes = '';
+    if (a.email && !a.email.configured) {
+      notes += '<div class="notice-warn">' + esc(a.email.problem || 'Alerts are not emailed.') + ' Alerts still show here, and the count on Health in the menu: check this page.</div>';
+    } else if (a.email && a.email.undelivered_24h > 0) {
+      notes += '<div class="notice-warn">' + a.email.undelivered_24h + ' alert' + (a.email.undelivered_24h === 1 ? ' was' : 's were') +
+        ' not emailed in the last 24 hours (failed, or over the hourly cap). They are listed here and in the daily digest.</div>';
+    }
+    if (a.cron && !a.cron.enabled) {
+      notes += '<div class="notice-warn">Scheduled checks are off on this server (RE_DISABLE_CRON): alerts update only when "Check now" is pressed, and no digest is sent from here.</div>';
+    }
+    if (a.cron && a.cron.jobs && a.cron.jobs.status === 'not_started') {
+      notes += '<div class="notice-warn">Scheduled jobs are not running on this server: ' + esc(a.cron.jobs.reason || 'no schedule is registered') + '</div>';
+    }
+    var ping = a.ping && a.ping.configured
+      ? 'Dead-man\'s switch: ' + (a.ping.last_at ? 'last ping ' + timeAgo(a.ping.last_at) + ' from this server, ' + (a.ping.ok ? 'answered OK' : 'failed (' + esc(a.ping.detail || 'no answer') + ')') : 'no ping from this server yet') + '.'
+      : 'Dead-man\'s switch: not configured (HEALTHCHECK_PING_URL).';
+    var digest = a.last_digest ? 'Last daily digest: ' + esc(a.last_digest.digest_day) + ' (' + esc(a.last_digest.status) + ').' : 'No daily digest yet (08:30 Lagos).';
+    var open = a.open || [];
+    var resolved = a.resolved || [];
+    var openRows = open.length ? open.map(function (x) {
+      var action = x.status === 'acknowledged'
+        ? '<span class="muted">Acknowledged' + (x.acknowledged_by ? ' by ' + esc(x.acknowledged_by) : '') + ', ' + esc(timeAgo(x.acknowledged_at)) + '</span>'
+        : '<button class="btn sm" type="button" data-ack-alert="' + esc(x.id) + '" data-title="' + esc(x.title) + '">Acknowledge</button>';
+      return '<tr><td>' + severityBadge(x.severity) + '</td>' +
+        '<td><strong>' + esc(x.title) + '</strong><div class="muted">' + esc(x.detail || '') + '</div></td>' +
+        '<td>' + esc(fmtDate(x.first_seen_at)) + '<div class="muted">last ' + esc(timeAgo(x.last_seen_at)) + ', ' + x.occurrences + '×</div></td>' +
+        '<td>' + esc(ALERT_EMAIL_LABELS[x.email_status] || '—') + '</td>' +
+        '<td>' + action + '</td></tr>';
+    }).join('') : '<tr><td colspan="5" class="empty">Nothing is open.</td></tr>';
+    var resolvedRows = resolved.length ? resolved.map(function (x) {
+      return '<tr><td>' + severityBadge(x.severity) + '</td><td>' + esc(x.title) + '</td><td>' + esc(fmtDate(x.first_seen_at)) + '</td><td>' + esc(timeAgo(x.resolved_at)) + '</td></tr>';
+    }).join('') : '<tr><td colspan="4" class="empty">None in the last 24 hours.</td></tr>';
+    return '<div class="card">' + head + '<div class="card-body">' + notes +
+      '<p class="field-note">' + ping + ' ' + digest + ' An alert is emailed once when it opens (at most ' + esc(String(a.limits ? a.limits.emails_per_hour : '')) + ' an hour) and resolves by itself once its check passes.</p>' +
+      '<div class="table-wrap"><table class="data"><thead><tr><th>Severity</th><th>Alert</th><th>Since</th><th>Email</th><th></th></tr></thead><tbody>' + openRows + '</tbody></table></div>' +
+      '<h3 class="subhead">Resolved in the last 24 hours</h3>' +
+      '<div class="table-wrap"><table class="data"><thead><tr><th>Severity</th><th>Alert</th><th>Opened</th><th>Resolved</th></tr></thead><tbody>' + resolvedRows + '</tbody></table></div>' +
+      '</div></div>';
+  }
+
+  function wireAlerts() {
+    var check = document.getElementById('btn-alerts-check');
+    if (check) check.addEventListener('click', function () {
+      if (alertsChecking) return;
+      alertsChecking = true;
+      paintHealth();
+      api('/alerts/check', { method: 'POST' }).then(function (r) {
+        alertsChecking = false;
+        toast(r.available === false ? 'Alerts are not set up on this database yet.' :
+          'Checked: ' + r.firing + ' firing, ' + r.opened + ' new, ' + r.resolved + ' resolved.', 'ok');
+        refreshAlertCount();
+        return renderHealth();
+      }).catch(function (err) {
+        alertsChecking = false;
+        paintHealth();
+        handleActionError(err);
+      });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-ack-alert]'), function (btn) {
+      btn.addEventListener('click', function () {
+        var id = btn.dataset.ackAlert;
+        openModal({
+          title: 'Acknowledge this alert?',
+          body: '<p>' + esc(btn.dataset.title || '') + '</p><p>It stays on this page until its check passes, and is not emailed again. Acknowledging says someone is on it.</p>' + actorField(),
+          confirmLabel: 'Acknowledge',
+          onConfirm: function () {
+            var actor = readActor();
+            return api('/alerts/' + encodeURIComponent(id) + '/acknowledge', { method: 'POST', body: { actor: actor } }).then(function () {
+              toast('Alert acknowledged.', 'ok');
+              refreshAlertCount();
+              return renderHealth();
+            });
+          },
+        });
+      });
     });
   }
 
@@ -1127,7 +1615,8 @@
     daily_brief: 'Daily brief (07:00)',
     evening_sweep: 'Post-cutoff sweep (18:05)',
     scheduled_messages: 'Scheduled messages (hourly)',
-    scheduled_campaigns: 'Scheduled campaigns (hourly)'
+    scheduled_campaigns: 'Scheduled campaigns (hourly)',
+    outright_pay_by: 'Outright pay-by check (18:05 and 07:00)'
   };
 
   function cronRunResult(run) {
@@ -1162,10 +1651,33 @@
     return { tone: tone, label: label, lines: lines };
   }
 
+  // Whether the jobs are REGISTERED in the server process answering this page (adminService.health ->
+  // jobs_state): running, off (RE_DISABLE_CRON), or not started (nothing asked it off and nothing
+  // started them, for example a host that requires server.js instead of running it). Not the switch alone.
+  function jobsStateLine(d) {
+    var st = d.jobs_state;
+    if (!st) return '';
+    var tone = st.status === 'running' ? 'good' : st.status === 'off' ? 'off' : 'bad';
+    var html = '<div class="card-body" id="jobs-state"><div>Scheduled jobs: <span class="badge ' + tone + '">' + esc(st.label) + '</span></div>';
+    if (st.reason) html += '<div class="muted">' + esc(st.reason) + '</div>';
+    if (st.schedules && st.schedules.length) {
+      html += '<div class="table-wrap"><table class="data"><thead><tr><th>Registered schedule</th><th>Runs</th><th>Zone</th></tr></thead><tbody>' +
+        st.schedules.map(function (x) {
+          return '<tr><td>' + esc(x.label) + '</td><td class="mono">' + esc(x.expression) +
+            (x.no_overlap ? ' <span class="muted">(never overlaps itself)</span>' : '') + '</td><td>' + esc(x.timezone) + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+    } else {
+      html += '<div class="muted">No schedule is registered in this process.</div>';
+    }
+    return html + '</div>';
+  }
+
   function cronJobsCard(d) {
     var jobs = d.cron_jobs || [];
-    if (!jobs.length) return '';
-    return '<div class="card"><div class="card-head"><h2>Scheduled jobs</h2></div>' +
+    var stateLine = jobsStateLine(d);
+    if (!jobs.length && !stateLine) return '';
+    if (!jobs.length) return '<div class="card"><div class="card-head"><h2>Scheduled jobs</h2></div>' + stateLine + '</div>';
+    return '<div class="card"><div class="card-head"><h2>Scheduled jobs</h2></div>' + stateLine +
       '<div class="table-wrap"><table class="data"><thead><tr><th>Job</th><th>Last run</th><th>Result</th></tr></thead><tbody>' +
       jobs.map(function (j) {
         var r = cronRunResult(j.run);
@@ -1175,6 +1687,78 @@
           r.lines.map(function (line) { return '<div class="muted mono">' + esc(line) + '</div>'; }).join('') + '</td></tr>';
       }).join('') +
       '</tbody></table></div></div>';
+  }
+
+  // The Storage buckets the app uses (documentStorage.storageStatus). A bucket the app creates
+  // itself is not a fault while absent; anything listed under problems is.
+  function storageCard(d) {
+    var s = d.storage;
+    if (!s) return '';
+    var rows = s.buckets.map(function (b) {
+      var tone = b.problems.length ? 'bad' : b.found ? 'good' : 'off';
+      var label = b.problems.length ? 'Problem' : b.found ? 'OK' : 'Not created yet';
+      var lines = b.problems.length ? b.problems : b.found ? [] : ['Created by the app on first use'];
+      return '<tr><td class="mono">' + esc(b.name) + '</td><td>' + esc(b.purpose) + '</td>' +
+        '<td><span class="badge ' + tone + '">' + label + '</span>' +
+        lines.map(function (line) { return '<div class="muted">' + esc(line) + '</div>'; }).join('') + '</td></tr>';
+    }).join('');
+    var body = s.buckets.length
+      ? '<div class="table-wrap"><table class="data"><thead><tr><th>Bucket</th><th>Holds</th><th>State</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+      : '<div class="empty">' + esc(s.problems.join('; ')) + '</div>';
+    return '<div class="card" id="storage-card"><div class="card-head"><h2>Storage</h2></div>' + body + '</div>';
+  }
+
+  // Workspaces whose paid plan renews within 14 days, is in grace, or has lapsed. A pilot never
+  // appears (it has no renewal), and a healthy plan does not either.
+  function planHealthCard(rows) {
+    var body;
+    if (rows === null || rows === undefined) {
+      body = '<div class="empty">Could not read plan health.</div>';
+    } else if (!rows.length) {
+      body = '<div class="empty">No plan is expiring in the next 14 days, in grace, or lapsed.</div>';
+    } else {
+      body = '<div class="table-wrap"><table class="data"><thead><tr><th>Workspace</th><th>Plan</th><th>State</th><th>Renewal</th><th></th></tr></thead><tbody>' +
+        rows.map(function (r) {
+          var tone = r.class === 'lapsed' ? 'bad' : r.class === 'grace' ? 'warn' : 'good';
+          var label = r.class === 'lapsed' ? 'Lapsed' : r.class === 'grace' ? 'In grace' : 'Expiring';
+          var when = r.renewal_date
+            ? esc(r.renewal_date) + ' <span class="muted">(' + (r.days_to_renewal >= 0 ? 'in ' + r.days_to_renewal + ' days' : (-r.days_to_renewal) + ' days ago') + ')</span>'
+            : '—';
+          return '<tr data-plan-health-row="' + esc(r.organization_id) + '"><td>' + esc(r.name) + '</td><td>' + esc(r.plan_label) + ' · ' + esc(r.billing_period) + '</td>' +
+            '<td><span class="badge ' + tone + '">' + label + '</span></td><td>' + when + '</td>' +
+            '<td><button class="btn sm" data-open-plan-workspace="' + esc(r.organization_id) + '">Open</button></td></tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+    return '<div class="card" id="plan-health-card"><div class="card-head"><h2>Plans needing attention</h2></div>' + body + '</div>';
+  }
+
+  // Is the database as new as the code? (services/schemaGuard.js.) A banner when it is not: which
+  // migrations are pending and which objects are missing, so "apply migration N" is the whole task.
+  function schemaCard(s) {
+    if (!s) return '';
+    var head = '<div class="card-head"><h2>Database schema</h2></div>';
+    if (s.status === 'ok') {
+      return '<div class="card" id="schema-card">' + head +
+        '<p class="field-note"><span class="badge good">Up to date</span> Newest migration applied: ' + esc(s.newest_applied === null ? '—' : s.newest_applied) +
+        (s.objects_checked ? '' : '. The tables and columns themselves could not be checked just now; the migration list matches.') + '</p></div>';
+    }
+    if (s.status !== 'behind') {
+      return '<div class="card" id="schema-card">' + head +
+        '<div class="notice-warn">Could not check whether the database is up to date' + (s.reason ? ' (' + esc(s.reason) + ')' : '') + '. This is not a finding that it is behind.</div></div>';
+    }
+    var list = s.pending.join(', ');
+    var what = s.enforced && !s.skipped
+      ? 'This server is refusing API requests until it is applied: each answers "Database update pending", and /health fails so the host does not route here.'
+      : (s.skipped ? 'The gate is skipped here (RE_SKIP_MIGRATION_GATE), so requests are not refused, but anything that needs these will fail.' : 'This server is reporting it only; it does not refuse requests here.');
+    return '<div class="card" id="schema-card">' + head +
+      '<div class="notice-warn"><strong>Database update pending: migration' + (s.pending.length === 1 ? ' ' : 's ') + esc(list) + '.</strong> ' + esc(what) +
+      ' Apply them in the Supabase SQL editor in numeric order (the check clears within about twenty seconds, no restart).</div>' +
+      (s.unregistered.length ? '<p class="subhead">Not in the migration list</p><p class="mono">' + s.unregistered.map(esc).join('<br>') + '</p>' : '') +
+      (s.missing.length
+        ? '<p class="subhead">Missing from the database</p><div class="table-wrap"><table class="data"><thead><tr><th>Migration</th><th>Kind</th><th>Object</th></tr></thead><tbody>' +
+          s.missing.map(function (m) { return '<tr><td class="mono">' + esc(m.migration) + '</td><td>' + esc(m.kind) + '</td><td class="mono">' + esc(m.object) + (m.detail ? '.' + esc(m.detail) : '') + '</td></tr>'; }).join('') +
+          '</tbody></table></div>'
+        : '') + '</div>';
   }
 
   function paintHealth() {
@@ -1191,12 +1775,16 @@
 
     view.innerHTML =
       pageTitleRow('Health') +
+      schemaCard(d.schema) +
+      alertsCard(d.alerts) +
       '<div class="kpi-grid">' +
         kpi('Last cron run', d.last_cron_run ? timeAgo(d.last_cron_run.started_at) : 'never') +
         kpi('OpenAI calls this month', d.openai_calls_this_month) +
         kpi('Failed webhooks (7d)', d.failed_webhooks_7d) +
       '</div>' +
       cronJobsCard(d) +
+      storageCard(d) +
+      planHealthCard(d.plan_health) +
       '<div class="card"><div class="card-head"><h2>Migrations</h2>' +
         '<button class="btn sm" id="btn-migration-sort">' +
           (migrationSortUnappliedFirst ? 'Show alphabetical' : 'Show unapplied first') +
@@ -1209,6 +1797,10 @@
       '</tbody></table></div></div>' +
       aiAccuracyCard();
 
+    Array.prototype.forEach.call(document.querySelectorAll('[data-open-plan-workspace]'), function (btn) {
+      btn.addEventListener('click', function () { openWorkspaceId = btn.dataset.openPlanWorkspace; goToSection('workspaces'); });
+    });
+    wireAlerts();
     document.getElementById('btn-migration-sort').addEventListener('click', function () {
       migrationSortUnappliedFirst = !migrationSortUnappliedFirst;
       paintHealth();

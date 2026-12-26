@@ -27,6 +27,9 @@ const HOSTS = {
   'api.ng.termii.com': 'sms',
   'api.paystack.co': 'paystack',
   'api.openai.com': 'openai',
+  // Google's published sign-in keys: answered from $E2E_STUB_DIR/google-jwks.json
+  // (written by tests/e2e/google-signin.js), so a token signed locally verifies.
+  'www.googleapis.com': 'google_certs',
 };
 
 function control() {
@@ -61,12 +64,19 @@ globalThis.fetch = async function stubbedFetch(input, init = {}) {
     if (mode === 'reject') return json(400, { error: { message: 'Stub: message rejected', type: 'GraphMethodException', code: 100 } });
     return json(200, { messaging_product: 'whatsapp', contacts: [{ wa_id: body?.to || '' }], messages: [{ id: `wamid.STUB${Date.now()}${seq++}` }] });
   }
+  if (kind === 'google_certs') {
+    log({ kind, path: u.pathname });
+    let jwks = { keys: [] };
+    try { jwks = JSON.parse(fs.readFileSync(path.join(DIR, 'google-jwks.json'), 'utf8')); } catch { /* no keys: every token fails */ }
+    return new Response(JSON.stringify(jwks), { status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60' } });
+  }
   if (kind === 'email') {
     log({ kind, to: body?.to || null, subject: body?.subject || null });
     return json(200, { id: `stub-email-${seq++}` });
   }
   if (kind === 'sms') {
-    log({ kind, to: body?.to || null });
+    // from and the key's last four, so a test can tell whose Termii account a text used.
+    log({ kind, to: body?.to || null, from: body?.from || null, key_last4: body?.api_key ? String(body.api_key).slice(-4) : null });
     return json(200, { message_id: `stub-sms-${seq++}`, message: 'Successfully Sent', balance: 1000 });
   }
   if (kind === 'paystack') {
@@ -93,7 +103,12 @@ if (process.env.E2E_AGENT_TRIGGER === '1') {
   const resDir = path.join(DIR, 'agent-results');
   fs.mkdirSync(reqDir, { recursive: true });
   fs.mkdirSync(resDir, { recursive: true });
-  const AGENTS = { sales: 'salesAgent', collections: 'collectionsAgent', document: 'documentAgent' };
+  // name → [module, function]; an agent's entry point is run(orgId). 'reminders' is the
+  // 07:00 job's buyer SMS reminders (#19 checks that no SMS path sends without a key).
+  const AGENTS = {
+    sales: ['salesAgent', 'run'], collections: ['collectionsAgent', 'run'], document: ['documentAgent', 'run'],
+    reminders: ['overdueAlerts', 'remindUpcoming'],
+  };
   const timer = setInterval(async () => {
     let files = [];
     try { files = fs.readdirSync(reqDir); } catch { return; }
@@ -102,8 +117,9 @@ if (process.env.E2E_AGENT_TRIGGER === '1') {
       let req; try { req = JSON.parse(fs.readFileSync(full, 'utf8')); fs.unlinkSync(full); } catch { continue; }
       let out;
       try {
-        const mod = require(path.join(process.env.E2E_REPO, 'src', 'services', AGENTS[req.agent]));
-        out = { ok: true, result: await mod.run(req.orgId) };
+        const [file, fn] = AGENTS[req.agent];
+        const mod = require(path.join(process.env.E2E_REPO, 'src', 'services', file));
+        out = { ok: true, result: await mod[fn](req.orgId) };
       } catch (e) { out = { ok: false, error: e.message }; }
       fs.writeFileSync(path.join(resDir, f), JSON.stringify(out));
     }

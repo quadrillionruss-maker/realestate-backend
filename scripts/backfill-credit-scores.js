@@ -17,7 +17,19 @@
 // Safe to re-run: recompute() is idempotent (it always derives the score
 // fresh from current history) and never throws — a single buyer's failed
 // computation is logged and skipped, not fatal to the run.
+//
+// It WRITES to whatever database .env names — and the local .env names PRODUCTION — so it goes
+// through scripts/lib/writeGuard.js before it connects (cleanup item 5, after the 2026-12-20 cron
+// incident): it refuses the production database unless it is on a recognised host or
+// RE_ALLOW_LOCAL_PRODUCTION=true, and refuses unless the confirmation names the database host and
+// today's date:
+//
+//   RE_BACKFILL_CONFIRM=<supabase-host>:<YYYY-MM-DD> npm run backfill:credit-scores
+//
+// Run it against staging first (DOTENV_CONFIG_PATH=.env.staging).
 
+const env = require('../src/config/env');
+const { guardWrites } = require('./lib/writeGuard');
 const { supabaseAdmin } = require('../src/middleware/orgContext');
 const { recompute } = require('../src/services/creditScoreService');
 const { mapWithConcurrency } = require('../src/utils/concurrency');
@@ -43,6 +55,10 @@ async function fetchAllCustomers() {
 }
 
 async function main() {
+  if (!guardWrites({
+    script: 'backfill:credit-scores', what: 'recomputed credit scores for every buyer',
+    confirmVar: 'RE_BACKFILL_CONFIRM', supabaseUrl: env.supabase.url,
+  })) return;
   console.log('[backfill] loading every buyer...');
   const customers = await fetchAllCustomers();
   console.log(`[backfill] ${customers.length} buyer(s) found. Recomputing...`);

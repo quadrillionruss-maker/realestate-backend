@@ -77,5 +77,3 @@ services:
         sync: false
       - key: RESEND_FROM
         sync: false
-      - key: TERMII_API_KEY
-        sync: false

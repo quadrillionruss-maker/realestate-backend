@@ -5,10 +5,13 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { can, requirePermission } = require('../middleware/rbac');
+const { can, requirePermission, inOwnBook } = require('../middleware/rbac');
+const { redactMoney, textHasMoney } = require('../utils/moneyRedaction');
 const { toCsv } = require('../utils/csv');
+const { readAllRows, orderRows } = require('../utils/paging');
 const { audit } = require('../services/auditService');
 const undoService = require('../services/undoService');
+const { redactLinkTokens } = require('../utils/linkTokens');
 const router = express.Router();
 
 // FEATURE — system log with undo. 10 per day per WORKSPACE (the product
@@ -62,19 +65,38 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // numbers and has to be gated the same way.
 const FINANCIAL_ENTITY_TYPES = new Set([
   're_payments', 're_commissions', 're_installment_schedule', 're_units', 're_installment_plans',
+  // Records that are nothing but an amount and its story (audit C1-M4).
+  're_payment_promises', 're_contractor_payments', 're_financing_requests',
+  're_escrow_holdings', 're_escrow_releases', 're_escrow_documents',
 ]);
 
 // Pure — no database, no Express — so the offline suite can assert on it
 // directly. Documentation still gets the row (they may see non-financial
 // history for an entity), just with the money-carrying fields removed for
 // entity types that carry money.
+//
+// Every OTHER entity type is screened by content (audit C1-M4): a reservation's
+// trail is mostly status changes, but its "created" entry carries the plan
+// total, an outright sale's carries the agreed and list price, and a tenancy
+// renewal's summary quotes the monthly rent in naira. A summary that quotes a
+// figure is withheld whole; metadata and the undo snapshot lose every
+// money-named value (utils/moneyRedaction.js).
 function redactFinancialAuditRows(rows, canSeeFinancial) {
   if (canSeeFinancial) return rows;
-  return (rows || []).map((row) => (
-    FINANCIAL_ENTITY_TYPES.has(row.entity_type)
-      ? { ...row, summary: null, metadata: {} }
-      : row
-  ));
+  return (rows || []).map((row) => {
+    if (FINANCIAL_ENTITY_TYPES.has(row.entity_type)) {
+      const out = { ...row, summary: null, metadata: {} };
+      if ('reversal_data' in row) out.reversal_data = null;
+      return out;
+    }
+    const out = {
+      ...row,
+      summary: textHasMoney(row.summary) ? null : row.summary,
+      metadata: redactMoney(row.metadata),
+    };
+    if ('reversal_data' in row) out.reversal_data = redactMoney(row.reversal_data);
+    return out;
+  });
 }
 
 router.get('/', requirePermission('audit.read'), async (req, res, next) => {
@@ -120,6 +142,13 @@ router.get('/', requirePermission('audit.read'), async (req, res, next) => {
 // director/owner-only line is drawn.
 router.get('/entity/:type/:id', requirePermission('audit.readEntity'), async (req, res, next) => {
   try {
+    if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'id must be a valid id.' });
+    // A Sales Executive reads the trail of their own book only — the same line
+    // the buyer and reservation screens draw (audit C1-M5). Not found rather
+    // than refused: a refusal would confirm the record exists.
+    if (!(await inOwnBook(req, req.params.type, req.params.id))) {
+      return res.status(404).json({ error: 'Not found' });
+    }
     const { data, error } = await supabaseAdmin
       .from('re_audit_log')
       .select('*')
@@ -154,23 +183,29 @@ router.get('/notifications', requirePermission('audit.read'), async (req, res, n
 
     const { data, error } = await query;
     if (error) throw error;
-    res.json(data);
+    // Rows stored before links were stripped at write time still hold them.
+    res.json((data || []).map((row) => ({ ...row, body: redactLinkTokens(row.body) })));
   } catch (e) { next(e); }
 });
+
+// Every entry, newest first. Read in pages (utils/paging.js) — one request stopped
+// at PostgREST's "Max rows" (1,000), so a busy workspace's "complete record" ended
+// at its thousandth entry with nothing saying so (audit C1-H3). Only the columns
+// the file shows, so a large log is not held in memory with its undo snapshots.
+async function loadAuditExportRows(orgId) {
+  const rows = await readAllRows(() => supabaseAdmin
+    .from('re_audit_log')
+    .select('id, created_at, actor_email, actor_kind, action, entity_type, entity_id, summary, ip')
+    .eq('organization_id', orgId));
+  return orderRows(rows, 'created_at', { ascending: false });
+}
 
 // Owner only. No filters — a partial export invites the question "what was
 // left out and why", and the whole point of this button is a complete record
 // a developer can hand to a lawyer or a regulator unedited.
 router.get('/export', auditExportLimiter, requirePermission('audit.export'), async (req, res, next) => {
   try {
-    const { data, error } = await supabaseAdmin
-      .from('re_audit_log')
-      .select('*')
-      .eq('organization_id', req.orgId)
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-
-    const rows = data || [];
+    const rows = await loadAuditExportRows(req.orgId);
     const stamp = new Date().toISOString().slice(0, 10);
 
     // audit.export is owner-only and owner always has financial.view, so
@@ -217,3 +252,4 @@ module.exports = router;
 module.exports.redactFinancialAuditRows = redactFinancialAuditRows;
 module.exports.FINANCIAL_ENTITY_TYPES = FINANCIAL_ENTITY_TYPES;
 module.exports.UUID_RE = UUID_RE;
+module.exports.loadAuditExportRows = loadAuditExportRows;

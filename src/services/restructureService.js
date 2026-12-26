@@ -40,8 +40,7 @@ const decisionLedger = require('./decisionLedgerService');
 const projectTimeline = require('./projectTimelineService');
 const approvals = require('./approvalService');
 
-const toKobo = (naira) => Math.round(Number(naira || 0) * 100);
-const toNaira = (kobo) => kobo / 100;
+const { toKobo, toNaira } = require('../utils/money');
 
 // Decision Ledger — restructuring here is atomic (offer and completion in
 // one call, this file's own SECTION 1 comment below); there is no separate
@@ -62,6 +61,32 @@ function computeRestructureRecommendation(overdueCount) {
 // never has to branch on it.
 const contractValue = (plan) =>
   Number(plan?.original_total_amount ?? plan?.total_amount ?? 0);
+
+// ── Waived money ───────────────────────────────────────────────────────────
+// A waived amount is never billed again. A restructure leaves it out of the new
+// plan, so on a restructured plan what was waived before is the part of the
+// contract that was neither carried as paid nor rescheduled. Derived, not stored.
+function carriedWaivedKobo(plan) {
+  if (plan?.original_total_amount === null || plan?.original_total_amount === undefined) return 0;
+  if (plan.carried_amount_paid === null || plan.carried_amount_paid === undefined) return 0;
+  return Math.max(0, toKobo(plan.original_total_amount) - toKobo(plan.carried_amount_paid) - toKobo(plan.total_amount));
+}
+
+// Everything waived on a contract: carried from earlier restructures, plus the
+// unpaid part of the current plan's waived installments. A superseded plan's
+// 'waived' rows were set aside by the restructure and are not counted here.
+// paidByRow: Map of schedule id → kobo of live payments on that row.
+function waivedKobo(plans, paidByRow = new Map()) {
+  let kobo = 0;
+  for (const plan of plans || []) {
+    if (!plan || plan.status === 'superseded') continue;
+    kobo += carriedWaivedKobo(plan);
+    for (const row of plan.re_installment_schedule || []) {
+      if (row.status === 'waived') kobo += Math.max(0, toKobo(row.amount_due) - (paidByRow.get(row.id) || 0));
+    }
+  }
+  return kobo;
+}
 
 // Everything the restructure needs to know, and the same numbers the preview
 // shows — so what an operator is shown is what actually happens.
@@ -106,12 +131,16 @@ async function assess(orgId, reservationId) {
   // and its reallocation target both fall on the plan being restructured,
   // understating exactly how much the buyer still owes by the moved amount.
   let paidKobo = 0;
+  const paidByRow = new Map();
   if (scheduleIds.length) {
-    const { data: payments } = await supabaseAdmin
+    // A failed read must stop here: read as "nothing paid", it would re-bill the whole contract.
+    const { data: payments, error: payError } = await supabaseAdmin
       .from('re_payments')
-      .select('amount, reallocated_from_payment_id')
+      .select('schedule_id, amount, reallocated_from_payment_id')
       .in('schedule_id', scheduleIds)
       .is('voided_at', null);
+    if (payError) throw payError;
+    for (const p of payments || []) paidByRow.set(p.schedule_id, (paidByRow.get(p.schedule_id) || 0) + toKobo(p.amount));
     paidKobo = (payments || [])
       .filter((p) => !p.reallocated_from_payment_id)
       .reduce((sum, p) => sum + toKobo(p.amount), 0);
@@ -122,7 +151,8 @@ async function assess(orgId, reservationId) {
   // or a second restructure would forget the first one's payments.
   const alreadyCarriedKobo = toKobo(current.carried_amount_paid);
   const totalPaidKobo = alreadyCarriedKobo + paidKobo;
-  const remainingKobo = Math.max(0, contractKobo - totalPaidKobo);
+  const waived = Math.min(waivedKobo([current], paidByRow), Math.max(0, contractKobo - totalPaidKobo));
+  const remainingKobo = Math.max(0, contractKobo - totalPaidKobo - waived);
 
   return {
     reservation,
@@ -131,6 +161,7 @@ async function assess(orgId, reservationId) {
     paid_on_this_plan: toNaira(paidKobo),
     total_paid: toNaira(totalPaidKobo),
     contract_value: toNaira(contractKobo),
+    waived: toNaira(waived),
     remaining: toNaira(remainingKobo),
     unpaid_rows: schedule.filter((r) => r.status !== 'paid').length,
     paid_rows: schedule.filter((r) => r.status === 'paid').length,
@@ -167,7 +198,7 @@ async function restructure(req, reservationId, {
   }
   if (state.remaining <= 0) {
     throw Object.assign(
-      new Error('This plan is fully paid — there is nothing left to reschedule.'),
+      new Error('This plan is fully paid or waived — there is nothing left to reschedule.'),
       { statusCode: 409 }
     );
   }
@@ -239,12 +270,17 @@ async function restructure(req, reservationId, {
   // to ~12 hours) quietly re-marks it — a real, if temporary, data regression
   // on the one path (a failed restructure) that is supposed to leave nothing
   // changed at all.
-  const { data: toWaive } = await supabaseAdmin
+  const { data: toWaive, error: toWaiveError } = await supabaseAdmin
     .from('re_installment_schedule')
     .select('id, status')
     .eq('plan_id', old.id)
     .eq('organization_id', orgId)
     .in('status', ['pending', 'overdue']);
+  if (toWaiveError) {
+    await supabaseAdmin.from('re_installment_plans')
+      .update({ status: 'active', restructured_at: null, restructure_reason: null }).eq('id', old.id);
+    throw toWaiveError;
+  }
 
   if (toWaive?.length) {
     const { error: waiveError } = await supabaseAdmin
@@ -337,6 +373,7 @@ async function restructure(req, reservationId, {
       new_plan_id: created.plan.id,
       contract_value: state.contract_value,
       already_paid: state.total_paid,
+      waived_amount: state.waived,
       rescheduled: state.remaining,
       waived_rows: toWaive?.length || 0,
       previous_terms: {
@@ -416,7 +453,7 @@ async function restructure(req, reservationId, {
 }
 
 module.exports = {
-  assess, preview, restructure, contractValue,
+  assess, preview, restructure, contractValue, carriedWaivedKobo, waivedKobo,
   // Exported for logic.test.js — pure, no database, directly unit-testable.
   computeRestructureRecommendation,
 };

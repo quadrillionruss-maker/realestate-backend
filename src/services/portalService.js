@@ -32,12 +32,13 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 // comment: "Anything reporting contract value reads original_total_amount ??
 // total_amount ... so nothing has to know whether a plan has ever been
 // restructured."
-const { contractValue } = require('./restructureService');
+const { contractValue, waivedKobo } = require('./restructureService');
 const { getMilestonesForProjects, currentMilestoneSummary } = require('./constructionService');
 const { isEligible: isFinancingEligible } = require('./financingService');
 const { portalNoticeFor } = require('./projectHealthService');
 const { createSignedUrl } = require('./documentStorage');
 const { toKobo, toNaira } = require('../utils/money');
+const { resolvePortalBrand } = require('./brandingService');
 const { auditSystem } = require('./auditService');
 const { PRIVACY_NOTICE_VERSION, PRIVACY_NOTICE_PATH, consentIsCurrent } = require('./ndprPolicy');
 // Due dates reach the buyer through the same wording the overdue sweep, the
@@ -45,7 +46,8 @@ const { PRIVACY_NOTICE_VERSION, PRIVACY_NOTICE_PATH, consentIsCurrent } = requir
 // date and is then held to a cutoff they were never told. The browser cannot
 // compute it (the cutoff hour is server config), so every due date this
 // service returns carries its `due_label`, and portal.js prints that.
-const { describeDue } = require('./overdueService');
+const { describeDue, isOpenPastDue, overdueThroughDate } = require('./overdueService');
+const { isOutright, outrightStatus, buyerFacingOutright } = require('./saleKind');
 
 const PORTAL_AUDIENCE = 're-portal';
 
@@ -175,7 +177,7 @@ async function loadPortalAccount(customer) {
           re_projects(id, name, location)
         ),
         re_installment_plans(
-          id, total_amount, original_total_amount, status, number_of_installments, frequency, start_date,
+          id, total_amount, original_total_amount, carried_amount_paid, status, number_of_installments, frequency, start_date,
           re_installment_schedule(id, installment_number, due_date, amount_due, status, paid_at)
         )`)
       .eq('customer_id', customer.id)
@@ -189,6 +191,13 @@ async function loadPortalAccount(customer) {
       .maybeSingle(),
   ]);
   if (resErr) throw resErr;
+
+  // A brand that cannot be read must not take the buyer's account down with it: the page
+  // falls back to the neutral header and the default footer, and the failure is logged.
+  const brand = await resolvePortalBrand(customer.organization_id).catch((err) => {
+    console.warn('[portal] could not resolve the brand:', err.message);
+    return { name: null, logo_url: null, theme: null, show_powered_by: true };
+  });
 
   const reservationIds = (reservations || []).map((r) => r.id);
 
@@ -291,6 +300,11 @@ async function loadPortalAccount(customer) {
   let nextOverdue = null;
   let tenancy = null;
 
+  // What each installment has had, for what is still owed on it (moved credit included).
+  const paidByRow = new Map();
+  for (const p of payments || []) paidByRow.set(p.schedule_id, (paidByRow.get(p.schedule_id) || 0) + toKobo(p.amount || 0));
+  const throughDate = overdueThroughDate();
+
   for (const reservation of reservations || []) {
     // Shown prominently, not buried in the reservation list — a tenant opens
     // this page to answer exactly one question ("how long have I got left?"),
@@ -322,15 +336,23 @@ async function loadPortalAccount(customer) {
         totalContractedKobo += toKobo(contractValue(plan));
       }
       for (const row of plan.re_installment_schedule || []) {
-        if (row.status === 'overdue') {
-          overdueKobo += toKobo(row.amount_due || 0);
+        // An outright sale is one amount to pay by a date, never an installment that can be
+        // overdue or the "next payment" (saleKind.js): the buyer reads it from reservation.outright.
+        if (isOutright(reservation)) continue;
+        // The one overdue definition (overdueService): past its cutoff whether or not the sweep
+        // has run, on the live plan, net of part-payments.
+        if (plan.status === 'superseded') continue;
+        const owedKobo = Math.max(0, toKobo(row.amount_due || 0) - (paidByRow.get(row.id) || 0));
+        if (row.status === 'pending' && isOpenPastDue(row, throughDate) && owedKobo > 0) row.status = 'overdue';
+        if (row.status === 'overdue' && owedKobo > 0) {
+          overdueKobo += owedKobo;
           overdueCount += 1;
           if (!nextOverdue || row.due_date < nextOverdue.due_date) {
             nextOverdue = {
               schedule_id: row.id,
               due_date: row.due_date,
               due_label: row.due_label,
-              amount_due: Number(row.amount_due || 0),
+              amount_due: toNaira(owedKobo),
               installment_number: row.installment_number,
               unit_number: reservation.re_units?.unit_number || null,
               project_name: reservation.re_units?.re_projects?.name || null,
@@ -338,12 +360,12 @@ async function loadPortalAccount(customer) {
             };
           }
         }
-        if (row.status === 'pending' && (!nextDue || row.due_date < nextDue.due_date)) {
+        if (row.status === 'pending' && owedKobo > 0 && (!nextDue || row.due_date < nextDue.due_date)) {
           nextDue = {
             schedule_id: row.id,
             due_date: row.due_date,
             due_label: row.due_label,
-            amount_due: Number(row.amount_due || 0),
+            amount_due: toNaira(owedKobo),
             installment_number: row.installment_number,
             unit_number: reservation.re_units?.unit_number || null,
             project_name: reservation.re_units?.re_projects?.name || null,
@@ -369,7 +391,21 @@ async function loadPortalAccount(customer) {
   const totalContracted = toNaira(totalContractedKobo);
   const totalPaid = toNaira(totalPaidKobo);
   const overdueAmount = toNaira(overdueKobo);
-  const balance = toNaira(Math.max(0, totalContractedKobo - totalPaidKobo));
+  // Waived money is not owed (restructureService.waivedKobo).
+  const totalWaivedKobo = (reservations || []).reduce((sum, r) => sum + waivedKobo(asArray(r.re_installment_plans), paidByRow), 0);
+  const balance = toNaira(Math.max(0, totalContractedKobo - totalPaidKobo - totalWaivedKobo));
+
+  // What a restructure set aside is not "waived" to the buyer: the new plan bills it. An
+  // untouched old row is left out, a part-paid one reads "rescheduled", and the old plan's
+  // rows say they are from the earlier plan. Done after the sums, which read every row.
+  for (const reservation of reservations || []) {
+    for (const plan of asArray(reservation.re_installment_plans)) {
+      if (plan.status !== 'superseded' || !plan.re_installment_schedule) continue;
+      plan.re_installment_schedule = plan.re_installment_schedule
+        .filter((row) => row.status !== 'waived' || (paidByRow.get(row.id) || 0) > 0)
+        .map((row) => ({ ...row, earlier_plan: true, status: row.status === 'waived' ? 'rescheduled' : row.status }));
+    }
+  }
 
   await supabaseAdmin
     .from('re_customers')
@@ -423,6 +459,27 @@ async function loadPortalAccount(customer) {
         snagging_items: snagRows.filter((s) => s.checklist_id === checklist.id),
       });
     }
+  }
+
+  // The buyer's view of an outright sale: "Amount to pay" and "Pay by <date>", or "Paid". Never
+  // "Next payment", never "Overdue", and never the staff-only status — a buyer past the date still
+  // reads "Pay by <date>"; what follows it is the developer's decision.
+  const paidKoboBySchedule = new Map();
+  for (const p of payments || []) paidKoboBySchedule.set(p.schedule_id, (paidKoboBySchedule.get(p.schedule_id) || 0) + toKobo(p.amount || 0));
+  for (const reservation of reservations || []) {
+    if (!isOutright(reservation)) continue;
+    const plan = asArray(reservation.re_installment_plans).find((p) => p.status === 'active');
+    const row = (plan?.re_installment_schedule || []).find((r) => r.status !== 'waived');
+    // The schedule rows are shown to the buyer too: an outright row is never 'overdue' there.
+    for (const p of asArray(reservation.re_installment_plans)) {
+      for (const r of p.re_installment_schedule || []) if (r.status === 'overdue') r.status = 'pending';
+    }
+    reservation.outright = row
+      ? buyerFacingOutright(outrightStatus({
+        amountDue: row.amount_due, paid: toNaira(paidKoboBySchedule.get(row.id) || 0), payBy: row.due_date,
+        cancelled: reservation.status === 'cancelled',
+      }))
+      : null;
   }
 
   for (const reservation of reservations || []) {
@@ -495,14 +552,19 @@ async function loadPortalAccount(customer) {
       referral_code: customer.referral_code,
       referral_credit_balance: round2(customer.referral_credit_balance || 0),
     },
+    // The developer's own brand (name, logo, accent, footer) — always that of this buyer's
+    // workspace, resolved from the customer row the token named. The portal draws all of its
+    // chrome from this and nothing else.
+    brand,
     developer: {
-      company_name: settings?.company_name || null,
+      company_name: brand.name || settings?.company_name || null,
       phone: settings?.phone || null,
       website: settings?.website || null,
       email: settings?.reply_to_email || null,
     },
     summary: {
       total_contracted: totalContracted,
+      total_waived: toNaira(totalWaivedKobo),
       total_paid: totalPaid,
       balance,
       overdue_amount: overdueAmount,

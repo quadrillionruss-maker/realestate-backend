@@ -2,6 +2,7 @@ const express = require('express');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission, isOwnRecordsOnly, salesRepIdsFor } = require('../middleware/rbac');
 const { audit } = require('../services/auditService');
+const { isActiveMember } = require('../services/inviteService');
 const paymentStress = require('../services/paymentStressService');
 const router = express.Router();
 
@@ -74,6 +75,12 @@ router.post('/', requirePermission('tasks.write'), async (req, res, next) => {
   try {
     const { title, notes, due_date, assigned_to, related_reservation_id } = req.body || {};
     if (!title) return res.status(400).json({ error: 'title is required' });
+
+    // Audit C1-L8: a task can only be given to somebody in THIS workspace. Any user id used to
+    // be accepted, so a task (its title and notes) could be handed to another workspace's owner.
+    if (assigned_to && !(await isActiveMember(req.orgId, assigned_to))) {
+      return res.status(400).json({ error: 'That person is not a member of this workspace.' });
+    }
 
     if (related_reservation_id) {
       const { data: reservation } = await supabaseAdmin

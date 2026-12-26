@@ -7,7 +7,7 @@
 // The service modules construct a Supabase client at require time, so dummy
 // credentials are set below. Nothing here ever issues a query.
 
-process.env.SUPABASE_URL = process.env.SUPABASE_URL || 'http://localhost:54321';
+require('./support/testEnv').apply(); // a production SUPABASE_URL stops the run; anything else is forced local (item 8)
 process.env.SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || 'test-service-role-key';
 // authService and portalService sign tokens at call time, so a secret has to
 // exist. It never leaves this process.
@@ -200,12 +200,15 @@ test('branding is done only with a company name AND a logo — a name from sign-
     paymentCount: 0, briefCount: 0, memberOrInviteCount: 1,
   };
   const branding = (extra) => buildChecklist({ ...base, ...extra }).steps.find((s) => s.key === 'branding_configured').done;
+  const own = (name) => `${new URL(require('../config/env').supabase.url).origin}/storage/v1/object/public/${require('../config/env').storage.publicAssetsBucket}/org-1/${name}`;
   assert.strictEqual(branding({ settings: null }), false, 'no settings row');
   assert.strictEqual(branding({ settings: { company_name: 'Adron Homes', logo_url: null } }), false, 'name only — the new-workspace case');
-  assert.strictEqual(branding({ settings: { company_name: '   ', logo_url: 'https://x/logo.png' } }), false, 'logo but blank name');
-  assert.strictEqual(branding({ settings: { company_name: 'Adron Homes', logo_url: 'https://x/logo.png' } }), true, 'name + logo');
-  assert.strictEqual(branding({ settings: { company_name: 'Adron Homes', logo_url: null }, teamLogoUrl: 'https://x/team.png' }), true,
+  assert.strictEqual(branding({ settings: { company_name: '   ', logo_url: own('logo.png') } }), false, 'logo but blank name');
+  assert.strictEqual(branding({ settings: { company_name: 'Adron Homes', logo_url: own('logo.png') } }), true, 'name + logo');
+  assert.strictEqual(branding({ settings: { company_name: 'Adron Homes', logo_url: null }, teamLogoUrl: own('team.png') }), true,
     'name + a team logo uploaded through Settings (stored on teams.logo_url)');
+  assert.strictEqual(branding({ settings: { company_name: 'Adron Homes', logo_url: 'https://x/logo.png' } }), false,
+    'C2-L9: a logo on another host is never shown, so it does not count');
 });
 
 section('CSV import wizard — server-side row validation (MW-1)');
@@ -373,98 +376,7 @@ async function atClock(instant, body) {
   try { return await body(); } finally { global.Date = Outer; }
 }
 
-// ── Soft delete / restore — unit conflicts (RESTORE-BUYER, F-014) ────────
-// softDelete.js is multi-step, multi-table logic, so the fixed-result
-// fakeQuery above cannot exercise it. This is a tiny in-memory table store
-// whose query builder actually evaluates the filters softDelete.js uses
-// (eq/neq/is/not-is/in/limit, update, insert), installed on supabaseRaw.from
-// for the duration of one test. Any table not seeded is simply empty.
-//
-// `uniques` (optional) mirrors a partial unique index: { table: [[col, …]] },
-// enforced among live rows (deleted_at null) whose key columns are all
-// non-null — the shape of every unique index this schema uses. A violation
-// returns the same { code: '23505', message, details } PostgREST does.
-function fakeSupabaseStore(tables, uniques = {}) {
-  const rowsOf = (table) => (tables[table] = tables[table] || []);
-  // A dotted column ('re_reservations.sales_rep_id') is PostgREST's filter on
-  // an embedded resource; here it follows the same path into the seeded row.
-  const val = (row, col) => {
-    const v = col.includes('.') ? col.split('.').reduce((o, k) => (o == null ? undefined : o[k]), row) : row[col];
-    return v === undefined ? null : v;
-  };
-  let nextId = 1;
-  return function from(table) {
-    const filters = [];
-    let patch = null;
-    let insertRows = null;
-    let limitN = null;
-    let rangeN = null;
-    let orderBy = null;
-    const run = () => {
-      if (insertRows) {
-        const created = insertRows.map((r) => ({ id: r.id || `fake-${table}-${nextId++}`, deleted_at: null, ...r }));
-        for (const row of created) {
-          for (const cols of uniques[table] || []) {
-            if (cols.some((c) => val(row, c) === null)) continue;
-            const clash = rowsOf(table).find((other) => val(other, 'deleted_at') === null
-              && cols.every((c) => val(other, c) === val(row, c)));
-            if (clash) {
-              return {
-                data: null,
-                error: {
-                  code: '23505',
-                  message: `duplicate key value violates unique constraint "uniq_${table}_${cols.join('_')}"`,
-                  details: `Key (${cols.join(', ')})=(${cols.map((c) => row[c]).join(', ')}) already exists.`,
-                  hint: null,
-                },
-              };
-            }
-          }
-        }
-        rowsOf(table).push(...created);
-        return { data: created.map((r) => ({ ...r })), error: null };
-      }
-      let rows = rowsOf(table).filter((row) => filters.every((f) => f(row)));
-      if (patch) rows.forEach((row) => Object.assign(row, patch));
-      // Only when a test asked for an order: most callers never do, and the
-      // seeded array order is what their assertions were written against.
-      if (orderBy) {
-        const [col, asc] = orderBy;
-        rows = rows.slice().sort((a, b) => (val(a, col) < val(b, col) ? -1 : val(a, col) > val(b, col) ? 1 : 0) * (asc ? 1 : -1));
-      }
-      if (rangeN) rows = rows.slice(rangeN[0], rangeN[1] + 1);
-      if (limitN != null) rows = rows.slice(0, limitN);
-      return { data: rows.map((row) => ({ ...row })), error: null };
-    };
-    const b = {
-      select: () => b,
-      update: (p) => { patch = p; return b; },
-      insert: (r) => { insertRows = Array.isArray(r) ? r : [r]; return b; },
-      eq: (c, v) => { filters.push((row) => val(row, c) === v); return b; },
-      neq: (c, v) => { filters.push((row) => val(row, c) !== v); return b; },
-      is: (c, v) => { filters.push((row) => val(row, c) === v); return b; },
-      not: (c, op, v) => { filters.push((row) => val(row, c) !== v); return b; },
-      in: (c, vs) => { filters.push((row) => vs.includes(val(row, c))); return b; },
-      gte: (c, v) => { filters.push((row) => val(row, c) !== null && val(row, c) >= v); return b; },
-      lte: (c, v) => { filters.push((row) => val(row, c) !== null && val(row, c) <= v); return b; },
-      lt: (c, v) => { filters.push((row) => val(row, c) !== null && val(row, c) < v); return b; },
-      limit: (n) => { limitN = n; return b; },
-      range: (from, to) => { rangeN = [from, to]; return b; },
-      order: (col, opts) => { if (opts && opts.ascending === false) orderBy = [col, false]; return b; },
-      maybeSingle: async () => { const r = run(); return r.error ? r : { data: r.data[0] || null, error: null }; },
-      single: async () => { const r = run(); return r.error ? r : { data: r.data[0] || null, error: null }; },
-      then: (resolve, reject) => Promise.resolve().then(run).then(resolve, reject),
-    };
-    return b;
-  };
-}
-
-async function withFakeStore(tables, fn, uniques) {
-  const { supabaseRaw } = require('../middleware/orgContext');
-  const original = supabaseRaw.from;
-  supabaseRaw.from = fakeSupabaseStore(tables, uniques);
-  try { return await fn(); } finally { supabaseRaw.from = original; }
-}
+const { fakeSupabaseStore, withFakeStore } = require('./support/fakeStore'); // the in-memory Supabase (shared with amounts.test.js)
 
 
 async function runEscrowTests() {
@@ -537,9 +449,10 @@ async function runEscrowTests() {
 
   test('amounts must be positive naira with at most two decimals', () => {
     assert.strictEqual(escrow.parseAmount('1500000.25'), 1500000.25);
-    assert.throws(() => escrow.parseAmount(0), /positive/);
-    assert.throws(() => escrow.parseAmount(-5), /positive/);
-    assert.throws(() => escrow.parseAmount('1.234'), /two decimal/);
+    assert.throws(() => escrow.parseAmount(0), /greater than zero/);
+    assert.throws(() => escrow.parseAmount(-5), /plain number/);
+    assert.throws(() => escrow.parseAmount('1.234'), /2 decimal places/);
+    assert.throws(() => escrow.parseAmount('5e26'), /plain number/);
   });
 
   test('soft-delete wiring: reservation → holding → releases and documents; all three live-filtered', () => {
@@ -1026,13 +939,21 @@ async function runPaymentEdgeCaseTests() {
     });
   });
 
-  await testAsync('the 5e+27 amount seen in BROWSER-TEST-1 is refused', async () => {
+  await testAsync('the 5e+27 amount seen in BROWSER-TEST-1 is refused at the route, before the database function', async () => {
     const db = balanceDb();
+    const rpcCalls = [];
     await withPaymentsApp(db, {}, async (post) => {
-      const r = await post('/payments/b-1/record', { amount: 5e27, method: 'bank_transfer' });
-      assert.strictEqual(r.status, 400);
-      assert.match(r.body.error, /^Amount exceeds outstanding balance of ₦750,000\.00$/);
-    });
+      // as a JSON number (what 5e27 is) and as the text a type="number" field hands over
+      for (const amount of [5e27, '5e27', '5e26', '5E+26']) {
+        const r = await post('/payments/b-1/record', { amount, method: 'bank_transfer' });
+        assert.strictEqual(r.status, 400, JSON.stringify(amount));
+        assert.strictEqual(r.body.code, 'INVALID_AMOUNT');
+        assert.match(r.body.error, /^Amount must be a plain number of naira/);
+        assert.match(r.body.error, /Enter an amount like 250000 or 250000\.50\.$/);
+      }
+      assert.strictEqual(rpcCalls.length, 0, 're_record_manual_payment was never called (its bigint cast is not reachable)');
+      assert.strictEqual(db.re_payments.length, 2, 'nothing written');
+    }, { rpcCalls });
   });
 
   await testAsync('exactly the balance is accepted — overpaying one installment up to the reservation total still works', async () => {
@@ -1052,7 +973,8 @@ async function runPaymentEdgeCaseTests() {
       for (const amount of [0, -5, 'abc', '']) {
         const r = await post('/payments/b-2/record', { amount, method: 'bank_transfer' });
         assert.strictEqual(r.status, 400, `amount ${JSON.stringify(amount)} → ${r.status}`);
-        assert.strictEqual(r.body.error, 'Amount must be greater than zero.');
+        assert.strictEqual(r.body.code, 'INVALID_AMOUNT');
+        assert.match(r.body.error, amount === 0 ? /^Amount must be greater than zero\./ : amount === '' ? /^Amount is required\./ : /^Amount must be a plain number of naira/);
       }
       assert.strictEqual(db.re_payments.length, 2);
     });
@@ -1137,7 +1059,8 @@ function fakePaymentRpc(db, uniques, mode, calls) {
     if (kobo(args.p_amount) > balance) {
       return { data: null, error: { code: 'P0001', message: 'BALANCE_EXCEEDED', details: String(balance) } };
     }
-    const excess = paidOn(sched.id) + kobo(args.p_amount) - kobo(sched.amount_due);
+    // The SQL's formula (migrations/126, 128): only what this payment adds above what is due.
+    const excess = Math.max(0, kobo(args.p_amount) - Math.max(0, kobo(sched.amount_due) - paidOn(sched.id)));
     const blank = (v) => (v == null || String(v).trim() === '' ? null : String(v).trim());
     return fakeSupabaseStore(db, uniques)('re_payments').insert({
       organization_id: args.p_org_id, schedule_id: args.p_schedule_id, amount: args.p_amount,
@@ -1484,27 +1407,32 @@ async function runPaystackWebhookOrgTests() {
   section('Webhook signature verification — return shape + cross-workspace org check (paystackService.js)');
 
   await testAsync('verifyWebhookSignature returns WHICH workspace key matched, not a bare boolean', async () => {
-    const orgAKey = 'sk_test_orgA_1234567890';
+    // Audit C1-L6: the installment named in the body leads to ONE workspace, and
+    // only that workspace's key is read (prepilotE.logic.js covers the rest).
     const orgBKey = 'sk_test_orgB_abcdefghij';
-    const orgSettingsRows = [
-      { organization_id: 'org-a', paystack_secret_key_encrypted: encrypt(orgAKey) },
-      { organization_id: 'org-b', paystack_secret_key_encrypted: encrypt(orgBKey) },
-    ];
-    const rawBody = Buffer.from(JSON.stringify({ event: 'charge.success', data: { reference: 'REINST-x' } }));
+    const scheduleId = '44444444-4444-4444-8444-444444444444';
+    const rawBody = Buffer.from(JSON.stringify({ event: 'charge.success', data: { reference: `REINST-${scheduleId}-1750000000000` } }));
     const signedByOrgB = crypto.createHmac('sha512', orgBKey).update(rawBody).digest('hex');
+    const { supabaseRaw } = require('../middleware/orgContext');
+    const rawFrom = supabaseRaw.from;
+    supabaseRaw.from = (table) => {
+      if (table === 're_installment_schedule') return fakeQuery({ data: { organization_id: 'org-b' }, error: null });
+      throw new Error(`unexpected raw table in test stub: ${table}`);
+    };
+    try {
+      await withFakePaystackTables(
+        { re_org_settings: () => fakeQuery({ data: { paystack_secret_key_encrypted: encrypt(orgBKey) }, error: null }) },
+        async () => {
+          const matched = await verifyWebhookSignature(rawBody, signedByOrgB);
+          assert.strictEqual(matched.verified, true);
+          assert.strictEqual(matched.matchedOrgId, 'org-b', 'must identify org-b specifically, not just "some key matched"');
 
-    await withFakePaystackTables(
-      { re_org_settings: () => fakeQuery({ data: orgSettingsRows }) },
-      async () => {
-        const matched = await verifyWebhookSignature(rawBody, signedByOrgB);
-        assert.strictEqual(matched.verified, true);
-        assert.strictEqual(matched.matchedOrgId, 'org-b', 'must identify org-b specifically, not just "some key matched"');
-
-        const noMatch = await verifyWebhookSignature(rawBody, 'not-a-real-signature');
-        assert.strictEqual(noMatch.verified, false);
-        assert.strictEqual(noMatch.matchedOrgId, null);
-      },
-    );
+          const noMatch = await verifyWebhookSignature(rawBody, 'not-a-real-signature');
+          assert.strictEqual(noMatch.verified, false);
+          assert.strictEqual(noMatch.matchedOrgId, null);
+        },
+      );
+    } finally { supabaseRaw.from = rawFrom; }
   });
 
   await testAsync('handleRealEstateCharge refuses an event whose matched workspace key does not own the referenced schedule', async () => {
@@ -2396,12 +2324,15 @@ test('a workspace footer_html override replaces the default disclaimer/contact l
   assert.ok(!html.includes('computer-generated receipt'), 'the default disclaimer is fully replaced too, not appended alongside the override');
 });
 
-test('show_logo: false hides the logo even when the branding has a valid https logo', () => {
-  const withLogo = { company_name: 'Adron Homes', logo_url: 'https://cdn.example.com/logo.png' };
+test('show_logo: false hides the logo even when the branding has a valid logo in our own bucket', () => {
+  const ownLogo = `${new URL(require('../config/env').supabase.url).origin}/storage/v1/object/public/public-assets/team-1/logo.png`;
+  const withLogo = { company_name: 'Adron Homes', logo_url: ownLogo };
   const shown = buildReceiptHtml(receiptContext, withLogo, 'RCPT-1', { show_logo: true });
   const hidden = buildReceiptHtml(receiptContext, withLogo, 'RCPT-1', { show_logo: false });
-  assert.ok(shown.includes('cdn.example.com/logo.png'));
-  assert.ok(!hidden.includes('cdn.example.com/logo.png'));
+  assert.ok(shown.includes('public-assets/team-1/logo.png'));
+  assert.ok(!hidden.includes('public-assets/team-1/logo.png'));
+  const offsite = buildReceiptHtml(receiptContext, { company_name: 'Adron Homes', logo_url: 'https://cdn.example.com/logo.png' }, 'RCPT-1', { show_logo: true });
+  assert.ok(!offsite.includes('cdn.example.com'), 'C2-L9: a logo on another host is never put on a receipt');
 });
 
 test('show_developer_address: false drops the contact line but keeps the disclaimer sentence', () => {
@@ -5410,10 +5341,10 @@ test('buildCustomReportColumns: an empty or all-invalid fields param yields zero
   assert.strictEqual(reportsRouter.buildCustomReportColumns('made_up,also_fake').length, 0);
 });
 
-test('CUSTOM_REPORT_FIELDS names exactly the sixteen fields the spec lists, no more, no fewer (Payment stress replaced Credit score)', () => {
+test('CUSTOM_REPORT_FIELDS names exactly the seventeen fields the spec lists, no more, no fewer (Payment stress replaced Credit score; Outright status added with the outright-sales batch)', () => {
   const expected = [
     'buyer_name', 'email', 'phone', 'unit_number', 'project_name', 'total_contracted',
-    'total_paid', 'balance', 'overdue_amount', 'payment_stress', 'sales_rep_name',
+    'total_paid', 'balance', 'overdue_amount', 'payment_status', 'payment_stress', 'sales_rep_name',
     'reservation_date', 'last_payment_date', 'next_due_date', 'escalation_stage', 'referral_code',
   ];
   assert.deepStrictEqual(Object.keys(reportsRouter.CUSTOM_REPORT_FIELDS).sort(), expected.sort());
@@ -6290,6 +6221,49 @@ async function runRevenueForecastTests() {
     } finally { supabaseRaw.from = original; }
   });
 
+  await testAsync('snapshot single flight: concurrent first views of the day in one process insert ONCE (no refused insert for Postgres to log)', async () => {
+    const original = supabaseRaw.from;
+    let inserts = 0; let exists = 0;
+    supabaseRaw.from = () => ({
+      select: () => ({ is: () => ({ eq: () => ({ eq: () => ({ limit: async () => { exists += 1; await new Promise((r) => setTimeout(r, 15)); return { data: [], error: null }; } }) }) }) }),
+      insert: async () => { inserts += 1; await new Promise((r) => setTimeout(r, 15)); return { error: null }; },
+    });
+    try {
+      const model = build(makeBook());
+      const [a, b, c] = await Promise.all([fc.takeSnapshotsIfDue('org-1', model), fc.takeSnapshotsIfDue('org-1', model), fc.takeSnapshotsIfDue('org-1', model)]);
+      assert.strictEqual(inserts, 1, 'three simultaneous views, one insert');
+      assert.strictEqual(exists, 1);
+      assert.ok(a.taken === true && b === a && c === a, 'they share one answer');
+      const [x, y] = await Promise.all([fc.takeSnapshotsIfDue('org-1', model), fc.takeSnapshotsIfDue('org-2', model)]);
+      assert.ok(x.taken && y.taken); assert.strictEqual(inserts, 3, 'a different workspace is its own attempt; a later view is a new look (the database says "taken" then)');
+    } finally { supabaseRaw.from = original; }
+  });
+
+  await testAsync('snapshot single flight: a failed attempt is not remembered — the next view tries again', async () => {
+    const original = supabaseRaw.from;
+    let n = 0;
+    supabaseRaw.from = () => ({
+      select: () => ({ is: () => ({ eq: () => ({ eq: () => ({ limit: async () => ({ data: [], error: null }) }) }) }) }),
+      insert: async () => { n += 1; return n === 1 ? { error: { code: '42501', message: 'permission denied' } } : { error: null }; },
+    });
+    try {
+      const model = build(makeBook());
+      await assert.rejects(fc.takeSnapshotsIfDue('org-1', model), (e) => e.code === '42501');
+      assert.strictEqual((await fc.takeSnapshotsIfDue('org-1', model)).taken, true);
+    } finally { supabaseRaw.from = original; }
+  });
+
+  await testAsync('snapshot insert refused by the project/workspace foreign key (deleted a moment ago): "workspace_gone", not an error', async () => {
+    const original = supabaseRaw.from;
+    supabaseRaw.from = () => ({
+      select: () => ({ is: () => ({ eq: () => ({ eq: () => ({ limit: async () => ({ data: [], error: null }) }) }) }) }),
+      insert: async () => ({ error: { code: '23503', message: 'insert or update on table "re_forecast_snapshots" violates foreign key constraint "re_forecast_snapshots_project_id_fkey"' } }),
+    });
+    try {
+      assert.deepStrictEqual(await fc.takeSnapshotsIfDue('org-1', build(makeBook())), { taken: false, reason: 'workspace_gone' });
+    } finally { supabaseRaw.from = original; }
+  });
+
   test('snapshots are soft-deletable and leave and return with their project', () => {
     assert.ok(SOFT_DELETABLE.has('re_forecast_snapshots'), 'reads are filtered live');
     assert.ok(CHILDREN.re_projects.some(([t, col]) => t === 're_forecast_snapshots' && col === 'project_id'));
@@ -6663,49 +6637,26 @@ async function runRevenueForecastTests() {
   });
 
   await testAsync('GET /dashboard: the Overdue tile equals the forecast overdue exposure, to the kobo, on the same book', async () => {
-    const savedFrom = supabaseAdmin.from;
-    const seenPaymentQueries = [];
-    supabaseAdmin.from = (table) => {
-      const q = { table, select: '', ins: {}, nots: [], range: null };
-      const chain = {
-        select(cols) { q.select = cols; return chain; },
-        in(col, vals) { q.ins[col] = vals; return chain; },
-        is(col, v) { q.nots.push([col, v]); return chain; },
-        range(a, b) { q.range = [a, b]; return chain; },
-        maybeSingle() { return Promise.resolve({ data: null, error: null }); },
-        then(resolve, reject) { return Promise.resolve(settle()).then(resolve, reject); },
-      };
-      for (const m of ['eq', 'gte', 'lte', 'order', 'limit', 'or', 'neq']) chain[m] = () => chain;
-      function settle() {
-        if (table === 're_installment_schedule') return { data: rowsForDashboard.filter((r) => (q.ins.status || ['pending', 'overdue']).includes(r.status)), error: null };
-        if (table === 're_payments' && q.select.startsWith('id, schedule_id')) {
-          seenPaymentQueries.push(q);
-          const voidedFiltered = q.nots.some(([c, v]) => c === 'voided_at' && v === null);
-          let rows = PAYMENTS.filter((p) => (q.ins.schedule_id || []).includes(p.schedule_id) && (!voidedFiltered || !p.voided_at));
-          if (q.range) rows = rows.slice(q.range[0], q.range[1] + 1);
-          return { data: rows, error: null };
-        }
-        return { data: [], error: null };
-      }
-      return chain;
+    const seed = {
+      re_reservations: ROWS.map((r) => ({
+        id: `r-${r.id}`, organization_id: 'org-1', status: r.resv, customer_id: `c-${r.id}`, property_type: 'off_plan',
+        re_installment_plans: [{ id: `pl-${r.id}`, status: r.plan, total_amount: r.amount,
+          re_installment_schedule: [{ id: r.id, due_date: r.due, amount_due: r.amount, status: r.status }] }],
+      })),
+      re_payments: PAYMENTS.map((p) => ({ ...p, organization_id: 'org-1', paid_at: '2026-12-01T00:00:00Z' })),
     };
-    try {
+    const body = await withFakeStore(seed, async () => {
       const app = express();
       app.use((req, _res, next) => { req.orgId = 'org-1'; req.userId = 'u-1'; req.orgRole = 'collections'; req.orgBranchPermissions = null; next(); });
       app.use('/', dashboardRouter);
       app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
       const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
-      let body;
-      try { body = await (await fetch(`http://127.0.0.1:${server.address().port}/`)).json(); } finally { server.close(); }
-
-      assert.strictEqual(Math.round(body.overdue.amount * 100), EXPECTED_KOBO, JSON.stringify(body.overdue));
-      assert.strictEqual(body.overdue.count, 3);
-      const forecast = fc.assembleRevenueForecast(fc.buildRevenueModel(forecastBook, { now: clock }), { horizon: 3 });
-      assert.strictEqual(Math.round(body.overdue.amount * 100), Math.round(forecast.overdue.total * 100), 'tile and forecast agree');
-      assert.ok(seenPaymentQueries.length > 0 && seenPaymentQueries.every((q) => q.nots.some(([c, v]) => c === 'voided_at' && v === null)),
-        'payments are read with voided rows excluded at the source');
-      assert.ok(seenPaymentQueries.every((q) => !(q.ins.schedule_id || []).includes('C')), 'only past-due installments have their payments fetched');
-    } finally { supabaseAdmin.from = savedFrom; }
+      try { return await (await fetch(`http://127.0.0.1:${server.address().port}/`)).json(); } finally { server.close(); }
+    });
+    assert.strictEqual(Math.round(body.overdue.amount * 100), EXPECTED_KOBO, JSON.stringify(body));
+    assert.strictEqual(body.overdue.count, 3, 'the voided payment on D does not reduce it');
+    const forecast = fc.assembleRevenueForecast(fc.buildRevenueModel(forecastBook, { now: clock }), { horizon: 3 });
+    assert.strictEqual(Math.round(body.overdue.amount * 100), Math.round(forecast.overdue.total * 100), 'tile and forecast agree');
   });
 
   test('summarizeOverdueBy folds per group with the same arithmetic as summarizeOverdue', () => {
@@ -6736,6 +6687,10 @@ async function runRevenueForecastTests() {
       mk('A', shift(through, -30), 400000, 'c1', 'Buyer One'), // part-paid 120k -> owes 280k
       mk('D', shift(through, -10), 200000, 'c1', 'Buyer One'), // voided 50k must not reduce -> owes 200k
       mk('Z', shift(through, -5), 100000, 'c2', 'Buyer Two'),
+      // Past its cutoff but the sweep has not run: still overdue.
+      { ...mk('UNSWEPT', shift(through, -1), 70000, 'c3', 'Buyer Three'), status: 'pending' },
+      // Not yet due: never on the list.
+      { ...mk('FUTURE', shift(through, 30), 90000, 'c4', 'Buyer Four'), status: 'pending' },
     ];
     const paymentReads = [];
     supabaseAdmin.from = (table) => {
@@ -6777,7 +6732,8 @@ async function runRevenueForecastTests() {
       assert.strictEqual(one.overdue_amount, 480000, 'gross would have been 600000');
       assert.strictEqual(one.overdue_count, 2);
       assert.strictEqual(two.overdue_amount, 100000);
-      assert.deepStrictEqual(body.map((r) => r.customer.id), ['c1', 'c2'], 'still worst first');
+      assert.deepStrictEqual(body.map((r) => r.customer.id), ['c1', 'c2', 'c3'], 'still worst first; an unswept past-due row counts, a future one does not');
+      assert.strictEqual(body.find((r) => r.customer.id === 'c3').overdue_amount, 70000);
       assert.ok(!('rows' in one), 'the working rows never leak into the response');
       assert.ok(paymentReads.length && paymentReads.every((q) => q.nots.some(([c, v]) => c === 'voided_at' && v === null)), 'voided payments excluded at the source');
     } finally { supabaseAdmin.from = savedFrom; }
@@ -7421,7 +7377,7 @@ async function runPortalGapsTests() {
   await testAsync('every schedule row and the next-due card come back with describeDue() wording', async () => {
     const account = await withFakeTables(portalFixture([
       { id: 's1', installment_number: 1, due_date: '2026-05-01', amount_due: 1_000_000, status: 'overdue', paid_at: null },
-      { id: 's2', installment_number: 2, due_date: '2026-09-01', amount_due: 1_000_000, status: 'pending', paid_at: null },
+      { id: 's2', installment_number: 2, due_date: '2099-09-01', amount_due: 1_000_000, status: 'pending', paid_at: null },
       { id: 's3', installment_number: 3, due_date: '2026-10-01', amount_due: 1_000_000, status: 'paid', paid_at: '2026-10-01T10:00:00Z' },
     ]), () => portal.loadPortalAccount(customer));
     const rows = account.reservations[0].re_installment_plans[0].re_installment_schedule;
@@ -7429,7 +7385,34 @@ async function runPortalGapsTests() {
       assert.strictEqual(row.due_label, describeDue(row.due_date), `row ${row.installment_number}`);
       assert.ok(/by 6pm$/.test(row.due_label), row.due_label);
     }
-    assert.strictEqual(account.summary.next_due.due_label, describeDue('2026-09-01'));
+    assert.strictEqual(account.summary.next_due.due_label, describeDue('2099-09-01'));
+  });
+
+  await testAsync('portal overdue: past the cutoff counts whether or not the sweep ran, net of part-payments', async () => {
+    const fixture = portalFixture([
+      { id: 's1', installment_number: 1, due_date: '2026-05-01', amount_due: 1_000_000, status: 'overdue', paid_at: null },
+      { id: 's2', installment_number: 2, due_date: '2026-06-01', amount_due: 1_000_000, status: 'pending', paid_at: null },
+      { id: 's3', installment_number: 3, due_date: '2099-09-01', amount_due: 1_000_000, status: 'pending', paid_at: null },
+    ]);
+    fixture.re_payments = { data: [{ id: 'p1', schedule_id: 's1', amount: 400_000 }] };
+    const account = await withFakeTables(fixture, () => portal.loadPortalAccount(customer));
+    assert.deepStrictEqual([account.summary.overdue_amount, account.summary.overdue_count], [1_600_000, 2]);
+    assert.strictEqual(account.summary.next_due.amount_due, 1_000_000);
+  });
+
+  await testAsync('portal after a restructure: set-aside rows are not shown as waived, a part-paid one reads rescheduled, old rows are marked', async () => {
+    const fixture = portalFixture([]);
+    const row = (id, n, status, due = '2099-01-01') => ({ id, installment_number: n, due_date: due, amount_due: 100_000, status, paid_at: null });
+    fixture.re_reservations.data[0].re_installment_plans = [
+      { id: 'old', status: 'superseded', total_amount: 300_000, original_total_amount: null, re_installment_schedule: [row('o1', 1, 'paid'), row('o2', 2, 'waived'), row('o3', 3, 'waived')] },
+      { id: 'new', status: 'active', total_amount: 160_000, original_total_amount: 300_000, carried_amount_paid: 140_000, re_installment_schedule: [row('n1', 1, 'pending'), row('n2', 2, 'waived')] },
+    ];
+    fixture.re_payments = { data: [{ id: 'p1', schedule_id: 'o1', amount: 100_000 }, { id: 'p2', schedule_id: 'o2', amount: 40_000 }] };
+    const account = await withFakeTables(fixture, () => portal.loadPortalAccount(customer));
+    const [old, current] = account.reservations[0].re_installment_plans;
+    assert.deepStrictEqual(old.re_installment_schedule.map((r) => [r.id, r.status, r.earlier_plan]), [['o1', 'paid', true], ['o2', 'rescheduled', true]]);
+    assert.deepStrictEqual(current.re_installment_schedule.map((r) => r.status), ['pending', 'waived'], 'a real waiver on the live plan still says so');
+    assert.strictEqual(account.summary.total_paid, 140_000);
   });
 
   await testAsync('an overdue-only account still gets a labelled next-due card', async () => {
@@ -8537,12 +8520,12 @@ async function runEscrowForecastTests() {
   test('every collected total that now carries an "of which in escrow" line still computes the same figure', () => {
     const read = (f) => nodeFs.readFileSync(require('path').join(__dirname, '..', f), 'utf8');
     const dashboard = read('routes/dashboard.js');
-    assert.ok(/collected_this_month: sum\(paymentRows, 'amount'\)/.test(dashboard), 'dashboard figure unchanged');
+    assert.ok(/collected_this_month: figures\.collected_this_month,/.test(dashboard), 'dashboard figure comes from financeFigures');
     assert.ok(/escrow: escrowFootnote/.test(dashboard) && /escrowService\.escrowPosition\(/.test(dashboard));
     const group = read('services/groupService.js');
-    assert.ok(/collected_total: round2\(collected\)/.test(group) && /collected_total_in_escrow/.test(group));
+    assert.ok(/collected_total: figures\.cash_received/.test(group) && /collected_total_in_escrow/.test(group));
     const investor = read('services/investorReportService.js');
-    assert.ok(/collected_total: round2\(collected\)/.test(investor) && /collected_total_in_escrow/.test(investor));
+    assert.ok(/collected_total: collected,/.test(investor) && /collected_total_in_escrow/.test(investor));
     const leaderboard = read('services/commissionService.js');
     assert.ok(/total_collected: round2\(collected\)/.test(leaderboard) && /of_which_in_escrow/.test(leaderboard));
     assert.ok(/this_month_of_which_in_escrow/.test(read('services/aiAssistantService.js')));
@@ -8627,7 +8610,8 @@ async function runPaystackWebhookEndToEndTests() {
       if (existing) return { data: { inserted: false, payment_id: existing.id, overpayment: existing.overpayment }, error: null };
       const prior = paidOn(sched.id);
       await sleep(sleepMs); // between the read and the insert — where the race lives
-      const excess = prior + kobo(args.p_amount) - kobo(sched.amount_due);
+      // The SQL's formula (migrations/128): only what this payment adds above what is due.
+      const excess = Math.max(0, kobo(args.p_amount) - Math.max(0, kobo(sched.amount_due) - prior));
       const overpayment = excess > 0 ? excess / 100 : 0;
       const ins = await store('re_payments').insert({
         organization_id: args.p_org_id, schedule_id: args.p_schedule_id, amount: args.p_amount,
@@ -9381,6 +9365,8 @@ async function runSmallFixesBatchTests() {
   const groupDb = (payments) => ({
     parent_organizations: [{ id: 'grp', owner_id: 'owner-1', name: 'G', created_at: '2026-01-01T00:00:00Z' }],
     teams: [{ id: 'br1', name: 'Branch 1', parent_organization_id: 'grp' }],
+    // Audit C1-M12 (Phase 3 F item 10): a group owner sees a branch only while they still own it.
+    team_members: [{ id: 'tm-br1', team_id: 'br1', user_id: 'owner-1', role: 'owner', status: 'active' }],
     re_units: [{ organization_id: 'br1', list_price: 1000000 }],
     re_reservations: [], re_customers: [{ organization_id: 'br1', id: 'c1' }],
     re_payments: payments.map(([amount, paid_at], i) => ({ id: `gp${i}`, organization_id: 'br1', amount, paid_at, voided_at: null })),
@@ -9420,49 +9406,27 @@ async function runSmallFixesBatchTests() {
     });
   }
 
-  await testAsync('MUTATION (group): the old UTC month start and UTC payment day are caught by the cases above', async () => {
-    const mutant = loadMutant('services/groupService.js', [
-      ['const today = lagosToday(now);', 'const today = now.toISOString().slice(0, 10);'],
-      ["(lagosDateOf(p.paid_at) || '') >= monthStart", "(p.paid_at || '').slice(0, 10) >= monthStart"],
-    ]);
+  await testAsync('MUTATION (group): dating money by its UTC day is caught by the cases above', async () => {
+    const mutant = loadMutant('services/financeFigures.js', [['date: isUndated(p) ? null : lagosDateOf(p.paid_at),', 'date: isUndated(p) ? null : String(p.paid_at).slice(0, 10),']]);
     const failing = [];
     for (const c of GROUP_CASES) {
-      const got = await groupMonth(mutant, c.payments, c.now);
-      if (got.month !== c.expectMonth) failing.push(c.name.slice(0, 40));
+      const book = mutant.buildBook({ payments: c.payments.map(([amount, paid_at], i) => ({ id: `gp${i}`, amount, paid_at })) }, { now: new Date(c.now) });
+      if (mutant.summarize(book).collected_this_month !== c.expectMonth) failing.push(c.name.slice(0, 40));
     }
     assert.ok(failing.length >= 2, `the UTC version must fail the Lagos-boundary cases; it failed ${failing.length}`);
   });
 
   // ── Dashboard ─────────────────────────────────────────────────────────
   const dashboardMonth = async (router, payments) => {
-    const saved = supabaseAdmin.from;
-    supabaseAdmin.from = (table) => {
-      const q = { gte: {} };
-      const chain = {
-        select() { return chain; },
-        gte(col, v) { q.gte[col] = v; return chain; },
-        maybeSingle() { return Promise.resolve({ data: null, error: null }); },
-        then(resolve, reject) { return Promise.resolve(settle()).then(resolve, reject); },
-      };
-      for (const m of ['eq', 'in', 'is', 'lte', 'order', 'limit', 'or', 'neq', 'range']) chain[m] = () => chain;
-      function settle() {
-        if (table === 're_payments' && q.gte.paid_at !== undefined) {
-          // Postgres reads a bare 'YYYY-MM-DD' as midnight UTC; a full ISO instant as itself.
-          // Both compare correctly as strings against a 'Z' timestamp.
-          return { data: payments.filter((p) => p.paid_at >= q.gte.paid_at), error: null };
-        }
-        return { data: [], error: null };
-      }
-      return chain;
-    };
-    try {
+    const seed = { re_payments: payments.map((p, i) => ({ id: `dp${i}`, organization_id: 'org-1', voided_at: null, ...p })) };
+    return withFakeStore(seed, async () => {
       const app = express();
       app.use((req, _res, next) => { req.orgId = 'org-1'; req.userId = 'u-1'; req.orgRole = 'collections'; req.orgBranchPermissions = null; next(); });
       app.use('/', router);
       app.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
       const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
       try { return (await (await fetch(`http://127.0.0.1:${server.address().port}/`)).json()).collected_this_month; } finally { server.close(); }
-    } finally { supabaseAdmin.from = saved; }
+    });
   };
   const thisLagosMonthStart = Date.parse(lagos.lagosDayStartInstant(lagos.monthStartOfDate(overdueSvc.lagosToday())));
   const atOffset = (ms) => new Date(thisLagosMonthStart + ms).toISOString();
@@ -9477,9 +9441,10 @@ async function runSmallFixesBatchTests() {
     assert.strictEqual(await dashboardMonth(dashboardRouter, DASH_PAYMENTS), 6000);
   });
 
-  await testAsync('MUTATION (dashboard): filtering on the bare date (midnight UTC = 01:00 Lagos) drops the 00:30 payment — caught', async () => {
-    const mutant = loadMutant('routes/dashboard.js', [[".gte('paid_at', monthStartInstant)", ".gte('paid_at', monthStart)"]]);
-    assert.strictEqual(await dashboardMonth(mutant, DASH_PAYMENTS), 5000, 'the mutant misses the first hour — the real test (6000) would fail on it');
+  await testAsync('MUTATION (dashboard): dating money by its UTC day drops the 00:30 Lagos payment — caught', async () => {
+    const mutant = loadMutant('services/financeFigures.js', [['date: isUndated(p) ? null : lagosDateOf(p.paid_at),', 'date: isUndated(p) ? null : String(p.paid_at).slice(0, 10),']]);
+    const book = mutant.buildBook({ payments: DASH_PAYMENTS.map((p, i) => ({ id: `dp${i}`, ...p })) });
+    assert.strictEqual(mutant.summarize(book).collected_this_month, 5000, 'the mutant misses the first hour — the real test (6000) would fail on it');
   });
 
   // ── Forecast ──────────────────────────────────────────────────────────
@@ -9837,18 +9802,30 @@ async function runLagosMoneyFollowUpTests() {
     assert.strictEqual(owner.body[0].reviewed_by, 'u-reviewer');
   });
 
-  await testAsync('a database without migration 105 (no reviewed_at) or 104 (no review_reason) still serves the list: the column set steps down', async () => {
+  await testAsync('a database without migration 127 (no provider_status), 126 (no received_on), 105 (no reviewed_at) or 104 (no review_reason) still serves the list: the column set steps down', async () => {
+    const capP = captureSelects((cols) => /provider_status/.test(cols));
+    const resP = await getPayments(paymentsRouter, RANGE_DB(), 'owner', '', capP.wrap);
+    assert.strictEqual(resP.status, 200);
+    assert.strictEqual(capP.selects.length, 2);
+    assert.ok(!/provider_status/.test(capP.selects[1]) && /received_on/.test(capP.selects[1]), 'only 127\'s columns dropped');
+
+    const cap0 = captureSelects((cols) => /received_on/.test(cols));
+    const res0 = await getPayments(paymentsRouter, RANGE_DB(), 'owner', '', cap0.wrap);
+    assert.strictEqual(res0.status, 200);
+    assert.strictEqual(cap0.selects.length, 3);
+    assert.ok(!/received_|provider_status/.test(cap0.selects[2]) && /reviewed_at/.test(cap0.selects[2]), 'only 126\'s and 127\'s columns dropped');
+
     const cap = captureSelects((cols) => /reviewed_at/.test(cols));
     const res = await getPayments(paymentsRouter, RANGE_DB(), 'owner', '', cap.wrap);
     assert.strictEqual(res.status, 200);
-    assert.strictEqual(cap.selects.length, 2);
-    assert.ok(!/reviewed_at|reviewed_by/.test(cap.selects[1]) && /review_reason/.test(cap.selects[1]));
+    assert.strictEqual(cap.selects.length, 4);
+    assert.ok(!/reviewed_at|reviewed_by|received_|provider_status/.test(cap.selects[3]) && /review_reason/.test(cap.selects[3]));
 
     const cap2 = captureSelects((cols) => /review_reason|reviewed_at/.test(cols));
     const res2 = await getPayments(paymentsRouter, RANGE_DB(), 'collections', '', cap2.wrap);
     assert.strictEqual(res2.status, 200);
-    assert.strictEqual(cap2.selects.length, 3);
-    assert.ok(!/review/.test(cap2.selects[2]) && /schedule_id/.test(cap2.selects[2]) && /amount/.test(cap2.selects[2]), 'base columns only');
+    assert.strictEqual(cap2.selects.length, 5);
+    assert.ok(!/review|received_|provider_status/.test(cap2.selects[4]) && /schedule_id/.test(cap2.selects[4]) && /amount/.test(cap2.selects[4]), 'base columns only');
   });
 
   await testAsync('an error that is not a missing column is not swallowed by the step-down', async () => {
@@ -9865,7 +9842,8 @@ async function runLagosMoneyFollowUpTests() {
     assert.ok(listStart > 0 && listEnd > listStart);
     assert.ok(!/select\(\s*['"`]\*/.test(route.slice(listStart, listEnd)), "GET / must not select('*')");
     const returned = new Set(['id', 'schedule_id', 'amount', 'paystack_reference', 'method', 'paid_at', 'created_at', 'overpayment', 'reallocated_from_payment_id',
-      'voided_at', 'void_reason', 'payer_name', 'vat_rate', 'vat_amount', 'vat_inclusive', 'provider_currency', 'review_reason', 'reviewed_at', 'reviewed_by', 're_installment_schedule']);
+      'voided_at', 'void_reason', 'payer_name', 'vat_rate', 'vat_amount', 'vat_inclusive', 'provider_currency', 'review_reason', 'reviewed_at', 'reviewed_by',
+      'received_on', 'received_reason', 'provider_status', 'provider_status_at', 're_installment_schedule']);
     const screens = readFrontend('screens.js');
     const history = screens.slice(screens.indexOf("if (tab === 'history')"), screens.indexOf("if (['all', 'overdue', 'due_week']"));
     const used = new Set([...history.matchAll(/\brow\.([a-z_]+)/g)].map((m) => m[1]));
@@ -9878,10 +9856,12 @@ async function runLagosMoneyFollowUpTests() {
   const investorDb = (payments) => ({
     re_projects: [{ id: 'pj', organization_id: 'org-i', name: 'Alpha', location: 'Lekki', status: 'active', total_units: 5 }],
     re_units: [{ id: 'u1', organization_id: 'org-i', project_id: 'pj', status: 'sold', list_price: 1000 }],
-    re_reservations: [{ id: 'r1', organization_id: 'org-i', status: 'confirmed', unit_id: 'u1', created_at: '2026-01-01T00:00:00Z', re_units: { project_id: 'pj', list_price: 1000 }, re_installment_plans: [] }],
+    re_reservations: [{ id: 'r1', organization_id: 'org-i', status: 'confirmed', unit_id: 'u1', created_at: '2026-01-01T00:00:00Z', re_units: { project_id: 'pj', list_price: 1000 },
+      re_installment_plans: [{ id: 'ipl', status: 'active', total_amount: 100000,
+        re_installment_schedule: [{ id: 'is1', due_date: '2027-06-01', amount_due: 100000, status: 'pending' }] }] }],
     re_contractor_payments: [],
     re_payments: payments.map(([amount, paid_at], i) => ({
-      id: `ip${i}`, organization_id: 'org-i', amount, vat_amount: null, paid_at, voided_at: null,
+      id: `ip${i}`, organization_id: 'org-i', schedule_id: 'is1', amount, vat_amount: null, paid_at, voided_at: null,
       re_installment_schedule: { re_installment_plans: { re_reservations: { property_type: 'off_plan', re_units: { project_id: 'pj' } } } },
     })),
   });
@@ -9906,14 +9886,19 @@ async function runLagosMoneyFollowUpTests() {
     assert.strictEqual(got.total, 2 + 4 + 8);
   });
 
-  await testAsync('MUTATION (investor report): the UTC day of paid_at, and the bare from/to, are both caught', async () => {
-    const dayMutant = loadMutant('services/investorReportService.js', [["(lagosDateOf(p.paid_at) || '') >= monthStart", "(p.paid_at || '').slice(0, 10) >= monthStart"]]);
-    assert.deepStrictEqual(await investorRow(dayMutant, INV_PAYMENTS, { now: new Date('2026-12-15T10:00:00Z') }), { month: 400, total: 700 },
+  await testAsync('MUTATION (investor report): the UTC day of paid_at, and a window that stops short of its last day, are both caught', async () => {
+    const figuresMutant = (from, to) => loadMutant('services/financeFigures.js', [[from, to]]);
+    const linked = (payments) => ({
+      reservations: [{ id: 'r1', status: 'confirmed', re_installment_plans: [{ id: 'ipl', status: 'active', total_amount: 100000, re_installment_schedule: [{ id: 'is1', due_date: '2027-06-01', amount_due: 100000, status: 'pending' }] }] }],
+      payments: payments.map(([amount, paid_at], i) => ({ id: `ip${i}`, schedule_id: 'is1', amount, paid_at })),
+    });
+    const day = figuresMutant('date: isUndated(p) ? null : lagosDateOf(p.paid_at),', 'date: isUndated(p) ? null : String(p.paid_at).slice(0, 10),');
+    assert.strictEqual(day.summarize(day.buildBook(linked(INV_PAYMENTS), { now: new Date('2026-12-15T10:00:00Z') })).collected_this_month, 400,
       'the UTC day pushes the 00:30 payment into November — the real assertion (500) fails on it');
-    const rangeMutant = loadMutant('services/investorReportService.js', [['const bounds = dateRangeBounds(from, to);', 'const bounds = { gte: from || null, lt: null, lte: to || null };']]);
+    const short = figuresMutant('c.date > end) continue;', 'c.date >= end) continue;');
     const payments = [[2, '2026-11-30T23:30:00.000Z'], [8, '2026-12-31T22:30:00.000Z']];
-    const got = await investorRow(rangeMutant, payments, { from: '2026-12-01', to: '2026-12-31', now: new Date('2027-01-05T10:00:00Z') });
-    assert.strictEqual(got.total, 0, 'the bare dates read as midnight UTC drop both — the real answer is 10');
+    const book = short.buildBook(linked(payments), { now: new Date('2027-01-05T10:00:00Z') });
+    assert.strictEqual(short.collectedBetween(book, '2026-12-01', '2026-12-31').amount, 2, 'the last day is lost — the real answer is 10');
   });
 
   // ── 4. Rep performance (month start) and the leaderboard period ─────────
@@ -9992,11 +9977,11 @@ async function runLagosMoneyFollowUpTests() {
 
   await testAsync('MUTATION (AI assistant): the old bare-date window, and the unclamped day, are both caught', async () => {
     const oldWindow = loadMutant('services/aiAssistantService.js', [[
-      ".gte('paid_at', lagosDayStartInstant(lastMonthStart))\n      .lt('paid_at', lagosDayStartInstant(addDays(lastMonthSameDay, 1))).is('voided_at', null),",
-      ".gte('paid_at', lastMonthStart).lte('paid_at', lastMonthSameDay).is('voided_at', null),",
+      'finance.collectedBetween(book, lastMonthStart, lastMonthSameDay).amount',
+      'finance.collectedBetween(book, lastMonthStart, addDays(lastMonthSameDay, -1)).amount',
     ]]);
-    assert.strictEqual((await sameDay(oldWindow, AI_PAYMENTS, '2026-12-15T10:00:00Z')).last_month_same_point, 0,
-      'a bare lte stops at midnight UTC, so the whole of the same day is lost — the real answer is 6');
+    assert.strictEqual((await sameDay(oldWindow, AI_PAYMENTS, '2026-12-15T10:00:00Z')).last_month_same_point, 2,
+      'a window that stops short loses the whole of the same day — the real answer is 6');
     const unclamped = loadMutant('services/aiAssistantService.js', [['const lastMonthSameDay = candidate > lastMonthLastDay ? lastMonthLastDay : candidate;', 'const lastMonthSameDay = candidate;']]);
     const payments = [[1, '2026-11-30T14:00:00.000Z'], [2, '2026-12-01T10:00:00.000Z']];
     assert.strictEqual((await sameDay(unclamped, payments, '2026-12-31T10:00:00Z')).last_month_same_point, 3, 'the unclamped day reaches into this month — the real answer is 1');
@@ -10195,7 +10180,7 @@ async function runCorsFrontendTests() {
   const needed = [...surface.headers.keys()].filter((h) => !CORS_SAFELISTED_REQUEST.has(h)).sort();
 
   test('the scanner sees the headers the frontend is known to send (so a silent scanner cannot pass the test)', () => {
-    for (const h of ['authorization', 'content-type', 'x-workspace-id', 'x-idempotency-key']) {
+    for (const h of ['authorization', 'content-type', 'x-workspace-id', 'x-idempotency-key', 'x-expect-workspace']) {
       assert.ok(needed.includes(h), `scanner did not find ${h}; found ${needed.join(', ')}`);
     }
     for (const m of ['GET', 'POST', 'PATCH', 'PUT', 'DELETE']) assert.ok(surface.methods.has(m), `scanner did not find method ${m}`);
@@ -10207,8 +10192,10 @@ async function runCorsFrontendTests() {
   });
 
   test('the comparison catches the original bug: the pre-fix allow list misses x-idempotency-key', () => {
-    assert.deepStrictEqual(missingFromAllowList(needed, 'Content-Type,Authorization,X-Workspace-Id'), ['x-idempotency-key']);
-    assert.deepStrictEqual(missingFromAllowList(needed, 'Content-Type,Authorization,X-Workspace-Id,X-Idempotency-Key'), []);
+    // X-Expect-Workspace (the offline-queue replay guard, audit C3-H1) came later
+    // and is in both lists, so the one header the original bug left out stands alone.
+    assert.deepStrictEqual(missingFromAllowList(needed, 'Content-Type,Authorization,X-Workspace-Id,X-Expect-Workspace'), ['x-idempotency-key']);
+    assert.deepStrictEqual(missingFromAllowList(needed, 'Content-Type,Authorization,X-Workspace-Id,X-Idempotency-Key,X-Expect-Workspace'), []);
   });
 
   test('the production frontend origin was found in server.js', () => {
@@ -11107,7 +11094,7 @@ async function runPaymentStressTests() {
       const resv = { id: 'rv1', escalation_stage: 'reminder', property_type: 'off_plan', default_risk_score: 91,
         re_customers: { id: CUST, full_name: 'Risky Buyer', phone: '0803', email: 'r@example.test' }, re_units: { unit_number: 'B2', project_id: 'pj', re_projects: { id: 'pj', name: 'Lekki' } } };
       for (const [id, daysAgo] of [['s1', 30], ['s2', 60], ['s3', 90]]) {
-        db.re_installment_schedule.push({ id, organization_id: ORG, amount_due: 100000, due_date: dayAgo(daysAgo), status: 'overdue', re_installment_plans: { re_reservations: resv } });
+        db.re_installment_schedule.push({ id, organization_id: ORG, amount_due: 100000, due_date: dayAgo(daysAgo), status: 'overdue', re_installment_plans: { status: 'active', re_reservations: { status: 'confirmed', ...resv } } });
       }
       db.re_payment_stress_snapshots.push(snapRow(CUST, TODAY, 'critical', 6));
       return db;
@@ -11197,10 +11184,12 @@ async function runPaymentStressTests() {
     const brief = readSrc('services/aiBrief.js');
     assert.ok(/paymentStress\.buyersNeedingAttention\(orgId/.test(brief) && !/top_default_risks|topDefaultRisks/.test(codeOnly(brief)));
     const job = readSrc('jobs/daily.js');
-    const assessAt = job.indexOf('await assessPaymentStress(orgId)');
+    // The step goes through the plan check (runPaymentStressStep asks entitlements, then assesses).
+    assert.ok(/await assessPaymentStress\(orgId\)/.test(job) && /backgroundAllows\(orgId, 'paymentStress'\)/.test(job), 'the assessment is plan-gated');
+    const assessAt = job.indexOf('await runPaymentStressStep(orgId)');
     const briefAt = job.indexOf('await generateDailyBrief(orgId)');
     assert.ok(assessAt > 0 && briefAt > assessAt, 'stress is assessed before the brief reads it');
-    assert.ok(/try \{\s*const stress = await assessPaymentStress/.test(job) && /payment stress assessment failed for org/.test(job), 'fenced per workspace');
+    assert.ok(/try \{\s*const stress = await runPaymentStressStep/.test(job) && /payment stress assessment failed for org/.test(job), 'fenced per workspace');
   });
 
   test('the credit score is still computed, and still decides financing eligibility — and nothing else a person reads', () => {
@@ -11367,7 +11356,8 @@ async function runPaymentStressTests() {
 
   test('"Assess now" is where the category first appears empty — the Buyers list — and only offered to those who may run it', () => {
     const screens = readFrontend('screens.js');
-    assert.ok(/showStress && !stressVisible && customers\.length/.test(screens), 'shown only while nothing is assessed');
+    // Batch G (audit C3-M4): the list is paged on the server, which says whether anything is assessed.
+    assert.ok(/showStress && !stressVisible && list\.total/.test(screens) && /var stressVisible = showStress && list\.stress_assessed;/.test(screens), 'shown only while nothing is assessed');
     assert.ok(/R\.can\('paymentStress\.assess'\)\s*\? ' <button class="btn" id="btn-assess-now"/.test(screens), 'the button needs paymentStress.assess; others just read the sentence');
     assert.ok(/R\.onClick\(view, '#btn-assess-now'/.test(screens) && /api\.post\('\/payment-stress\/assess'\)/.test(screens));
     assert.ok(/It is assessed every morning for buyers with an open balance/.test(screens));
@@ -11472,17 +11462,20 @@ async function runPaymentStressTests() {
     assert.ok(files.length > 40, 'the scan really read the source tree');
   });
 
-  test('the append-only list is the one the migrations and the guard share: five tables from 107, fifteen from 112, two from 113, twenty-two in all', () => {
+  test('the append-only list is the one the migrations and the guard share: five tables from 107, fifteen from 112, two from 113, two from 134, three from 135, twenty-seven in all', () => {
     const { APPEND_ONLY_TABLES, APPEND_ONLY_BY_MIGRATION, IMMUTABLE_TABLES } = require('../config/appendOnlyTables');
     assert.deepStrictEqual([...APPEND_ONLY_BY_MIGRATION['107_append_only_privileges.sql']].sort(),
       ['re_action_outcomes', 're_audit_log', 're_decision_ledger', 're_forecast_snapshots', 're_payments']);
     assert.strictEqual(APPEND_ONLY_BY_MIGRATION['112_append_only_extended.sql'].length, 15);
     assert.deepStrictEqual([...APPEND_ONLY_BY_MIGRATION['113_sales_funnel_foundation.sql']].sort(), ['re_inquiries', 're_inquiry_stage_events']);
-    assert.strictEqual(APPEND_ONLY_TABLES.length, 22);
-    assert.strictEqual(new Set(APPEND_ONLY_TABLES).size, 22, 'no table is in two migrations');
+    assert.deepStrictEqual([...APPEND_ONLY_BY_MIGRATION['134_signup_approval.sql']].sort(), ['re_signup_blocks', 're_signup_requests']);
+    assert.deepStrictEqual([...APPEND_ONLY_BY_MIGRATION['135_platform_alerts.sql']].sort(), ['re_alert_deliveries', 're_platform_alerts', 're_process_starts']);
+    assert.strictEqual(APPEND_ONLY_TABLES.length, 27);
+    assert.strictEqual(new Set(APPEND_ONLY_TABLES).size, 27, 'no table is in two migrations');
     assert.ok(!APPEND_ONLY_TABLES.includes('re_portal_notifications'), 're_portal_notifications is deliberately deletable');
     const VELOCITY = ['re_velocity_snapshots', 're_velocity_recommendations', 're_velocity_decisions', 're_velocity_narrations'];
-    assert.deepStrictEqual(IMMUTABLE_TABLES, ['re_payment_stress_snapshots', 're_unit_status_events', 're_reservation_status_events', ...VELOCITY]);
+    // 118 added re_outright_discounts, 120 re_subscription_changes, 125 re_reservation_closures and 127 re_payment_provider_events (all immutable, each by its own migration).
+    assert.deepStrictEqual(IMMUTABLE_TABLES, ['re_payment_stress_snapshots', 're_unit_status_events', 're_reservation_status_events', ...VELOCITY, 're_outright_discounts', 're_subscription_changes', 're_reservation_closures', 're_payment_provider_events']);
     // 117's four are immutable only: its own list is exactly these, and one revoke takes update, delete and truncate.
     const sql117 = nodeFs.readFileSync(path.join(__dirname, '..', '..', 'migrations', '117_sales_velocity.sql'), 'utf8');
     assert.deepStrictEqual([...(/tables text\[\] := array\[([^\]]*)\]/.exec(sql117) || [, ''])[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]), VELOCITY);
@@ -11567,7 +11560,9 @@ async function runPaymentStressTests() {
 
   await onFixtureDay('a campaign whose audience cannot be READ gives its claim back instead of sticking at "sending"', async () => {
     const db = audienceDb();
-    db.re_campaigns.push({ id: 'c2', organization_id: ORG, name: 'New', type: 'sms', message_body: 'hi', status: 'draft', deleted_at: null, target_filter: { audience: 'payment_stress', payment_stress_min: 'elevated' } });
+    // Email: an SMS campaign is refused earlier, before the claim, for a workspace with no
+    // Termii key of its own (#19) — this test is about the audience read.
+    db.re_campaigns.push({ id: 'c2', organization_id: ORG, name: 'New', type: 'email', message_body: 'hi', status: 'draft', deleted_at: null, target_filter: { audience: 'payment_stress', payment_stress_min: 'elevated' } });
     Object.defineProperty(db, 're_payment_stress_snapshots', { get() { throw new Error('relation does not exist'); } });
     await assert.rejects(run(db, () => campaigns.send(ORG, 'c2')), /does not exist/);
     assert.strictEqual(db.re_campaigns[0].status, 'draft');
@@ -12261,7 +12256,10 @@ function makePdfFake(opts = {}) {
         if (b.closed || !b.connected) throw new Error('Protocol error (Target.createTarget): Target closed');
         let hangReject;
         const page = {
-          browser: b, closed: false,
+          browser: b, closed: false, jsEnabled: true, intercepting: false, requestHandlers: [], lockedBeforeContent: null,
+          async setJavaScriptEnabled(on) { page.jsEnabled = on; },
+          async setRequestInterception(on) { page.intercepting = on; },
+          on(ev, fn) { if (ev === 'request') page.requestHandlers.push(fn); },
           async setContent() {},
           async pdf() {
             const html = page.html;
@@ -12284,8 +12282,20 @@ function makePdfFake(opts = {}) {
           },
         };
         const origSet = page.setContent;
-        page.setContent = async (html) => { page.html = html; return origSet(); };
+        page.setContent = async (html) => {
+          page.html = html;
+          page.lockedBeforeContent = page.jsEnabled === false && page.intercepting === true && page.requestHandlers.length === 1;
+          state.contentSets = (state.contentSets || 0) + 1;
+          const prefix = String(html).split('-')[0];
+          const same = [...state.openPages].filter((p) => p.html && String(p.html).split('-')[0] === prefix).length;
+          state.peakByPrefix = state.peakByPrefix || {};
+          state.peakByPrefix[prefix] = Math.max(state.peakByPrefix[prefix] || 0, same);
+          if (!page.lockedBeforeContent) state.unlockedContentSets = (state.unlockedContentSets || 0) + 1;
+          return origSet();
+        };
         state.openPages.add(page);
+        state.allPages = state.allPages || [];
+        state.allPages.push(page);
         state.peakOpen = Math.max(state.peakOpen, state.openPages.size);
         return page;
       },
@@ -12397,6 +12407,10 @@ async function runCronHardeningTests() {
     admin.rpc = rpc; raw.rpc = rpc;
     env.paystack.secretKey = platformKey;
     if (fetchStub) global.fetch = fetchStub;
+    // The morning job also expires old backups (batch D, C1-M6): an empty Storage,
+    // so the fetch stub counts Paystack requests only.
+    const savedStorage = Object.getOwnPropertyDescriptor(admin, 'storage');
+    Object.defineProperty(admin, 'storage', { value: { from: () => ({ list: async () => ({ data: [], error: null }), remove: async () => ({ data: [], error: null }) }) }, configurable: true, writable: true });
     delete require.cache[dailyPath];
     const mod = loadDaily();
     const tables = { re_cron_runs: [], re_org_settings: [], re_payments: [], re_installment_schedule: [], re_reconciliation_runs: [], re_reconciliation_items: [], re_tasks: [], re_client_errors: [] };
@@ -12409,6 +12423,7 @@ async function runCronHardeningTests() {
       aiBrief.generateDailyBrief = saved.brief; collections.run = saved.c; documents.run = saved.d; sales.run = saved.s;
       finance.runIfDue = saved.f; market.runIfDue = saved.m; aiAssistant.checkProactiveInsights = saved.insight;
       admin.rpc = saved.rpc; raw.rpc = saved.rawRpc; env.paystack.secretKey = saved.key; global.fetch = saved.fetch;
+      if (savedStorage) Object.defineProperty(admin, 'storage', savedStorage); else delete admin.storage;
       delete require.cache[dailyPath];
     }
   }
@@ -12774,9 +12789,13 @@ async function runCronHardeningTests() {
     assert.strictEqual(pkg.scripts.test, 'node scripts/run-tests.js');
     assert.ok(!/&&/.test(pkg.scripts.test));
     const { SUITES } = require('../../scripts/run-tests');
-    assert.deepStrictEqual(SUITES.map(([name]) => name), ['syntax', 'logic', 'funnel', 'velocity', 'schema']);
+    assert.deepStrictEqual(SUITES.map(([name]) => name), ['syntax', 'logic', 'funnel', 'velocity', 'brand', 'plans', 'cron', 'guards', 'amounts', 'finance', 'schema-guard', 'function-privileges', 'schema']);
     for (const [, file] of SUITES) assert.ok(nodeFs.existsSync(path.join(__dirname, '..', '..', file)), file);
     assert.strictEqual(pkg.scripts['test:schema'], 'node src/test/schema.test.js', 'each suite is still runnable alone');
+    assert.strictEqual(pkg.scripts['test:cron'], 'node src/test/cron.test.js');
+    assert.strictEqual(pkg.scripts['test:guards'], 'node src/test/guards.test.js');
+    assert.strictEqual(pkg.scripts['test:amounts'], 'node src/test/amounts.test.js');
+    assert.strictEqual(pkg.scripts['test:schema-guard'], 'node src/test/schemaGuard.test.js');
   });
 
   test('the runner runs the suites AFTER a failing one, reports which failed, and a clean run reports none', () => {
@@ -12806,7 +12825,9 @@ async function runPdfPoolTests() {
   const Module = require('module');
   const { PdfRenderPool, createPdfPool, renderHtmlToPdf, _getDefaultPool, _resetDefaultPool } = require('../services/pdfAdapter');
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  const quiet = { idleMs: 0, queueTimeoutMs: 2000, renderTimeoutMs: 2000, maxRendersPerBrowser: 100000 };
+  // maxPerWorkspace is clamped to maxConcurrent: the tests below are about the global cap and
+  // render without a workspace, so they get the whole pool. Fairness has its own tests.
+  const quiet = { idleMs: 0, queueTimeoutMs: 2000, renderTimeoutMs: 2000, maxRendersPerBrowser: 100000, maxPerWorkspace: 100 };
 
   // The same source as the real module, with one expression swapped, so a test
   // can be proven to FAIL when the behaviour it guards is removed.
@@ -12824,7 +12845,8 @@ async function runPdfPoolTests() {
   async function capScenario(Pool, cap, n) {
     const fake = makePdfFake({ pdfMs: 15 });
     const pool = new Pool({ ...quiet, maxConcurrent: cap, launch: fake.launch });
-    const out = await Promise.all(Array.from({ length: n }, (_, i) => pool.render(`doc${i}`)));
+    // Each render from its own workspace, so the overall cap is the only limit in play.
+    const out = await Promise.all(Array.from({ length: n }, (_, i) => pool.render(`doc${i}`, { orgId: `org-${i}` })));
     await pool.close();
     return { peak: fake.state.peakOpen, out, launches: fake.state.browsers.length, open: fake.state.openPages.size };
   }
@@ -12837,14 +12859,16 @@ async function runPdfPoolTests() {
     assert.strictEqual(r.open, 0);
   });
 
-  await testAsync('the cap is configurable and the default is 3', async () => {
+  await testAsync('the cap is configurable and the default is 2 (Render\'s 512 MB plan, audit C2-M7)', async () => {
     assert.strictEqual((await capScenario(PdfRenderPool, 1, 5)).peak, 1);
     assert.strictEqual((await capScenario(PdfRenderPool, 5, 20)).peak, 5);
-    assert.strictEqual(new PdfRenderPool().maxConcurrent, 3);
+    assert.strictEqual(new PdfRenderPool().maxConcurrent, 2);
+    assert.strictEqual(new PdfRenderPool().maxPerWorkspace, 1, 'one workspace gets one of the two slots by default');
+    assert.strictEqual(new PdfRenderPool({ maxConcurrent: 2, maxPerWorkspace: 9 }).maxPerWorkspace, 2, 'never more than the pool itself');
   });
 
   await testAsync('MUTATION: with the cap check removed, the cap test fails (it can tell the difference)', async () => {
-    const Mutant = loadMutatedAdapter('if (this._active < this.maxConcurrent) {', 'if (true) {').PdfRenderPool;
+    const Mutant = loadMutatedAdapter('return this._active < this.maxConcurrent && ', 'return true && ').PdfRenderPool;
     const r = await capScenario(Mutant, 3, 12);
     assert.ok(r.peak > 3, `the mutated pool still held the cap (peak ${r.peak}), so the cap test proves nothing`);
   });
@@ -13071,30 +13095,200 @@ async function runPdfPoolTests() {
     _resetDefaultPool();
     const calls = [];
     const shared = _getDefaultPool();
-    shared.render = async (html) => { calls.push(['shared', html]); return Buffer.from('s'); };
-    const mine = { render: async (html) => { calls.push(['mine', html]); return Buffer.from('m'); } };
+    shared.render = async (html, opts) => { calls.push(['shared', html, opts && opts.orgId]); return Buffer.from('s'); };
+    const mine = { render: async (html, opts) => { calls.push(['mine', html, opts && opts.orgId]); return Buffer.from('m'); } };
     assert.strictEqual((await renderHtmlToPdf('a')).toString(), 's');
-    assert.strictEqual((await renderHtmlToPdf('b', { pool: mine })).toString(), 'm');
-    assert.strictEqual((await renderHtmlToPdf('c', {})).toString(), 's');
-    assert.deepStrictEqual(calls, [['shared', 'a'], ['mine', 'b'], ['shared', 'c']]);
+    assert.strictEqual((await renderHtmlToPdf('b', { pool: mine, orgId: 'org-m' })).toString(), 'm');
+    assert.strictEqual((await renderHtmlToPdf('c', { orgId: 'org-c', branding: {} })).toString(), 's');
+    assert.deepStrictEqual(calls, [['shared', 'a', undefined], ['mine', 'b', 'org-m'], ['shared', 'c', 'org-c']], 'the workspace reaches the pool either way');
     _resetDefaultPool();
   });
 
   test('PDF_* settings: valid numbers are used; zero, negative, empty and junk fall back to the defaults', () => {
     const read = (vars) => JSON.parse(execFileSync(process.execPath, ['-e', 'process.stdout.write(JSON.stringify(require("./src/config/env").pdf))'], {
       cwd: path.join(__dirname, '..', '..'),
-      env: { ...process.env, DOTENV_CONFIG_PATH: 'no-such-file', PDF_POOL: '', PDF_MAX_CONCURRENT: '', PDF_QUEUE_TIMEOUT_MS: '', PDF_RENDER_TIMEOUT_MS: '', PDF_IDLE_MS: '', PDF_MAX_RENDERS_PER_BROWSER: '', ...vars },
+      env: { ...process.env, DOTENV_CONFIG_PATH: 'no-such-file', PDF_POOL: '', PDF_MAX_CONCURRENT: '', PDF_QUEUE_TIMEOUT_MS: '', PDF_RENDER_TIMEOUT_MS: '', PDF_IDLE_MS: '', PDF_MAX_RENDERS_PER_BROWSER: '', PDF_MAX_PER_WORKSPACE: '', PDF_CONTENT_TIMEOUT_MS: '', ...vars },
     }).toString());
     const d = read({});
     assert.deepStrictEqual(
-      [d.pooled, d.maxConcurrent, d.queueTimeoutMs, d.renderTimeoutMs, d.idleMs, d.maxRendersPerBrowser],
-      [true, 3, 60000, 45000, 60000, 200]
+      [d.pooled, d.maxConcurrent, d.queueTimeoutMs, d.renderTimeoutMs, d.idleMs, d.maxRendersPerBrowser, d.maxPerWorkspace, d.contentTimeoutMs],
+      [true, 2, 60000, 45000, 60000, 200, 1, 15000]
     );
     const set = read({ PDF_MAX_CONCURRENT: '5', PDF_IDLE_MS: '1500', PDF_POOL: 'false' });
     assert.strictEqual(set.maxConcurrent, 5);
     assert.strictEqual(set.idleMs, 1500);
     assert.strictEqual(set.pooled, false);
-    for (const bad of ['0', '-2', 'abc']) assert.strictEqual(read({ PDF_MAX_CONCURRENT: bad }).maxConcurrent, 3, `PDF_MAX_CONCURRENT=${bad}`);
+    for (const bad of ['0', '-2', 'abc']) assert.strictEqual(read({ PDF_MAX_CONCURRENT: bad }).maxConcurrent, 2, `PDF_MAX_CONCURRENT=${bad}`);
+    assert.strictEqual(read({ PDF_MAX_PER_WORKSPACE: '2' }).maxPerWorkspace, 2);
+  });
+
+  // ── The lockdown (audit C1-H1) and the per-workspace share (C1-M10) ─────────
+  const { isRequestAllowed, requestPolicy } = require('../services/pdfAdapter');
+  const { stripActiveContent } = require('../utils/htmlActive');
+  const STORAGE = new URL(require('../config/env').supabase.url).origin;
+
+  await testAsync('LOCKDOWN: every page has JavaScript off and request interception on BEFORE its HTML is set — shared browser, crash retry and one-off fallback alike', async () => {
+    const fake = makePdfFake({ crashBudget: 1 });
+    const pool = new PdfRenderPool({ ...quiet, launch: fake.launch });
+    await pool.render('doc-1', { orgId: 'org-a' });
+    await pool.render('CRASH-1', { orgId: 'org-a' });
+    await pool.close();
+    const dead = makePdfFake({ launchFails: true });
+    const backup = makePdfFake();
+    await new PdfRenderPool({ ...quiet, launch: dead.launch, fallbackLaunch: backup.launch }).render('doc-fallback', { orgId: 'org-a' });
+    const pages = [...fake.state.allPages, ...backup.state.allPages];
+    assert.strictEqual(pages.length, 4, 'doc, the crashed page, its retry, and the fallback page');
+    for (const p of pages) assert.strictEqual(p.lockedBeforeContent, true, `${p.html}: HTML was set on a page that was not locked down`);
+  });
+
+  await testAsync('MUTATION: with JavaScript left on, the lockdown test fails (it can tell the difference)', async () => {
+    const Mutant = loadMutatedAdapter('await page.setJavaScriptEnabled(false);', '/* removed */').PdfRenderPool;
+    const fake = makePdfFake();
+    await new Mutant({ ...quiet, launch: fake.launch }).render('doc', { orgId: 'org-a' });
+    assert.strictEqual(fake.state.allPages[0].lockedBeforeContent, false);
+  });
+
+  await testAsync('LOCKDOWN: the page answers EVERY request — only images and fonts from our own Storage (and data: images) go through; a logo on any other host is refused (C2-L9)', async () => {
+    const fake = makePdfFake();
+    const pool = new PdfRenderPool({ ...quiet, launch: fake.launch });
+    await pool.render('doc', { orgId: 'org-a', branding: { logo_url: 'https://cdn.example.com/logo.png' } });
+    await pool.close();
+    const handler = fake.state.allPages[0].requestHandlers[0];
+    const CASES = [
+      [`${STORAGE}/storage/v1/object/public/public-assets/org/logo.png`, 'image', 'continue'],
+      [`${STORAGE}/storage/v1/object/public/public-assets/org/brand.woff2`, 'font', 'continue'],
+      ['https://cdn.example.com/logo.png', 'image', 'abort'],
+      ['https://cdn.example.com/brand.woff2', 'font', 'abort'],
+      ['data:image/png;base64,iVBORw0KGgo=', 'image', 'continue'],
+      ['https://cdn.example.com/app.js', 'script', 'abort'],
+      ['https://cdn.example.com/page.html', 'document', 'abort'],
+      ['https://cdn.example.com/site.css', 'stylesheet', 'abort'],
+      ['https://cdn.example.com/api', 'fetch', 'abort'],
+      ['http://127.0.0.1:9/x.png', 'image', 'abort'],
+      ['http://169.254.169.254/latest/meta-data/', 'image', 'abort'],
+      ['https://other.example.net/x.png', 'image', 'abort'],
+      ['file:///etc/passwd', 'image', 'abort'],
+      ['data:text/html,<script>alert(1)</script>', 'document', 'abort'],
+      ['data:text/html;base64,PHNjcmlwdD4=', 'image', 'abort'],
+    ];
+    for (const [url, type, want] of CASES) {
+      let got = null;
+      handler({ url: () => url, resourceType: () => type, continue: async () => { got = 'continue'; }, abort: async () => { got = 'abort'; } });
+      assert.strictEqual(got, want, `${type} ${url}`);
+    }
+    let answered = null;
+    handler({ url: () => { throw new Error('bad url'); }, resourceType: () => 'image', continue: async () => { answered = 'continue'; }, abort: async () => { answered = 'abort'; } });
+    assert.strictEqual(answered, 'abort', 'a request the check cannot read is refused, never left hanging');
+  });
+
+  test('LOCKDOWN: the policy is our own Storage origin and nothing else — branding cannot widen it (C2-L9)', () => {
+    const p = requestPolicy();
+    assert.deepStrictEqual([...p.origins], [STORAGE], 'Storage only');
+    assert.deepStrictEqual([...requestPolicy({ branding: { brand_logo_url: 'https://a.example.com/x.png', logo_url: 'https://b.example.com/y.png' } }).origins], [STORAGE],
+      'a logo address on another host never widens the policy');
+    assert.strictEqual(require('../services/pdfAdapter').logoOrigin, undefined, 'the per-workspace logo origin is gone');
+    const own = `${STORAGE}/storage/v1/object/public/public-assets/team/logo.png`;
+    assert.strictEqual(isRequestAllowed(own, 'image', p), true);
+    assert.strictEqual(isRequestAllowed(own, 'xhr', p), false);
+    assert.strictEqual(isRequestAllowed('https://a.example.com/x.png', 'image', p), false);
+    assert.strictEqual(isRequestAllowed(own, 'image', undefined), false, 'no policy: nothing loads');
+  });
+
+  async function fairnessScenario(Pool) {
+    const fake = makePdfFake({ pdfMs: 25 });
+    const pool = new Pool({ ...quiet, maxConcurrent: 2, maxPerWorkspace: 1, launch: fake.launch });
+    const done = [];
+    const a = Array.from({ length: 6 }, (_, i) => pool.render(`A-${i}`, { orgId: 'org-a' }).then(() => done.push(`A-${i}`)));
+    await wait(5);
+    const b = pool.render('B-0', { orgId: 'org-b' }).then(() => done.push('B-0'));
+    await Promise.all([...a, b]);
+    await pool.close();
+    return { peakA: fake.state.peakByPrefix.A, bPosition: done.indexOf('B-0'), active: pool._active, byOrg: pool._activeByOrg.size };
+  }
+
+  await testAsync('FAIRNESS: one workspace with six renders holds one slot of two; another workspace arriving later renders straight away, not after all six', async () => {
+    const r = await fairnessScenario(PdfRenderPool);
+    assert.strictEqual(r.peakA, 1, `workspace A held ${r.peakA} slots at once`);
+    assert.ok(r.bPosition <= 1, `workspace B finished in position ${r.bPosition} of 7`);
+    assert.strictEqual(r.active, 0);
+    assert.strictEqual(r.byOrg, 0, 'nothing is left counted against a workspace');
+  });
+
+  await testAsync('MUTATION: without the per-workspace check, the fairness test fails', async () => {
+    const Mutant = loadMutatedAdapter(' && (this._activeByOrg.get(org) || 0) < this.maxPerWorkspace', '').PdfRenderPool;
+    const r = await fairnessScenario(Mutant);
+    assert.ok(r.peakA > 1 || r.bPosition > 1, 'the mutated pool was fair anyway, so the fairness test proves nothing');
+  });
+
+  await testAsync('FAIRNESS: a queued render of a workspace at its share keeps its place; a timed-out one leaves no count behind', async () => {
+    const fake = makePdfFake();
+    const pool = new PdfRenderPool({ ...quiet, maxConcurrent: 2, maxPerWorkspace: 1, queueTimeoutMs: 40, renderTimeoutMs: 300, launch: fake.launch });
+    const stuck = pool.render('HANG-a', { orgId: 'org-a' }).catch((e) => e);
+    await wait(5);
+    const waiter = await pool.render('A-wait', { orgId: 'org-a' }).then(() => null, (e) => e);
+    assert.strictEqual(waiter && waiter.code, 'PDF_QUEUE_TIMEOUT', 'its own workspace is at its share, so it waits and times out');
+    assert.ok((await pool.render('B-ok', { orgId: 'org-b' })).toString().startsWith('pdf:'), 'another workspace still renders');
+    assert.strictEqual((await stuck).code, 'PDF_RENDER_TIMEOUT');
+    assert.strictEqual(pool._active, 0);
+    assert.strictEqual(pool._activeByOrg.size, 0);
+    assert.strictEqual(pool._queue.length, 0);
+    await pool.close();
+  });
+
+  test('STRIP: scripts, frames, objects, <base>, <link>, <meta http-equiv>, handlers, srcdoc and script URLs are removed', () => {
+    const HOSTILE = [
+      '<script>alert(1)</script>', '<SCRIPT src=//x></SCRIPT >', '<scr<script>x</script>ipt>alert(1)</script>',
+      '<img src=x onerror=alert(1)>', '<img title="a>" onerror="alert(1)">', '<svg/onload=alert(1)>', '<img src="x"onerror=alert(1)>',
+      '<a href="jav&#x61;script:alert(1)">x</a>', '<a href=" java\tscript:alert(1)">x</a>', '<iframe src=//127.0.0.1></iframe>',
+      '<iframe srcdoc="<b>">', '<meta http-equiv="refresh" content="0;url=http://127.0.0.1">', '<meta content="a>b" http-equiv=refresh>',
+      '<link rel=stylesheet href=//x>', '<base href=//evil/>', '<object data=x></object>', '<embed src="a>b">',
+      '<a href="data:text/html,<script>">x</a>', '<form><button formaction="javascript:alert(1)">x</button></form>',
+    ];
+    for (const h of HOSTILE) {
+      const out = stripActiveContent(`<p>keep</p>${h}`);
+      assert.ok(out.startsWith('<p>keep</p>'), h);
+      assert.ok(!/<script|<iframe|<object|<embed|<base|<link|http-equiv|onerror|onload|srcdoc|formaction|javascript:|jav&#x61;|data:text/i.test(out), `${h} → ${out}`);
+    }
+  });
+
+  test('STRIP: a letterhead is left exactly as written, and so is every shipped template', () => {
+    const SAFE = [
+      '<p style="color:red">Paid once = in full; Location: Lekki</p>', '<div>{{signature_block}}</div><table><tr><td>{{buyer_name}}</td></tr></table>',
+      '<meta charset="utf-8"><style>.a{color:#000}</style>', '<img src="data:image/png;base64,AAAA" alt="Signature">', '<img src="https://cdn.example.com/a.png" alt="Logo">',
+    ];
+    for (const h of SAFE) assert.strictEqual(stripActiveContent(h), h);
+    const dir = path.join(__dirname, '..', 'templates');
+    const files = nodeFs.readdirSync(dir).filter((f) => f.endsWith('.html'));
+    assert.ok(files.length >= 10, `templates found: ${files.length}`);
+    for (const f of files) {
+      const html = nodeFs.readFileSync(path.join(dir, f), 'utf8');
+      assert.strictEqual(stripActiveContent(html), html, `${f} was changed by the strip`);
+    }
+    assert.strictEqual(stripActiveContent(null), null);
+  });
+
+  test('SOURCE GUARD: every PDF render names its workspace; bulk generate uses the shared pool; the receipt route is limited per workspace; saved templates are stripped', () => {
+    const root = path.join(__dirname, '..', '..');
+    const servicesDir = path.join(root, 'src', 'services');
+    let calls = 0;
+    for (const f of nodeFs.readdirSync(servicesDir).filter((n) => n.endsWith('.js') && n !== 'pdfAdapter.js')) {
+      const src = nodeFs.readFileSync(path.join(servicesDir, f), 'utf8');
+      let at = src.indexOf('renderHtmlToPdf(');
+      while (at !== -1) {
+        calls += 1;
+        assert.ok(/\borgId\b/.test(src.slice(at, at + 400)), `${f}: a renderHtmlToPdf call does not pass orgId`);
+        at = src.indexOf('renderHtmlToPdf(', at + 1);
+      }
+    }
+    assert.ok(calls >= 10, `render calls found: ${calls}`);
+    const docsRoute = nodeFs.readFileSync(path.join(root, 'src', 'routes', 'documents.js'), 'utf8');
+    assert.ok(!/createPdfPool/.test(docsRoute), 'bulk generate must not start a second Chromium');
+    assert.ok(/stripActiveContent\(String\(req\.body\?\.template_html/.test(docsRoute), 'document templates are stripped when saved');
+    const settingsRoute = nodeFs.readFileSync(path.join(root, 'src', 'routes', 'settings.js'), 'utf8');
+    assert.ok(/stripActiveContent\(String\(req\.body\.header_html\)\)/.test(settingsRoute) && /stripActiveContent\(String\(req\.body\.footer_html\)\)/.test(settingsRoute), 'receipt header/footer are stripped when saved');
+    const paymentsRoute = nodeFs.readFileSync(path.join(root, 'src', 'routes', 'payments.js'), 'utf8');
+    assert.ok(/router\.post\('\/:id\/receipt', receiptLimiter,/.test(paymentsRoute), 'POST /payments/:id/receipt is rate-limited');
+    assert.ok(/keyGenerator: \(req\) => `receipt:\$\{req\.orgId/.test(paymentsRoute), 'per workspace');
   });
 }
 
@@ -13129,7 +13323,18 @@ async function runPdfPoolTests() {
   await runPdfPoolTests();
   await runCronHardeningTests();
   await runPhoneTests();
-  await require('./whatsapp.logic').run({ assert, test, testAsync, section, withFakeStore });
+  await require('./whatsapp.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
+  await require('./outright.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
+  await require('./prepilot.logic').run({ assert, test, testAsync, section });
+  await require('./prepilotB.logic').run({ assert, test, testAsync, section, withFakeStore });
+  await require('./prepilotC.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
+  await require('./prepilotD.logic').run({ assert, test, testAsync, section });
+  await require('./prepilotE.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
+  await require('./prepilotF.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
+  await require('./prepilotG.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
+  await require('./prepilotH.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
+  await require('./prepilotI.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
+  await require('./migrationGap.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
 
   // ── Report ─────────────────────────────────────────────────────────────
   console.log(`\n${passed} passed, ${failures.length} failed`);

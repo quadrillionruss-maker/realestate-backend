@@ -7,6 +7,9 @@
 // separate from a buyer's installment plan.
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { mapWithConcurrency } = require('../utils/concurrency');
+const { lagosTodayDate, addMonths, lagosDayStartInstant } = require('../utils/lagosTime');
+const { toKobo, toNaira } = require('../utils/money');
+const { parseNaira } = require('../utils/amount');
 const { audit, auditSystem } = require('./auditService');
 
 const CONTRACTOR_TYPES = ['foundation', 'roofing', 'finishing', 'electrical', 'plumbing', 'landscaping', 'other'];
@@ -73,12 +76,12 @@ async function listPayments(orgId, projectId) {
 }
 
 async function createPayment(req, projectId, { contractorId, milestoneId, amount, dueDate, description }) {
+  // utils/amount.js — a plain decimal above zero under the ceiling; a 400, never a driver error,
+  // and judged before any table is read.
+  amount = parseNaira(amount, { field: 'amount' });
   if (!(await assertProjectInOrg(req.orgId, projectId))) return { notFound: true };
   if (!contractorId || !dueDate) {
     throw Object.assign(new Error('contractor_id and due_date are required'), { statusCode: 400 });
-  }
-  if (!(Number(amount) > 0)) {
-    throw Object.assign(new Error('amount must be a positive amount'), { statusCode: 400 });
   }
 
   const { data: contractor } = await supabaseAdmin
@@ -118,7 +121,7 @@ async function updatePayment(req, id, { status, paidDate, description }) {
       throw Object.assign(new Error(`status must be one of: ${PAYMENT_STATUSES.join(', ')}`), { statusCode: 400 });
     }
     patch.status = status;
-    if (status === 'paid') patch.paid_date = paidDate || new Date().toISOString().slice(0, 10);
+    if (status === 'paid') patch.paid_date = paidDate || lagosTodayDate();
   }
   if (paidDate !== undefined && status === undefined) patch.paid_date = paidDate || null;
   if (description !== undefined) patch.description = description || null;
@@ -157,10 +160,10 @@ async function updatePayment(req, id, { status, paidDate, description }) {
 // contractor payment. The first one that would take the balance negative is
 // the one worth a developer's attention — everything after it inherits the
 // same shortfall, so only the first is reported per project.
+// The instant the Lagos day `months` calendar months ago began — a lower bound
+// for `paid_at` (a timestamptz), so the window starts at 00:00 Lagos, not UTC.
 function monthsAgoIso(months) {
-  const d = new Date();
-  d.setUTCMonth(d.getUTCMonth() - months);
-  return d.toISOString().slice(0, 10);
+  return lagosDayStartInstant(addMonths(lagosTodayDate(), -months));
 }
 
 async function cashFlowForecast(orgId, projectId) {
@@ -171,7 +174,8 @@ async function cashFlowForecast(orgId, projectId) {
       .eq('organization_id', orgId)
       .eq('re_installment_schedule.re_installment_plans.re_reservations.re_units.project_id', projectId)
       .gte('paid_at', monthsAgoIso(FORECAST_WINDOW_MONTHS))
-      .is('voided_at', null),
+      .is('voided_at', null)
+      .is('reallocated_from_payment_id', null), // moved credit is not new money
     supabaseAdmin
       .from('re_contractor_payments')
       .select('id, amount, due_date, description, re_contractors(name, type)')
@@ -181,21 +185,23 @@ async function cashFlowForecast(orgId, projectId) {
       .order('due_date', { ascending: true }),
   ]);
 
-  const collected = (payments || []).reduce((sum, p) => sum + Number(p.amount || 0), 0);
-  const avgMonthlyCollection = collected / FORECAST_WINDOW_MONTHS;
+  // Kobo throughout (money.js); naira only at the edge.
+  const collectedKobo = (payments || []).reduce((sum, p) => sum + toKobo(p.amount || 0), 0);
+  const avgKobo = Math.round(collectedKobo / FORECAST_WINDOW_MONTHS);
 
-  let runningBalance = avgMonthlyCollection;
+  let balanceKobo = avgKobo;
   let shortfall = null;
   for (const payment of pending || []) {
-    runningBalance -= Number(payment.amount || 0);
-    if (runningBalance < 0 && !shortfall) {
+    balanceKobo -= toKobo(payment.amount || 0);
+    const runningBalance = toNaira(balanceKobo);
+    if (balanceKobo < 0 && !shortfall) {
       shortfall = {
         contractor_payment_id: payment.id,
         contractor_name: payment.re_contractors?.name || 'contractor',
         contractor_type: payment.re_contractors?.type || null,
         amount: Number(payment.amount || 0),
         due_date: payment.due_date,
-        shortfall_amount: Math.round(Math.abs(runningBalance) * 100) / 100,
+        shortfall_amount: toNaira(Math.abs(balanceKobo)),
         message: `Projected shortfall of ₦${Math.round(Math.abs(runningBalance) / 1_000_000)}m for `
           + `${payment.re_contractors?.type || 'contractor'} payment due `
           + `${new Date(payment.due_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}.`,
@@ -204,8 +210,8 @@ async function cashFlowForecast(orgId, projectId) {
   }
 
   return {
-    avg_monthly_collection: Math.round(avgMonthlyCollection * 100) / 100,
-    pending_total: Math.round((pending || []).reduce((sum, p) => sum + Number(p.amount || 0), 0) * 100) / 100,
+    avg_monthly_collection: toNaira(avgKobo),
+    pending_total: toNaira((pending || []).reduce((sum, p) => sum + toKobo(p.amount || 0), 0)),
     shortfall,
   };
 }
@@ -217,7 +223,7 @@ async function cashFlowForecast(orgId, projectId) {
 // (idempotency, the same reasoning markOverdue's own file states) never
 // double-files it — once flipped, the row no longer matches this query.
 async function sweepOverdueContractorPayments() {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = lagosTodayDate();
   const { data: overdue, error } = await supabaseAdmin
     .from('re_contractor_payments')
     .select('id, organization_id, amount, due_date, re_contractors(name)')

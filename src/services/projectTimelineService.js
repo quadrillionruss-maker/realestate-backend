@@ -34,6 +34,7 @@
 // action, same rule outcomeService.js's own header states for the same
 // reason.
 const { supabaseAdmin } = require('../middleware/orgContext');
+const { redactMoney } = require('../utils/moneyRedaction');
 
 async function logEvent(orgId, projectId, eventType, eventData = {}) {
   try {
@@ -62,4 +63,26 @@ async function getTimeline(orgId, projectId) {
   return data || [];
 }
 
-module.exports = { logEvent, getTimeline };
+// What one caller may see of the timeline (audit C1-M4, C1-M5). Pure.
+//   own          — null for a role that sees the whole workspace; for a Sales
+//                  Executive, { reservations: Set, customers: Set } of their
+//                  book (rbac.ownIdsAmong). An event naming a reservation or a
+//                  buyer is kept only when one of them is theirs; an event
+//                  naming neither (a milestone, the project's completion) is
+//                  about the project and stays.
+//   canSeeMoney  — financial.view. Without it every money-named value in
+//                  event_data (amount, plan_total_amount, rescheduled_amount)
+//                  is set to null: Documentation never sees a naira figure.
+function screenTimeline(events, { own = null, canSeeMoney = true } = {}) {
+  return (events || [])
+    .filter((event) => {
+      if (!own) return true;
+      const d = event.event_data || {};
+      if (!d.reservation_id && !d.customer_id) return true;
+      return (d.reservation_id && own.reservations.has(d.reservation_id))
+        || (d.customer_id && own.customers.has(d.customer_id));
+    })
+    .map((event) => (canSeeMoney ? event : { ...event, event_data: redactMoney(event.event_data || {}) }));
+}
+
+module.exports = { logEvent, getTimeline, screenTimeline };

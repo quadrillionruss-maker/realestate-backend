@@ -51,6 +51,35 @@ const formatDate = (value) =>
   new Date(value).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 
 const RECEIPT_TIMEOUT_MS = 15_000;
+const RECEIPT_TIMEOUT_MESSAGE = 'Receipt generation timed out; the payment was recorded without a receipt.';
+
+// A receipt still waiting when the request stops waiting is not abandoned: the
+// render goes on in the background and stores the receipt when it is done (the
+// same row and path — one receipt per payment). The PDF pool limits each
+// workspace to its own share of renderers (env.pdf.maxPerWorkspace), so a
+// workspace that records many payments at once can queue longer than the pool
+// will hold a waiter (PDF_QUEUE_TIMEOUT); that one — or one whose render ran
+// past its limit under the same load (PDF_RENDER_TIMEOUT) — is asked for again,
+// a few times, rather than left without a receipt. Any other failure is not
+// retried. Never throws; logs ids only.
+const RECEIPT_RETRY = { attempts: 3, delayMs: 20_000 };
+const RETRYABLE_RECEIPT_ERRORS = ['PDF_QUEUE_TIMEOUT', 'PDF_RENDER_TIMEOUT'];
+function finishReceiptLater(orgId, paymentId, pending, { attempt = 0, retry = RECEIPT_RETRY, generate = receipts.generateReceipt } = {}) {
+  return Promise.resolve(pending).then(
+    () => 'generated',
+    (err) => {
+      // A render that ran past its limit retires its browser (pdfAdapter), so a fresh
+      // attempt runs on a new one; both are about load, not about this receipt.
+      if (err && RETRYABLE_RECEIPT_ERRORS.includes(err.code) && attempt < retry.attempts) {
+        return new Promise((r) => { const t = setTimeout(r, retry.delayMs); if (t.unref) t.unref(); })
+          .then(() => finishReceiptLater(orgId, paymentId, Promise.resolve().then(() => generate(orgId, paymentId)),
+            { attempt: attempt + 1, retry, generate }));
+      }
+      console.warn(`[payment-events] receipt for payment ${paymentId} was not generated: ${err && err.message}`);
+      return 'failed';
+    }
+  );
+}
 
 function withTimeout(promise, ms, message) {
   let timer;
@@ -79,12 +108,9 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
   // Rendered first because its context query is also the cheapest way to load
   // everything the later steps need.
   if (env.features.autoReceipts) {
+    const pending = receipts.generateReceipt(orgId, paymentId);
     try {
-      const result = await withTimeout(
-        receipts.generateReceipt(orgId, paymentId),
-        RECEIPT_TIMEOUT_MS,
-        'Receipt generation timed out; the payment was recorded without a receipt.'
-      );
+      const result = await withTimeout(pending, RECEIPT_TIMEOUT_MS, RECEIPT_TIMEOUT_MESSAGE);
       if (result.notFound) {
         outcome.receipt = 'failed: payment context not found';
       } else {
@@ -96,6 +122,12 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
       // important one. Losing the PDF must not lose the payment.
       console.warn('[payment-events] receipt generation failed:', err.message);
       outcome.receipt = `failed: ${err.message}`;
+      if (err.message === RECEIPT_TIMEOUT_MESSAGE) {
+        outcome.receipt = 'pending: still being generated; it is stored when done';
+        // Tracked so a test (or anything else) about to delete the workspace can wait for it
+        // (utils/inflight.js); the promise itself is unchanged and never rejects.
+        require('../utils/inflight').track(finishReceiptLater(orgId, paymentId, pending), 'receipt-render');
+      }
     }
   }
 
@@ -135,7 +167,9 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
     if (customer.email) {
       const defaultHtml = notify.emailShell({
         heading: 'Payment received',
-        intro: `We have received ${naira(payment.amount)} towards ${projectLine || 'your purchase'}. Your receipt is attached.`,
+        // Said only when it is true: a receipt still rendering is not attached.
+        intro: `We have received ${naira(payment.amount)} towards ${projectLine || 'your purchase'}. `
+          + (receipt?.pdf ? 'Your receipt is attached.' : `Your receipt is not attached to this email; ${settings.company_name || 'your developer'} can send it to you.`),
         rows: [
           ['Amount received', naira(payment.amount)],
           ['Installment', `${schedule.installment_number} of ${plan.number_of_installments}`],
@@ -143,7 +177,7 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
           ['Balance outstanding', naira(context.balance)],
         ],
         body: nextDueBlock(context),
-        footer: `${settings.company_name || 'Your developer'} · Keep this receipt for your records.`,
+        footer: `${settings.company_name || 'Your developer'} · Keep this ${receipt?.pdf ? 'receipt' : 'email'} for your records.`,
       });
       const defaultSubject = `Receipt for ${naira(payment.amount)} — ${projectLine || 'your purchase'}`;
 
@@ -519,4 +553,4 @@ async function maybeDeescalate(orgId, reservationId) {
   }
 }
 
-module.exports = { onPaymentRecorded, naira, formatDate };
+module.exports = { onPaymentRecorded, completeOutrightSale, naira, formatDate, finishReceiptLater, RECEIPT_TIMEOUT_MESSAGE };

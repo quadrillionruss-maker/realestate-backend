@@ -18,9 +18,11 @@
 // screen disagrees with. A buyer with no open balance, or one the caller may not
 // see a category for, is 'not_assessed' — which is never read as a good rating.
 const env = require('../config/env');
+const { isInstallmentPlan } = require('./saleKind');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const paymentStress = require('./paymentStressService');
 const { can } = require('../middleware/rbac');
+const aiUsage = require('./aiUsage');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
@@ -79,7 +81,7 @@ async function gatherPlanState(orgId, customerId, unitId, { canSeeStress = true 
   const { data: sameProjectReservations, error: projErr } = await supabaseAdmin
     .from('re_reservations')
     .select(`
-      id,
+      id, property_type,
       re_units!inner(project_id),
       re_installment_plans(number_of_installments, frequency, total_amount, status,
         re_installment_schedule(status))
@@ -93,6 +95,8 @@ async function gatherPlanState(orgId, customerId, unitId, { canSeeStress = true 
   let projectPlansTotal = 0;
   let projectPlansEverOverdue = 0;
   for (const reservation of sameProjectReservations || []) {
+    // An outright sale is a one-row plan, not a payment plan to compare against (saleKind.js).
+    if (!isInstallmentPlan(reservation)) continue;
     for (const plan of asArray(reservation.re_installment_plans)) {
       projectPlansTotal += 1;
       const everOverdue = (plan.re_installment_schedule || []).some((row) => row.status === 'overdue');
@@ -110,13 +114,14 @@ async function gatherPlanState(orgId, customerId, unitId, { canSeeStress = true 
   // since that is the one structural choice actually being recommended here.
   const { data: allPlans, error: allPlansErr } = await supabaseAdmin
     .from('re_installment_plans')
-    .select('number_of_installments, re_installment_schedule(status)')
+    .select('number_of_installments, re_reservations(property_type), re_installment_schedule(status)')
     .eq('organization_id', orgId);
   if (allPlansErr) throw allPlansErr;
 
   const bucketOf = (n) => (n <= 6 ? 'short (1-6 installments)' : n <= 12 ? 'medium (7-12 installments)' : 'long (13+ installments)');
   const buckets = new Map();
   for (const plan of allPlans || []) {
+    if (plan.re_reservations && !isInstallmentPlan(plan.re_reservations)) continue;
     const key = bucketOf(plan.number_of_installments);
     const entry = buckets.get(key) || { plans: 0, ever_overdue: 0 };
     entry.plans += 1;
@@ -230,7 +235,9 @@ async function recommendPlan(req) {
 
   let recommendation;
   let generatedBy = 'ai';
-  if (!env.openai.apiKey) {
+  // #19 (C2-M5): the workspace's stored daily allowance (config/aiCaps.js), taken before the call.
+  const quota = env.openai.apiKey ? await aiUsage.takeModelCall(req.orgId, 'plan_recommendation') : null;
+  if (!env.openai.apiKey || !quota.allowed) {
     recommendation = buildFallbackRecommendation(state);
     generatedBy = 'fallback';
   } else {
@@ -260,7 +267,12 @@ async function recommendPlan(req) {
     .single();
   if (error) throw error;
 
-  return data;
+  // Why it is rule-based, for the screen's one line (not stored): no key, today's
+  // allowance used up (#19), or the model failing.
+  const fallbackReason = generatedBy !== 'fallback' ? null
+    : !env.openai.apiKey ? 'not_configured'
+      : quota && !quota.allowed && quota.reason === 'daily_cap' ? 'daily_cap' : 'model_error';
+  return { ...data, fallback_reason: fallbackReason };
 }
 
 // Records whether the rep actually used the suggestion — accepted:true also

@@ -16,13 +16,15 @@
 //    A log the operator can edit is not evidence.
 
 const { supabaseAdmin } = require('../middleware/orgContext');
+const requestContext = require('../utils/requestContext');
 
-// Behind a proxy (Render, Cloudflare) req.ip is the proxy unless trust proxy is
-// set — server.js sets it. X-Forwarded-For is read as a fallback and only its
-// first entry is kept, since the rest are appended by intermediaries.
+// The caller's address as Express resolves it: server.js sets `trust proxy` to
+// the number of proxies in front (TRUST_PROXY_HOPS), so req.ip is the address
+// the nearest trusted proxy saw. Audit C1-M3: this used to take the LEFTMOST
+// X-Forwarded-For entry, which is whatever the client wrote — so the IP on an
+// audit entry, a session and a buyer's signature evidence could be any address
+// the caller chose. The rate limiter always used req.ip; now everything does.
 function callerIp(req) {
-  const forwarded = req.headers?.['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.length) return forwarded.split(',')[0].trim();
   return req.ip || req.socket?.remoteAddress || null;
 }
 
@@ -84,8 +86,30 @@ function auditSystem({
   });
 }
 
-async function write(entry) {
-  if (!entry.orgId || !entry.action || !entry.entityType) return;
+// Audit C1-M13: inside a platform administrator's impersonation session, an entry
+// that would name the owner as the person acting names the administrator instead —
+// "admin impersonating <owner>", actor kind 'admin', no actor id — and keeps the owner
+// it was done as in metadata.impersonation. Applied here, at the one write, so every
+// caller (audit(req, …) in a route, auditSystem(…) with actorKind 'user' inside a
+// service) is covered without knowing about it.
+function attributeImpersonation(entry) {
+  const imp = requestContext.impersonation();
+  if (!imp || entry.actorKind !== 'user') return entry;
+  return {
+    ...entry,
+    actorKind: 'admin',
+    actorId: null,
+    actorEmail: `admin impersonating ${imp.owner_email || 'the workspace owner'}`,
+    metadata: {
+      ...(entry.metadata || {}),
+      impersonation: { by: imp.by, owner_user_id: imp.owner_user_id || entry.actorId || null, owner_email: imp.owner_email || null },
+    },
+  };
+}
+
+async function write(rawEntry) {
+  if (!rawEntry.orgId || !rawEntry.action || !rawEntry.entityType) return;
+  const entry = attributeImpersonation(rawEntry);
 
   try {
     await supabaseAdmin.from('re_audit_log').insert({
@@ -112,4 +136,4 @@ async function write(entry) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isUuid = (value) => typeof value === 'string' && UUID.test(value);
 
-module.exports = { audit, auditSystem, callerIp, isUuid };
+module.exports = { audit, auditSystem, callerIp, isUuid, attributeImpersonation };

@@ -18,10 +18,11 @@
 //   5. Later, with no one asking.              anonymiseDue()     → the daily
 //      job anonymises a partially-erased buyer once the retention period ends,
 //      and deletes their stored PDFs (receipts, letters, escrow files, snag
-//      photos) from Storage, and clears the signature image and signing IP
-//      captured on their documents, and that IP from the signing's audit entry
-//      (migrations/102). During retention no file
-//      and no signature is touched.
+//      photos) from Storage — every earlier render of each and a voided
+//      receipt's file too, by the buyer's folders (migrations/129) — and clears
+//      the signature image and signing IP captured on their documents, and that
+//      IP from the signing's audit entry (migrations/102). During retention no
+//      file and no signature is touched. A hard delete removes the same folders.
 //
 // ── Who may do what ────────────────────────────────────────────────────────
 // Steps 2–4 are 'erasure.review', owner only (permissions.js, enforced by the
@@ -43,7 +44,7 @@ const env = require('../config/env');
 const approvals = require('./approvalService');
 const policy = require('./ndprPolicy');
 const { audit, auditSystem } = require('./auditService');
-const { removePrivateObjects } = require('./documentStorage');
+const { removePrivateObjects, removeObjectsUnder } = require('./documentStorage');
 const contactChange = require('./contactChangeService');
 
 const MIGRATION_HINT = 'Erasure needs migration 100_ndpr_compliance.sql applied to this database.';
@@ -311,6 +312,20 @@ async function storagePathsForBuyer(orgId, customerId) {
   return (items || []).map((i) => i.photo_url);
 }
 
+// Every Storage folder that holds a file of this buyer's (migrations/129): each
+// of their documents' folders, so older renders and a voided receipt's file go
+// too, plus their reservation, escrow and snag folders. Ids only. Until 129 is
+// applied the function is missing and only the paths a row points at are
+// removed, as before.
+async function storagePrefixesForBuyer(orgId, customerId) {
+  const { data, error } = await supabaseRaw.rpc('re_buyer_storage_prefixes', { p_org: orgId, p_customer: customerId });
+  if (error) {
+    if (isMissingMigration(error)) return [];
+    throw error;
+  }
+  return Array.isArray(data) ? data : [];
+}
+
 async function execute(req, requestId) {
   const row = await getErasureRequest(req.orgId, requestId);
   if (row.status !== 'approved') throw httpError(409, 'Approve the request before carrying it out.');
@@ -337,6 +352,7 @@ async function execute(req, requestId) {
   let outcome;
   let retentionUntilDate = null;
   let storage = { removed: 0, failed: [] };
+  let folders = { removed: 0, failed: [] };
 
   try {
     // A phone number or email the buyer proposed from the portal and nobody has
@@ -348,11 +364,17 @@ async function execute(req, requestId) {
     retentionUntilDate = preview.retention.until;
 
     if (mode === 'hard_delete') {
+      // Read before the delete: afterwards the rows that name the folders are gone.
       const paths = await storagePathsForBuyer(req.orgId, customerId);
+      const prefixes = await storagePrefixesForBuyer(req.orgId, customerId);
       outcome = await rpc('re_hard_delete_buyer', { p_org: req.orgId, p_customer: customerId });
       // After the database commit, never before: a file that outlives its row
       // is a leak we can report; a row that outlives its file is a broken record.
       storage = await removePrivateObjects(paths);
+      folders = await removeObjectsUnder(prefixes);
+      if (folders.failed.length) {
+        console.error(`[erasure] buyer ${shortId(customerId)}: ${folders.failed.length} storage folder(s) could not be cleared: ${folders.failed.join(', ')}`);
+      }
     } else {
       outcome = await rpc('re_erase_buyer_partial', {
         p_org: req.orgId, p_customer: customerId, p_anonymise_after: retentionUntilDate,
@@ -375,8 +397,9 @@ async function execute(req, requestId) {
     deleted: outcome.deleted || null,
     // Rows kept without the person (migrations/116): sales inquiries.
     anonymised: outcome.anonymised || null,
-    storage_removed: storage.removed,
+    storage_removed: storage.removed + folders.removed,
     storage_failed: storage.failed.length,
+    storage_folders_failed: folders.failed.length,
   };
   await supabaseRaw.from('re_approval_requests')
     .update({ execution_result: result }).eq('id', row.id).eq('organization_id', req.orgId);
@@ -424,11 +447,25 @@ async function anonymiseDue({ batch = ANONYMISE_BATCH } = {}) {
       // after that commit. Whatever Storage refuses is named in the log — the
       // paths are ids, not personal data — so it can be removed by hand.
       const storage = await removePrivateObjects(outcome.storage_paths || []);
-      filesRemoved += storage.removed;
-      filesFailed += storage.failed.length;
       if (storage.failed.length) {
         console.error(`[erasure] buyer ${shortId(buyer.id)}: ${storage.failed.length} stored file(s) could not be removed: ${storage.failed.join(', ')}`);
       }
+      // Then everything else in the buyer's folders (migrations/129): older
+      // renders of each document and the file of a voided receipt, which no row
+      // points at any more. The anonymisation has committed, so a failure here is
+      // reported, never counted as a failed anonymisation.
+      let folders = { removed: 0, failed: [] };
+      try {
+        folders = await removeObjectsUnder(await storagePrefixesForBuyer(buyer.organization_id, buyer.id));
+      } catch (err) {
+        folders = { removed: 0, failed: ['(could not read the folders)'] };
+        console.error(`[erasure] buyer ${shortId(buyer.id)}: could not read their storage folders:`, err.message);
+      }
+      if (folders.failed.length) {
+        console.error(`[erasure] buyer ${shortId(buyer.id)}: ${folders.failed.length} storage folder(s) could not be cleared: ${folders.failed.join(', ')}`);
+      }
+      filesRemoved += storage.removed + folders.removed;
+      filesFailed += storage.failed.length;
       await auditSystem({
         orgId: buyer.organization_id,
         action: 'buyer.anonymised',
@@ -436,8 +473,9 @@ async function anonymiseDue({ batch = ANONYMISE_BATCH } = {}) {
         entityId: buyer.id,
         summary: `Buyer #${shortId(buyer.id)} anonymised: the retention period has ended`,
         metadata: {
-          files_removed: storage.removed,
+          files_removed: storage.removed + folders.removed,
           files_failed: storage.failed.length,
+          folders_failed: folders.failed.length,
           documents_cleared: outcome.documents_cleared || 0,
           signatures_cleared: outcome.signatures_cleared || 0,
           audit_ips_cleared: outcome.audit_ips_cleared || 0,

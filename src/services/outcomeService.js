@@ -19,6 +19,7 @@
 
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosToday, lagosParts } = require('./overdueService');
+const { isInstallmentPlan } = require('./saleKind');
 const { mapWithConcurrency } = require('../utils/concurrency');
 
 // The awaiting-payment window. The commissioning spec's own body text said
@@ -82,13 +83,16 @@ async function snapshotBuyerContext(orgId, customerId, reservationId) {
   ]);
 
   let escalationStage = null;
+  let outright = false;
   if (reservationId) {
     const { data: reservation } = await supabaseAdmin
-      .from('re_reservations').select('escalation_stage').eq('id', reservationId).eq('organization_id', orgId).maybeSingle();
+      .from('re_reservations').select('escalation_stage, property_type').eq('id', reservationId).eq('organization_id', orgId).maybeSingle();
     escalationStage = reservation?.escalation_stage || null;
+    outright = reservation ? !isInstallmentPlan(reservation) : false;
   }
 
-  const oldestDueDate = oldestOverdue.data?.[0]?.due_date || null;
+  // An outright sale is never overdue (saleKind.js); a row flagged before that rule is not read as lateness.
+  const oldestDueDate = outright ? null : (oldestOverdue.data?.[0]?.due_date || null);
 
   return {
     buyer_credit_score_at_action: customer?.credit_score ?? null,

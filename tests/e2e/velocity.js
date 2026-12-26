@@ -25,12 +25,16 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const { quiesce } = require('./support/quiesce'); // wait for background work before deleting (support/quiesce.js)
+const { approveIfPending } = require('./support/signupApproval');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
 const OUT = path.join(REPO, 'test-results', 'e2e');
 fs.mkdirSync(OUT, { recursive: true });
-const PROD_REF = 'zerxjalgbsftiwhtiaim';
+const projectRefs = require('../../src/config/projectRefs'); // the ONE place the project refs are written (src/config/projectRefs.js)
+const { stagingChildEnv } = require('../../src/config/stagingGuard'); // a staging server must not inherit production's keys (item 6)
+const PROD_REF = projectRefs.PRODUCTION_REF;
 const PORT = Number(process.env.E2E_PORT) || 4001;
 const WEB_PORT = PORT + 1;
 const BASE = `http://localhost:${PORT}`;
@@ -147,7 +151,7 @@ async function assertGone({ userIds, orgIds, emails, groupId }) {
   const startServer = async () => {
     server = spawn(process.execPath, ['-r', 'dotenv/config', 'server.js'], {
       cwd: REPO,
-      env: { ...process.env, PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging', RE_DISABLE_CRON: 'true', ADMIN_SECRET, NODE_ENV: 'development', ALLOWED_ORIGINS: WEB, ...childEnv },
+      env: stagingChildEnv(process.env, { PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging', RE_DISABLE_CRON: 'true', SIGNUP_LIMIT_PER_IP_PER_HOUR: '1000', ADMIN_SECRET, NODE_ENV: 'development', ALLOWED_ORIGINS: WEB, ...childEnv }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     server.stdout.on('data', (d) => { serverLog += d; });
@@ -178,6 +182,7 @@ async function assertGone({ userIds, orgIds, emails, groupId }) {
     const register = async (key, label) => {
       const email = `e2e-vel-${key}-${tag}@example.com`;
       const reg = must(await api('POST', '/auth/register', { body: { email, password: PASSWORD, full_name: label, company_name: 'Velocity Co', accepted_terms: true } }), `register ${key}`);
+      await approveIfPending(api, ADMIN_SECRET, reg);   // migrations/134
       const id = reg.user?.id || JSON.parse(Buffer.from(reg.token.split('.')[1], 'base64url').toString()).sub;
       people[key] = { email, id, token: reg.token };
     };
@@ -190,8 +195,10 @@ async function assertGone({ userIds, orgIds, emails, groupId }) {
       return id;
     };
     const invite = async (ownerKey, org, key, role) => {
-      must(await api('POST', '/re/settings/team/invite', { token: people[ownerKey].token, workspace: org, body: { email: people[key].email, role } }), `invite ${key}`);
+      const inv = must(await api('POST', '/re/settings/team/invite', { token: people[ownerKey].token, workspace: org, body: { email: people[key].email, role } }), `invite ${key}`);
       people[key].token = must(await api('POST', '/auth/login', { body: { email: people[key].email, password: PASSWORD } }), `login ${key}`).token;
+      // An invitee gets a seat only by using the link, even with an account already.
+      must(await api('POST', '/auth/invite/accept', { token: people[key].token, body: { token: /token=([0-9a-f]{64})/.exec(inv.invite_url)[1] } }), `accept ${key}`);
     };
     await register('owner', 'Velocity Owner');
     for (const [k, label] of [['director', 'Vel Director'], ['repA', 'Ada Rep'], ['repB', 'Bola Rep'], ['collections', 'Vel Collections'], ['documentation', 'Vel Documentation'], ['bm', 'Vel Branch']]) await register(k, label);
@@ -255,6 +262,8 @@ async function assertGone({ userIds, orgIds, emails, groupId }) {
     await inBatches(of('insp').slice(0, 3), 3, async (m) => must(await api('POST', `/re/inquiries/${m.id}/lost`, { ...o, body: { loss_reason: 'not_ready' } }), 'lost'));
 
     // res 1..6: 1 paid and completed, 2-3 paid, 4-5 unpaid, 6 cancelled.
+    // Migration 125: closing a reservation that has money recorded needs a reason of at least 10
+    // characters (CLOSE_REASON_REQUIRED), and cancelling it also needs an outcome (CLOSE_OUTCOME_REQUIRED).
     const res = of('res');
     const reservations = [];
     for (const [k, m] of res.entries()) {
@@ -268,8 +277,8 @@ async function assertGone({ userIds, orgIds, emails, groupId }) {
       must(await api('POST', `/re/payments/${first.id}/record`, { ...o, body: { amount: 300000, method: 'bank_transfer' } }), 'payment');
     };
     for (const k of [0, 1, 2]) await pay(reservations[k]);
-    must(await api('PATCH', `/re/reservations/${reservations[0]}/status`, { ...o, body: { status: 'completed' } }), 'complete');
-    must(await api('PATCH', `/re/reservations/${reservations[5]}/status`, { ...o, body: { status: 'cancelled' } }), 'cancel');
+    must(await api('PATCH', `/re/reservations/${reservations[0]}/status`, { ...o, body: { status: 'completed', reason: 'Closed by the velocity test after a recorded payment' } }), 'complete');
+    must(await api('PATCH', `/re/reservations/${reservations[5]}/status`, { ...o, body: { status: 'cancelled', outcome: 'refunded', reason: 'Cancelled by the velocity test, nothing was paid' } }), 'cancel');
 
     // A reservation with no inquiry, and one brought in by an import.
     const buyer = async (name, phone) => { const c = must(await api('POST', '/re/customers', { ...o, body: { full_name: name, phone } }), name); return c.id || c.customer?.id; };
@@ -471,7 +480,7 @@ async function assertGone({ userIds, orgIds, emails, groupId }) {
         require('./src/services/salesVelocityService').runDailySnapshots()
           .then((r) => { process.stdout.write('\\nJOB ' + JSON.stringify(r) + '\\n'); process.exit(0); })
           .catch((e) => { console.error(e.message); process.exit(1); });`;
-      const child = spawn(process.execPath, ['-r', 'dotenv/config', '-e', code], { cwd: REPO, env: { ...process.env, DOTENV_CONFIG_PATH: '.env.staging', ...childEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(process.execPath, ['-r', 'dotenv/config', '-e', code], { cwd: REPO, env: stagingChildEnv(process.env, { DOTENV_CONFIG_PATH: '.env.staging', ...childEnv }), stdio: ['ignore', 'pipe', 'pipe'] });
       let out = ''; let err = '';
       child.stdout.on('data', (d) => { out += d; });
       child.stderr.on('data', (d) => { err += d; });
@@ -511,7 +520,7 @@ async function assertGone({ userIds, orgIds, emails, groupId }) {
         const inFlight = new Set();
         const calls = [];
         page.on('request', (rq) => {
-          if (/localhost:4000|onrender\.com|zerxjalgbsftiwhtiaim/.test(rq.url())) browserProblems.push({ who, kind: 'escaped', url: rq.url() });
+          if (projectRefs.productionEscapePattern().test(rq.url())) browserProblems.push({ who, kind: 'escaped', url: rq.url() });
           if (rq.url().startsWith(API)) { inFlight.add(rq); calls.push(`${rq.method()} ${rq.url().replace(API, '')}`); }
         });
         page.on('requestfinished', (rq) => {
@@ -569,7 +578,10 @@ async function assertGone({ userIds, orgIds, emails, groupId }) {
       let body = await text(b);
       check('1280px: the four stage conversions and the potential bottleneck are on screen',
         ['60%', '25%', '66.7%'].every((x) => body.includes(x)) && /Potential bottleneck: only 25% of inquiries at Inspection reached Reservation/.test(body), body.slice(0, 500));
-      check('1280px: agents are ranked by name, strongest first', body.indexOf('Chidi Top') > 0 && body.indexOf('Chidi Top') < body.indexOf('Efe Low'));
+      // The names also appear in "Time to reservation → By agent" further up (a different order, by
+      // average days), so the first match is not the ranking. Read the Agents card on its own.
+      const agentsCard = await b.page.locator('#app .vel-agents').first().innerText().catch(() => '');
+      check('1280px: agents are ranked by name, strongest first', agentsCard.indexOf('Chidi Top') > 0 && agentsCard.indexOf('Chidi Top') < agentsCard.indexOf('Dayo Middle') && agentsCard.indexOf('Dayo Middle') < agentsCard.indexOf('Efe Low'), agentsCard.slice(0, 300));
       let l = await layout(b);
       check('1280px: no sideways scroll, no table cut off, nothing reads undefined or NaN', clean(l), l);
       await shot(b, '1280-spec');
@@ -700,6 +712,7 @@ async function assertGone({ userIds, orgIds, emails, groupId }) {
           if (cleared.error) throw new Error(`could not unassign the test reservations: ${cleared.error.message}`);
         }
       }
+      await quiesce({ base: BASE, adminSecret: ADMIN_SECRET });
       for (const id of all) {
         const del = await api('DELETE', `/admin/users/${id}`, { admin: ADMIN_SECRET });
         if (del.status < 200 || del.status >= 300) throw new Error(`DELETE /admin/users/${id} → HTTP ${del.status} ${JSON.stringify(del.body).slice(0, 300)}`);

@@ -11,18 +11,24 @@
 const { supabaseAdmin } = require('../middleware/orgContext');
 const notify = require('./notificationService');
 const { mapWithConcurrency } = require('../utils/concurrency');
+const quietHours = require('./quietHoursService');
 
 const SWEEP_CONCURRENCY = 8;
 
+// A rep's own scheduled messages. A message HELD for quiet hours (source 'quiet_hours',
+// audit C2-L1) is a row here too but not one a rep wrote, so it is not listed. Read with
+// '*' so this works before and after migrations/133 adds the source column.
 async function listForCustomer(orgId, customerId) {
   const { data, error } = await supabaseAdmin
     .from('re_scheduled_messages')
-    .select('id, message, scheduled_for, sent_at, status, created_at, users:created_by(full_name, email)')
+    .select('*, users:created_by(full_name, email)')
     .eq('organization_id', orgId)
     .eq('customer_id', customerId)
     .order('scheduled_for', { ascending: false });
   if (error) throw error;
-  return data || [];
+  return (data || [])
+    .filter((row) => (row.source || 'staff') === 'staff')
+    .map(({ id, message, scheduled_for, sent_at, status, created_at, users }) => ({ id, message, scheduled_for, sent_at, status, created_at, users }));
 }
 
 async function schedule(orgId, { customerId, message, scheduledFor, createdBy }) {
@@ -83,14 +89,18 @@ function badRequest(message) {
 // outcome: mark the row 'failed' and file a task so a human sends it by
 // hand — the spec's own fallback, just triggered by anything other than a
 // confirmed send, not only a missing key.
-async function checkScheduledMessages() {
-  const nowIso = new Date().toISOString();
+//
+// Audit C2-L1: the same sweep sends messages HELD for quiet hours (source 'quiet_hours',
+// any channel — see quietHoursService), and it sends nothing — of either kind — while the
+// row's workspace is inside its quiet hours: the row stays pending and goes at the first
+// sweep after the window ends. A held message that fails or is over the daily cap files
+// no task (it was an automatic nudge, not something a rep wrote).
+async function checkScheduledMessages(now = new Date()) {
+  const nowIso = now.toISOString();
 
   const { data, error } = await supabaseAdmin
     .from('re_scheduled_messages')
-    .select(`
-      id, organization_id, customer_id, message, scheduled_for,
-      re_customers(full_name, phone, whatsapp_opt_out)`)
+    .select('*, re_customers(full_name, phone, email, whatsapp_opt_out)')
     .eq('status', 'pending')
     .lte('scheduled_for', nowIso);
   if (error) throw error;
@@ -98,9 +108,21 @@ async function checkScheduledMessages() {
   let sent = 0;
   let failed = 0;
   let optedOut = 0;
+  let waiting = 0;
+  let capped = 0;
+  const settingsByOrg = new Map();
+  const quietFor = async (orgId) => {
+    if (!settingsByOrg.has(orgId)) settingsByOrg.set(orgId, await quietHours.settingsFor(orgId).catch(() => null));
+    const settings = settingsByOrg.get(orgId);
+    return Boolean(settings && quietHours.isQuietAt(now, settings));
+  };
 
   await mapWithConcurrency(data || [], SWEEP_CONCURRENCY, async (row) => {
     const customer = row.re_customers || {};
+    const source = row.source || 'staff';
+    const channel = row.channel || 'whatsapp';
+
+    if (await quietFor(row.organization_id)) { waiting += 1; return; }
 
     // FEATURE — WhatsApp payment collection loop / opt-out enforcement.
     // "Excluded from ALL automated messages" has to mean this sweep too,
@@ -111,7 +133,7 @@ async function checkScheduledMessages() {
     // Cancelled, not failed: nothing went wrong, and filing the usual
     // fallback task below would mean asking a rep to chase down someone who
     // explicitly asked not to be messaged — the opposite of honouring STOP.
-    if (customer.whatsapp_opt_out) {
+    if (channel === 'whatsapp' && customer.whatsapp_opt_out) {
       await supabaseAdmin
         .from('re_scheduled_messages')
         .update({ status: 'cancelled' })
@@ -120,29 +142,45 @@ async function checkScheduledMessages() {
       return;
     }
 
-    const result = customer.phone
-      ? await notify.sendWhatsApp({
-          orgId: row.organization_id,
-          to: customer.phone,
-          body: row.message,
-          template: 'scheduled_message',
-          relatedType: 're_scheduled_messages',
-          relatedId: row.id,
-          initiator: 'automated', customerId: row.customer_id,
-        })
-      : { status: 'skipped', reason: 'no phone on file' };
+    // Counted towards the buyer's day; limited only if it was held from a capped sender.
+    const auto = { capped: Boolean(row.capped), cleared: true };
+    const common = {
+      orgId: row.organization_id,
+      template: row.template || 'scheduled_message',
+      relatedType: row.related_type || 're_scheduled_messages',
+      relatedId: row.related_id || row.id,
+      customerId: row.customer_id,
+      automation: auto,
+    };
+    let result;
+    if (channel === 'email') {
+      result = customer.email
+        ? await notify.sendEmail({ ...common, to: customer.email, subject: row.subject || 'Message', html: row.message })
+        : { status: 'skipped', reason: 'no email on file' };
+    } else if (channel === 'sms') {
+      result = customer.phone
+        ? await notify.sendSms({ ...common, to: customer.phone, body: row.message })
+        : { status: 'skipped', reason: 'no phone on file' };
+    } else {
+      result = customer.phone
+        ? await notify.sendWhatsApp({ ...common, customerId: row.customer_id, to: customer.phone, body: row.message, initiator: 'automated' })
+        : { status: 'skipped', reason: 'no phone on file' };
+    }
 
     const wasSent = result.status === 'sent';
+    const overCap = result.code === 'daily_cap';
     await supabaseAdmin
       .from('re_scheduled_messages')
-      .update({ status: wasSent ? 'sent' : 'failed', sent_at: wasSent ? new Date().toISOString() : null })
+      .update({ status: wasSent ? 'sent' : overCap ? 'cancelled' : 'failed', sent_at: wasSent ? new Date().toISOString() : null })
       .eq('id', row.id);
 
     if (wasSent) {
       sent += 1;
       return;
     }
+    if (overCap) { capped += 1; return; }
     failed += 1;
+    if (source === 'quiet_hours') return;
 
     const { error: taskError } = await supabaseAdmin.from('re_tasks').insert({
       organization_id: row.organization_id,
@@ -154,7 +192,7 @@ async function checkScheduledMessages() {
     if (taskError) console.warn('[scheduled-messages] could not file fallback task:', taskError.message);
   });
 
-  return { evaluated: (data || []).length, sent, failed, opted_out: optedOut };
+  return { evaluated: (data || []).length, sent, failed, opted_out: optedOut, waiting_for_quiet_hours: waiting, over_daily_cap: capped };
 }
 
 module.exports = { listForCustomer, schedule, cancel, checkScheduledMessages };

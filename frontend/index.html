@@ -44,10 +44,9 @@
        Black is loaded for headline moments only (--display): the greeting,
        page titles, the gate — never body text. IBM Plex Mono is untouched:
        every money figure in the app still renders in it. portal.html and
-       sign.html import the same three. -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;500;600;700&family=Archivo+Black&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+       sign.html import the same three, all served from fonts/ on our own
+       origin (audit C3-L8): no page asks a font host for anything. -->
+  <link rel="stylesheet" href="fonts/fonts.css">
   <link rel="stylesheet" href="./realestate.css">
 
   <!-- Sets window.__API_BASE__. A separate file rather than an inline block
@@ -269,8 +268,8 @@
 
         <div class="field">
           <label for="tfa-login-code">Code</label>
-          <input class="input mono" id="tfa-login-code" inputmode="numeric" autocomplete="one-time-code"
-                 maxlength="6" placeholder="123456" required>
+          <input class="input mono" id="tfa-login-code" autocomplete="one-time-code" autocapitalize="characters"
+                 maxlength="11" placeholder="123456 or ABCDE-12345" required>
         </div>
 
         <p class="field-hint">Lost your device? Use one of your backup codes instead.</p>
@@ -284,6 +283,29 @@
         </div>
       </form>
 
+      <!-- Continuing with Google for the first time (audit C1-H4): no account
+           is created, and an older Google account is not signed in, until the
+           Terms are accepted here. -->
+      <form id="form-google-terms" novalidate hidden>
+        <h1 class="gate-title">Continue with Google</h1>
+        <p class="gate-sub">One step before your workspace is ready.</p>
+
+        <label class="gate-consent" for="google-accept-terms">
+          <input type="checkbox" id="google-accept-terms" required>
+          <span>I agree to Archta's
+            <a href="/terms.html" target="_blank" rel="noopener">Terms &amp; Conditions</a> and
+            <a href="/privacy.html" target="_blank" rel="noopener">Privacy Policy</a>.</span>
+        </label>
+
+        <p class="field-error hidden" id="google-terms-error" role="alert"></p>
+
+        <button class="btn primary block lg mt-1" type="submit" id="google-terms-submit">Continue</button>
+
+        <div class="gate-foot">
+          <button class="link-quiet" type="button" id="link-google-terms-cancel">Back to sign in</button>
+        </div>
+      </form>
+
     </div>
 
     <!-- Item 25 — outside .gate-card on purpose: this stays visible across
@@ -291,6 +313,23 @@
          itself is set once in realestate.js's wireGate() — no inline
          <script>, same CSP reasoning config.js's own header explains. -->
     <p class="gate-footer-line">© <span class="gate-footer-year"></span> Archta | All rights reserved.</p>
+  </section>
+</main>
+
+<!-- ══ WAITING FOR APPROVAL ══════════════════════════════════════════════
+     A new sign-up's own workspace waits for the platform operator (migrations/134). Signed in,
+     but every workspace request is a 403 until it is approved, so this stands in for the app.
+     Filled by realestate.js's showWaiting(). -->
+<main class="waiting" id="waiting" hidden aria-labelledby="waiting-title">
+  <section class="waiting-card">
+    <div class="waiting-mark"><span aria-hidden="true">◆</span> Archta</div>
+    <h1 class="waiting-title" id="waiting-title">Waiting for approval</h1>
+    <p class="waiting-text" id="waiting-text"></p>
+    <p class="waiting-who" id="waiting-who"></p>
+    <div class="btn-row">
+      <button class="btn primary" type="button" id="btn-waiting-check">Check again</button>
+      <button class="btn" type="button" id="btn-waiting-signout">Sign out</button>
+    </div>
   </section>
 </main>
 
@@ -353,6 +392,7 @@
              realestate.js) don't list it, so it hides for them like any
              other item they can't use. -->
         <a class="nav-item" href="#/intelligence" data-nav="intelligence"><span class="ico"><svg class="nav-ico-svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6L4.5 10.5l5.6-1.9z"/><path d="M19 16v4M17 18h4"/></svg></span> Intelligence</a>
+        <a class="nav-item" href="#/plan" data-nav="plan"><span class="ico">◐</span> Plan and usage</a>
         <a class="nav-item" href="#/settings" data-nav="settings"><span class="ico">⚙</span> Settings</a>
       </div>
     </nav>
@@ -412,6 +452,13 @@
         <button class="icon-btn signout-icon-btn" id="btn-signout-icon" type="button" aria-label="Sign out">⎋</button>
       </div>
     </header>
+
+    <!-- Plans (migrations/120): grace, lapsed, and a limit at 80% / 100%. Drawn by
+         realestate.js's refreshPlan(); hidden whenever there is nothing to say. -->
+    <div class="impersonation-banner" id="impersonation-banner" role="status" hidden></div>
+    <div class="plan-banner" id="plan-banner" role="status" hidden></div>
+    <!-- Audit C1-L15: the workspace requires two-factor sign-in and this account has none. -->
+    <div class="plan-banner is-danger" id="twofactor-banner" role="alert" hidden></div>
 
     <div class="page" id="view"></div>
   </div>
@@ -508,7 +555,7 @@
   </div>
   <div class="ai-chat-messages" id="ai-chat-messages"></div>
   <form class="ai-chat-input-row" id="ai-chat-form">
-    <textarea id="ai-chat-input" rows="1" placeholder="Ask about your business… (or type /clear)" autocomplete="off"></textarea>
+    <textarea id="ai-chat-input" rows="1" aria-label="Ask Archta Intelligence" placeholder="Ask about your business… (or type /clear)" autocomplete="off"></textarea>
     <button class="btn primary" id="ai-chat-send" type="submit">Send</button>
   </form>
 </aside>
@@ -517,6 +564,8 @@
 <div id="overlay"></div>
 
 <script src="./phone.js"></script>
+<script src="./amount.js"></script>
+<script src="./brand.js"></script>
 <script src="./realestate.js"></script>
 <script src="./offline-queue.js"></script>
 <script src="./screens.js"></script>

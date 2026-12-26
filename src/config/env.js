@@ -4,7 +4,22 @@
 // "refuse to boot" check is a separate call: server.js runs it at startup,
 // while tests and one-off scripts can require modules without tripping it.
 
-require('dotenv').config();
+// Which file is the configuration? When DOTENV_CONFIG_PATH names one (a staging run:
+// `node -r dotenv/config` with DOTENV_CONFIG_PATH=.env.staging), THAT file and nothing else.
+// This used to be a bare dotenv.config(), which always reads ./.env as well, so a staging
+// process still took every key its own file lacked from the production .env beside it.
+// With no DOTENV_CONFIG_PATH it is ./.env, exactly as before. Values already in the
+// environment always win, in both cases.
+const loadedEnvFile = require('dotenv').config(process.env.DOTENV_CONFIG_PATH ? { path: process.env.DOTENV_CONFIG_PATH } : undefined);
+
+const { flagOn } = require('./jobGuard');
+
+// A process on the STAGING database must not carry production's keys, pings or alert address
+// (stagingGuard.js says why and exactly what is removed). Done here, before the config object is
+// built, so nothing below ever sees them. Names only are printed, never a value. On any other
+// database this does nothing.
+const stagingIsolation = require('./stagingGuard').isolateStaging(process.env, loadedEnvFile.parsed || {});
+for (const line of stagingIsolation.warnings) console.warn(`[env] ${line}`);
 
 const REQUIRED = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'JWT_SECRET'];
 
@@ -24,8 +39,29 @@ function posInt(raw, fallback) {
 
 const env = {
   port: parseInt(process.env.PORT || '4000', 10),
+  // How many proxies stand in front of the API (Render's own: 1). req.ip — every
+  // rate limit, the audit log's IP, sessions, signature evidence — is read that
+  // many hops back from the right of X-Forwarded-For. Too few: every visitor
+  // shares a proxy's address; too many: the visitor picks their own. See
+  // middleware/proxyCheck.js and GET /api/admin/proxy-check (audit C1-M15).
+  trustProxyHops: posInt(process.env.TRUST_PROXY_HOPS, 1),
   nodeEnv: process.env.NODE_ENV || 'development',
   isDev: process.env.NODE_ENV !== 'production',
+  // Audit C1-L11: a 5xx answer carries the error's message and stack ONLY when this is
+  // exactly "true" — never because NODE_ENV is unset or misspelt. For a local debugging
+  // session; never on a server anyone else can reach.
+  debugErrors: process.env.RE_DEBUG_ERRORS === 'true',
+
+  // The migration guard (services/schemaGuard.js, middleware/migrationGate.js): is the database as new
+  // as the code? It always REPORTS (boot log, /health, Admin → Health, a 503 naming the migration when
+  // a request hits a missing object). It REFUSES traffic — /health 503, every /api request 503 — where
+  // `enforce` is on: always in production, and wherever RE_ENFORCE_MIGRATION_GATE is on (every staging
+  // test server gets it from stagingChildEnv). `skip` (RE_SKIP_MIGRATION_GATE) is the emergency
+  // override: report, never refuse. Both fail safe through jobGuard.flagOn.
+  schemaGuard: {
+    enforce: process.env.NODE_ENV === 'production' || flagOn(process.env.RE_ENFORCE_MIGRATION_GATE),
+    skip: flagOn(process.env.RE_SKIP_MIGRATION_GATE),
+  },
 
   supabase: {
     url: process.env.SUPABASE_URL,
@@ -94,6 +130,19 @@ const env = {
     })(),
   },
 
+  // Plans (config/plans.js). How many workspaces may hold the founding-customer price
+  // lock; 0–1000, anything else falls back to the default in plans.js. Read per use so a
+  // test (or a restart-free change of env in a script) sees the current value.
+  plans: {
+    foundingLockCap: (() => {
+      const fallback = require('./plans').DEFAULT_FOUNDING_LOCK_CAP;
+      const raw = process.env.FOUNDING_LOCK_CAP;
+      if (raw === undefined || raw === '') return fallback;
+      const n = parseInt(raw, 10);
+      return Number.isInteger(n) && n >= 0 && n <= 1000 ? n : fallback;
+    })(),
+  },
+
   // Transactional email. Absent → notifications are recorded as 'skipped'
   // rather than failing the request that triggered them.
   resend: {
@@ -101,10 +150,14 @@ const env = {
     from: process.env.RESEND_FROM || '',
   },
 
-  // Termii: Nigerian SMS, cheaper than Twilio locally and with local support.
-  termii: {
-    apiKey: process.env.TERMII_API_KEY || '',
-    senderId: process.env.TERMII_SENDER_ID || 'Archta',
+  // Termii (SMS) has NO platform account (#19, audit C2-H2): a workspace sends SMS only with
+  // its own key and sender ID (Settings → Notifications → SMS). TERMII_API_KEY and
+  // TERMII_SENDER_ID are no longer read; setting them changes nothing.
+
+  // Bulk campaigns: the most buyers one campaign may reach (#19). A larger audience is
+  // refused before anything is sent; split it by project or by payment stress.
+  campaigns: {
+    maxRecipients: posInt(process.env.CAMPAIGN_MAX_RECIPIENTS, 1000),
   },
 
   // WhatsApp Business (Meta Cloud API) — what is configured for the WHOLE
@@ -183,7 +236,11 @@ const env = {
   },
 
   cron: {
-    disabled: process.env.RE_DISABLE_CRON === 'true',
+    // An off-switch fails safe (jobGuard.flagOn): 'true', '1', 'yes' and 'on' in any case.
+    // It used to be exactly 'true', so `RE_DISABLE_CRON=True` left every job running.
+    // Whether jobs START is decided by jobs/daily.js start() through jobGuard, which re-reads
+    // the variable at that moment; this value is for the code that only wants to describe it.
+    disabled: flagOn(process.env.RE_DISABLE_CRON),
     schedule: process.env.RE_BRIEF_CRON || '0 7 * * *',
     // The post-cutoff marking-only sweep — see overdueService for why the day
     // needs both a 07:00 and an 18:05 run.
@@ -194,6 +251,22 @@ const env = {
     scheduledMessagesSchedule: process.env.RE_SCHEDULED_MESSAGES_CRON || '0 * * * *',
     // Sales Velocity snapshots and recommendations, after the 07:00 job has settled the day.
     salesVelocitySchedule: process.env.RE_SALES_VELOCITY_CRON || '30 7 * * *',
+    // Platform alerts (migrations/135, services/platformAlerts.js): the check cycle, and the
+    // daily digest to ADMIN_NOTIFY_EMAIL.
+    alertsSchedule: process.env.RE_ALERTS_CRON || '*/5 * * * *',
+    alertsDigestSchedule: process.env.RE_ALERTS_DIGEST_CRON || '30 8 * * *',
+  },
+
+  // Platform alerts (migrations/135). The size limits are the Supabase plan's: the defaults
+  // are the Free plan's (500 MB database, 1 GB Storage), so an unset value alerts early rather
+  // than never — set both on a paid plan. HEALTHCHECK_PING_URL is a dead-man's switch (for
+  // example a healthchecks.io check), fetched after each successful job run and alert cycle;
+  // it is a secret and is never logged or shown.
+  alerts: {
+    emailsPerHour: Math.min(100, posInt(process.env.ALERT_EMAILS_PER_HOUR, 6)),
+    dbLimitMb: posInt(process.env.PLATFORM_DB_LIMIT_MB, 500),
+    storageLimitMb: posInt(process.env.PLATFORM_STORAGE_LIMIT_MB, 1024),
+    pingUrl: String(process.env.HEALTHCHECK_PING_URL || '').trim(),
   },
 
   // 'core' | 'full' | '' — pdfAdapter picks by platform when this is unset;
@@ -203,8 +276,19 @@ const env = {
     // Shared-browser pool (pdfAdapter.js). PDF_POOL=false is the kill switch:
     // every render goes back to launching its own Chromium, as it did before.
     pooled: process.env.PDF_POOL !== 'false',
-    // Pages rendering at once against the shared browser.
-    maxConcurrent: posInt(process.env.PDF_MAX_CONCURRENT, 3),
+    // Pages rendering at once against the shared browser. 2, not 3: on Render's
+    // 512 MB starter plan Node idles at ~150 MB and each page adds ~100–150 MB on
+    // top of Chromium itself, so 3 at once left no headroom (audit C2-M7).
+    maxConcurrent: posInt(process.env.PDF_MAX_CONCURRENT, 2),
+    // Pages ONE workspace may render at once on the shared browser (never more than
+    // maxConcurrent). With the default 2 and 1, one workspace — a bulk run, or a
+    // template that loads slowly — can never hold every slot, so every other
+    // workspace's receipts keep rendering (audit C1-M10).
+    maxPerWorkspace: posInt(process.env.PDF_MAX_PER_WORKSPACE, 1),
+    // How long a page may wait for its images (logo, signature) before it is printed
+    // with whatever has loaded. Shorter than renderTimeoutMs on purpose: a logo host
+    // that never answers costs a missing logo, not a failed receipt.
+    contentTimeoutMs: posInt(process.env.PDF_CONTENT_TIMEOUT_MS, 15_000),
     // How long a render may WAIT for a free slot before it fails.
     queueTimeoutMs: posInt(process.env.PDF_QUEUE_TIMEOUT_MS, 60_000),
     // How long one render may HOLD a slot before it is abandoned.
@@ -248,6 +332,24 @@ const env = {
   // than either booting wide open or refusing to start at all; this is
   // optional infrastructure, not a required credential like JWT_SECRET.
   adminSecret: process.env.ADMIN_SECRET || '',
+
+  // Sign-up approval (migrations/134): where a new sign-up's notice goes, on the platform
+  // Resend key. Optional — without it nothing is emailed and the admin dashboard's
+  // Sign-ups badge is the only signal (the dashboard says so).
+  adminNotifyEmail: String(process.env.ADMIN_NOTIFY_EMAIL || '').trim(),
+
+  // How many accounts one network may create in an hour (accounts made from an invitation
+  // or access link do not count). Default 5, at most 1000. Only test servers raise it: an
+  // e2e run registers a dozen accounts from one address.
+  signupLimitPerIpPerHour: Math.min(1000, posInt(process.env.SIGNUP_LIMIT_PER_IP_PER_HOUR, 5)),
+};
+
+// What the staging check did, for Admin → Health and the tests: never a value, only names.
+env.stagingIsolation = {
+  staging: stagingIsolation.staging,
+  removed: stagingIsolation.removed,
+  replaced: stagingIsolation.replaced,
+  pings_and_alert_emails_disabled: stagingIsolation.disabled,
 };
 
 // TASK 3 AUDIT FIX (Important #10) — present-but-weak used to be silently

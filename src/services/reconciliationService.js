@@ -16,7 +16,8 @@ const env = require('../config/env');
 const { reportJobWarning } = require('./clientErrorService');
 const { resolvePaystackSecretKey, isRealEstateReference, parseInstallmentReference } = require('./paystackService');
 const { lagosToday } = require('./overdueService');
-const { parseCsvToObjects, parseAmount, parseDate } = require('../utils/csv');
+const { parseCsvToObjects, parseDate } = require('../utils/csv');
+const { moneyCell } = require('../utils/amount');
 
 const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
 // Two amounts already rounded to kobo differ only by floating-point noise
@@ -324,9 +325,10 @@ async function runBankTransferReconciliation(orgId, csvText) {
   const csvRows = [];
   const rowErrors = [];
   for (const record of records) {
-    const amount = parseAmount(record.amount);
+    const cell = moneyCell(record.amount, { field: 'amount' });
+    const amount = cell.ok ? cell.naira : null;
     const date = parseDate(record.date);
-    if (amount == null || amount <= 0) { rowErrors.push({ row: record.__row, error: 'amount must be a positive number' }); continue; }
+    if (amount == null) { rowErrors.push({ row: record.__row, error: cell.message }); continue; }
     if (!date) { rowErrors.push({ row: record.__row, error: 'date is required and must be a recognisable date' }); continue; }
     csvRows.push({ reference: record.reference || null, amount, date });
   }
@@ -556,7 +558,15 @@ async function fileReconciliationTasks(orgId, items, today) {
 // for it (its own or the platform's). Throws on a real failure; the caller in
 // jobs/daily.js catches per org.
 async function runScheduledForOrg(orgId, { now = new Date(), transactionCache = null } = {}) {
-  const secretKey = await resolvePaystackSecretKey(orgId);
+  let secretKey;
+  try {
+    secretKey = await resolvePaystackSecretKey(orgId);
+  } catch (err) {
+    // A test key on a production server (audit C3-L1): nothing real to
+    // reconcile. Skipped like a workspace with no key, not an error every morning.
+    if (err.code === 'PAYSTACK_TEST_KEY') return { skipped: true, filed: 0 };
+    throw err;
+  }
   if (!secretKey) return { skipped: true, filed: 0 };
 
   const { periodStart, periodEnd, today } = scheduledPeriod(now);

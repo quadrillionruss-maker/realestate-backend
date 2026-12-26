@@ -20,6 +20,7 @@ const { mapWithConcurrency } = require('../utils/concurrency');
 const outcomes = require('./outcomeService');
 const decisionLedger = require('./decisionLedgerService');
 const projectTimeline = require('./projectTimelineService');
+const { isInstallmentPlan } = require('./saleKind');
 
 const ESCALATION_CONCURRENCY = 8;
 
@@ -119,7 +120,7 @@ async function sweepEscalations(orgId = null) {
   const ids = [...overdueByReservation.keys()];
   const { data: reservations, error: resErr } = await supabaseAdmin
     .from('re_reservations')
-    .select('id, organization_id, escalation_stage, status, customer_id, re_units(project_id), re_customers(full_name)')
+    .select('id, organization_id, escalation_stage, status, customer_id, property_type, re_units(project_id), re_customers(full_name)')
     .in('id', ids);
   if (resErr) throw resErr;
 
@@ -134,6 +135,9 @@ async function sweepEscalations(orgId = null) {
   await mapWithConcurrency(reservations || [], ESCALATION_CONCURRENCY, async (reservation) => {
     // A cancelled reservation has no arrears worth escalating.
     if (reservation.status === 'cancelled' || reservation.status === 'completed') return;
+    // An outright sale has no arrears to escalate: it is a cash buyer who has not paid yet
+    // (saleKind.js). Its schedule row is never 'overdue' any more; this is the second lock.
+    if (!isInstallmentPlan(reservation)) return;
 
     const overdue = overdueByReservation.get(reservation.id);
     // Defense in depth: this id list came from an org-scoped query already

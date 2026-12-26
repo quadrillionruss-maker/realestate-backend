@@ -118,14 +118,22 @@ const REASON_TEXT = {
 const reasonText = (code) => REASON_TEXT[code] || String(code || 'unknown reason');
 
 // Can automatic sending be switched ON right now? `state` is
-//   { connected, testSucceededAt, connectionChangedAt }  (ISO strings or null)
+//   { connected, testSucceededAt, connectionChangedAt, inboundVerifiable }
 // Connected, and a test message has gone through THIS connection: a test older
-// than the last change to the credentials proves nothing about them.
+// than the last change to the credentials proves nothing about them. And
+// (audit C2-H1, #17) replies can be verified: since a delivery is accepted only
+// when signed with the workspace's own App Secret (or the platform's, for a
+// workspace with none), a workspace with neither would have every reply refused
+// — a buyer's STOP included — while messages went out automatically.
+// `inboundVerifiable` absent (an older caller) is not read as false.
 function enableBlockers(state) {
   const blockers = [];
   if (!state || !state.connected) {
     blockers.push({ code: 'not_connected', text: 'Connect your own WhatsApp Business number first.' });
     return blockers;
+  }
+  if (state.inboundVerifiable === false) {
+    blockers.push({ code: 'no_app_secret', text: 'Add your WhatsApp App Secret first, so replies from buyers (STOP included) can be received.' });
   }
   const tested = state.testSucceededAt ? Date.parse(state.testSucceededAt) : NaN;
   const changed = state.connectionChangedAt ? Date.parse(state.connectionChangedAt) : NaN;

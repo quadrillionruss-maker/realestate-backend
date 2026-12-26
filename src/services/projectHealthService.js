@@ -17,6 +17,27 @@
 // `login_frequency`, to name what it actually measures.
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { auditSystem } = require('./auditService');
+const { lagosDateOf, lagosTodayDate, monthStartOfDate, addMonths, lagosDayStartInstant } = require('../utils/lagosTime');
+const { toKobo, toNaira } = require('../utils/money');
+
+// The Lagos month containing today: its first day, its start instant, how many
+// days of it have begun (1 on the 1st) and how many it has. Months here are
+// Lagos months (lagosTime.js), not UTC ones.
+function lagosMonthWindow(monthsBack = 0) {
+  const today = lagosTodayDate();
+  const thisStart = monthStartOfDate(today);
+  const start = addMonths(thisStart, -monthsBack);
+  return {
+    today,
+    thisStart,
+    start,
+    startInstant: lagosDayStartInstant(start),
+    thisStartInstant: lagosDayStartInstant(thisStart),
+    dayOfMonth: Number(today.slice(8, 10)),
+    // Day 0 of the next month is this month's last day (calendar arithmetic only).
+    daysInMonth: new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).getUTCDate(),
+  };
+}
 
 const WEIGHTS = { milestone_freshness: 20, developer_engagement: 20, collection_trend: 20, rep_activity: 20, buyer_complaints: 20 };
 const WARNING_THRESHOLD = 60; // below this for 3 consecutive days files a task
@@ -62,21 +83,22 @@ async function milestoneFreshness(orgId, project) {
 // ── Signal 2: developer engagement (re_audit_log as the available proxy
 // for login frequency — see this file's own header) ───────────────────
 async function developerEngagement(orgId) {
-  const now = new Date();
-  var thisMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-  var lastMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
+  const win = lagosMonthWindow(1);
 
   const { data: rows } = await supabaseAdmin
     .from('re_audit_log')
     .select('created_at')
     .eq('organization_id', orgId)
     .eq('actor_kind', 'user')
-    .gte('created_at', lastMonthStart.toISOString());
+    .gte('created_at', win.startInstant);
 
-  const thisMonthCount = (rows || []).filter((r) => r.created_at >= thisMonthStart.toISOString()).length;
-  const lastMonthCount = (rows || []).filter((r) => r.created_at < thisMonthStart.toISOString()).length;
+  // Compared as Lagos dates, not as ISO strings: '…T23:00:00+00:00' and
+  // '…T23:00:00.000Z' are the same instant but do not sort as one.
+  const inThisMonth = (r) => (lagosDateOf(r.created_at) || '') >= win.thisStart;
+  const thisMonthCount = (rows || []).filter(inThisMonth).length;
+  const lastMonthCount = (rows || []).filter((r) => !inThisMonth(r)).length;
 
-  const daysElapsedThisMonth = Math.max(1, daysBetween(thisMonthStart.toISOString(), now.toISOString()) + 1);
+  const daysElapsedThisMonth = Math.max(1, win.dayOfMonth);
   const thisMonthWeeklyAvg = (thisMonthCount / daysElapsedThisMonth) * 7;
   const lastMonthWeeklyAvg = (lastMonthCount / 30) * 7;
 
@@ -98,25 +120,28 @@ async function developerEngagement(orgId) {
 
 // ── Signal 3: collection rate trend, this project only ─────────────────
 async function collectionTrend(orgId, project) {
-  const now = new Date();
-  const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString().slice(0, 10);
-  const trailingStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 3, 1)).toISOString().slice(0, 10);
+  const win = lagosMonthWindow(3);
+  const monthStart = win.thisStart;
 
   const { data: payments } = await supabaseAdmin
     .from('re_payments')
     .select('amount, paid_at, re_installment_schedule!inner(re_installment_plans!inner(re_reservations!inner(re_units!inner(project_id))))')
     .eq('organization_id', orgId)
     .eq('re_installment_schedule.re_installment_plans.re_reservations.re_units.project_id', project.id)
-    .gte('paid_at', trailingStart)
-    .is('voided_at', null);
+    .gte('paid_at', win.startInstant)
+    .is('voided_at', null)
+    .is('reallocated_from_payment_id', null); // moved credit is not new money
 
+  // Each payment in the Lagos month it was made in; sums in kobo (money.js).
   const rows = payments || [];
-  const thisMonth = rows.filter((p) => p.paid_at >= monthStart).reduce((sum, p) => sum + Number(p.amount || 0), 0);
-  const trailing = rows.filter((p) => p.paid_at < monthStart).reduce((sum, p) => sum + Number(p.amount || 0), 0);
+  const inThisMonth = (p) => (lagosDateOf(p.paid_at) || '') >= monthStart;
+  const sumOf = (list) => toNaira(list.reduce((sum, p) => sum + toKobo(p.amount || 0), 0));
+  const thisMonth = sumOf(rows.filter(inThisMonth));
+  const trailing = sumOf(rows.filter((p) => !inThisMonth(p)));
   const trailingMonthlyAvg = trailing / 3;
 
-  const daysElapsed = Math.max(1, daysBetween(monthStart, now.toISOString()) + 1);
-  const daysInMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
+  const daysElapsed = Math.max(1, win.dayOfMonth);
+  const daysInMonth = win.daysInMonth;
   const projectedThisMonth = (thisMonth / daysElapsed) * daysInMonth;
 
   if (trailingMonthlyAvg === 0) {
@@ -136,14 +161,59 @@ async function collectionTrend(orgId, project) {
 }
 
 // ── Signal 4: sales rep activity level ──────────────────────────────────
+
+// Tasks a person finished since `since`: [{ id, related_reservation_id }].
+//
+// re_tasks has NO completion timestamp — no updated_at, no completed_at (its columns are id,
+// organization_id, assigned_to, related_reservation_id, title, notes, due_date, status, source,
+// created_at, deleted_at, deleted_by). This used to filter `.gte('updated_at', since)`, a column
+// no migration ever created; the query errored, the error was never read, and the signal counted
+// zero finished tasks for every project, always. Without a schema change the only record of WHEN a
+// task was finished is the audit entry PATCH /tasks/:id/status writes (`task.status_changed`,
+// metadata.to = 'done', created_at), so that is what dates it. A task counts when it has such an
+// entry inside the window AND is still done now (a task reopened or dismissed since, or undone
+// from the system log, does not). A task closed by the system rather than a person — rentalService
+// closing a tenancy-renewal reminder — has no entry and, correctly, is not rep activity.
+const TASK_ID_CHUNK = 200;
+async function completedTasksSince(orgId, since) {
+  const { data: entries, error } = await supabaseAdmin
+    .from('re_audit_log')
+    .select('entity_id, metadata, created_at')
+    .eq('organization_id', orgId).eq('action', 'task.status_changed').eq('entity_type', 're_tasks')
+    .gte('created_at', since)
+    .order('created_at', { ascending: false })
+    .limit(1000);
+  if (error) {
+    // Never silent again: a signal that quietly reads zero is how this went unnoticed.
+    console.warn('[project-health] could not read finished tasks from the audit log:', error.message);
+    return [];
+  }
+  const ids = [...new Set((entries || [])
+    .filter((e) => e.entity_id && e.metadata && e.metadata.to === 'done')
+    .map((e) => e.entity_id))];
+
+  const tasks = [];
+  for (let i = 0; i < ids.length; i += TASK_ID_CHUNK) {
+    const { data, error: taskError } = await supabaseAdmin
+      .from('re_tasks')
+      .select('id, related_reservation_id')
+      .eq('organization_id', orgId).eq('status', 'done')
+      .in('id', ids.slice(i, i + TASK_ID_CHUNK));
+    if (taskError) {
+      console.warn('[project-health] could not read finished tasks:', taskError.message);
+      continue;
+    }
+    tasks.push(...(data || []));
+  }
+  return tasks;
+}
+
 async function repActivityLevel(orgId, project) {
   const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
 
-  const [{ data: units }, { data: tasksDone }] = await Promise.all([
+  const [{ data: units }, tasksDone] = await Promise.all([
     supabaseAdmin.from('re_units').select('id').eq('organization_id', orgId).eq('project_id', project.id),
-    supabaseAdmin.from('re_tasks')
-      .select('id, related_reservation_id')
-      .eq('organization_id', orgId).eq('status', 'done').gte('updated_at', since),
+    completedTasksSince(orgId, since),
   ]);
   const unitIds = (units || []).map((u) => u.id);
 
@@ -253,7 +323,7 @@ async function computeAndStoreForOrg(orgId) {
 
   let computed = 0;
   let warningTasksFiled = 0;
-  const today = new Date().toISOString().slice(0, 10);
+  const today = lagosTodayDate();
 
   for (const project of projects || []) {
     try {
@@ -345,7 +415,7 @@ async function getLatestHealth(orgId, projectId) {
 // Dashboard's "below 40" warning card, owner only — every project currently
 // in that state, in one call rather than one per project.
 async function criticalProjects(orgId) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = lagosTodayDate();
   const { data, error } = await supabaseAdmin
     .from('re_project_health')
     .select('project_id, health_score, computed_date, re_projects(name)')
@@ -384,7 +454,7 @@ async function portalNoticeFor(orgId, projectId) {
 // not just an alarm list (criticalProjects above is the alarm list, used by
 // the dashboard's warning card instead).
 async function summaryForBrief(orgId) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = lagosTodayDate();
   const { data } = await supabaseAdmin
     .from('re_project_health')
     .select('project_id, health_score, re_projects(name)')
@@ -407,5 +477,5 @@ async function summaryForBrief(orgId) {
 module.exports = {
   WEIGHTS, WARNING_THRESHOLD, CRITICAL_THRESHOLD, CONSECUTIVE_DAYS_FOR_TASK, CONSECUTIVE_DAYS_FOR_PORTAL_NOTICE,
   scale, computeHealth, computeAndStoreForOrg, getLatestHealth, criticalProjects, portalNoticeFor,
-  summaryForBrief,
+  summaryForBrief, repActivityLevel, completedTasksSince,
 };

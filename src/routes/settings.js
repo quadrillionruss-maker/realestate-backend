@@ -5,6 +5,9 @@ const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission } = require('../middleware/rbac');
+const { requireFeature } = require('../middleware/entitlements');
+const twoFactor = require('../middleware/twoFactor');
+const entitlements = require('../services/entitlements');
 const { audit } = require('../services/auditService');
 const auth = require('../services/authService');
 const invites = require('../services/inviteService');
@@ -13,13 +16,21 @@ const {
   memberChangeRefusal, branchToggleCatalog,
 } = require('../services/permissions');
 const groups = require('../services/groupService');
-const { uploadTeamLogo } = require('../services/documentStorage');
+const { uploadTeamLogo, isOwnPublicAssetUrl, removeReplacedPublicAssets } = require('../services/documentStorage');
+const brandLib = require('../utils/brand');
+const { resolvePortalBrand, isMissingBrandColumn } = require('../services/brandingService');
 const { encrypt, last4 } = require('../utils/credentials');
-const { verifyPaystackKey } = require('../services/paystackService');
+const { verifyPaystackKey, isPaystackTestKey, testKeysRefused } = require('../services/paystackService');
 const { sendTestEmail, sendTestSms, EMAIL_TEMPLATE_TYPES } = require('../services/notificationService');
 const { buildBackup } = require('../services/backupService');
+const { stripActiveContent } = require('../utils/htmlActive');
+const { inviteIsLive, CLEARED_TOKEN_FIELDS, withHashFallback } = require('../utils/invites');
 const vat = require('../services/vatService');
+const { parseNaira, parsePercent } = require('../utils/amount');
+const quietHours = require('../services/quietHoursService');
 const automation = require('../services/whatsappAutomationService');
+const outrightSale = require('../services/outrightSaleService');
+const outrightConfig = require('../config/outrightSale');
 const router = express.Router();
 
 const SETTINGS_COLUMNS = `organization_id, company_name, logo_url, address, phone, website, registration_number,
@@ -105,6 +116,9 @@ router.get('/', requirePermission('settings.read'), async (req, res, next) => {
         .from('teams').select('logo_url').eq('id', req.orgId).maybeSingle();
       if (team?.logo_url) settings.logo_url = team.logo_url;
     }
+    // Audit C2-L9: a logo stored before the own-bucket rule (or written straight into the
+    // row) is not shown here either — the screen would load it from the other host.
+    if (settings.logo_url && !isOwnPublicAssetUrl(settings.logo_url)) settings.logo_url = null;
 
     // The encrypted columns are never selected in the first place (see
     // SETTINGS_COLUMNS) — *_last4 plus this boolean is the entire vocabulary
@@ -116,6 +130,11 @@ router.get('/', requirePermission('settings.read'), async (req, res, next) => {
     settings.termii_configured = !!settings.termii_api_key_last4;
     settings.whatsapp_configured = !!settings.whatsapp_token_last4;
     settings.whatsapp_app_secret_configured = !!settings.whatsapp_app_secret_last4;
+
+    // How long an outright buyer is given to pay (7, 14 or 30 days). Read on its own so a database
+    // that has not yet had migrations/118 applied still serves the rest of Settings, at the default.
+    settings.outright_pay_by_days = await outrightSale.getPayByDays(req.orgId);
+    settings.outright_pay_by_options = outrightConfig.PAY_BY_DAY_OPTIONS;
 
     res.json(settings);
   } catch (e) { next(e); }
@@ -138,11 +157,8 @@ router.put('/', requirePermission('settings.write'), async (req, res, next) => {
     }
 
     if (body.default_commission_rate !== undefined) {
-      const rate = Number(body.default_commission_rate);
-      if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
-        return res.status(400).json({ error: 'default_commission_rate must be between 0 and 100' });
-      }
-      updates.default_commission_rate = rate;
+      // a plain percentage, 0–100, two decimals at most (utils/amount.js) — "5e1" is not 50
+      updates.default_commission_rate = parsePercent(body.default_commission_rate, { field: 'default_commission_rate' });
     }
 
     // SECTION 5 — the referral reward the developer has chosen to pay. 'none'
@@ -156,19 +172,27 @@ router.put('/', requirePermission('settings.write'), async (req, res, next) => {
       updates.referral_reward_type = body.referral_reward_type;
     }
     if (body.referral_reward_amount !== undefined) {
-      const amount = Number(body.referral_reward_amount);
-      if (!Number.isFinite(amount) || amount < 0) {
-        return res.status(400).json({ error: 'referral_reward_amount must be a non-negative number' });
-      }
-      updates.referral_reward_amount = amount;
+      // zero is a real setting ("no reward"); everything else follows the one amount rule
+      updates.referral_reward_amount = parseNaira(body.referral_reward_amount, { field: 'referral_reward_amount', allowZero: true });
     }
 
-    // A logo is embedded in a Puppeteer-rendered PDF. file: and data: URLs
-    // there are a way to pull local content into a customer-facing document,
-    // so the check lives at the door rather than in the renderer.
-    if (updates.logo_url && !String(updates.logo_url).startsWith('https://')) {
-      return res.status(400).json({ error: 'logo_url must be an https:// URL' });
+    // The pay-by window for outright sales: 7, 14 or 30 and nothing else. It pre-fills the
+    // reservation form; it never changes a reservation that already exists. Validated before any
+    // write so a bad value leaves the rest of the request unapplied too.
+    let payByDays = null;
+    if (body.outright_pay_by_days !== undefined) {
+      try { payByDays = outrightSale.validatePayByDays(body.outright_pay_by_days); } catch (e) { return next(e); }
     }
+
+    // Audit C2-L9: a logo must be a file in our own public-assets bucket — the address an
+    // upload (POST /logo) returns. It is loaded by every buyer's browser and by the PDF
+    // renderer, so another host would learn who opened which document and decide what
+    // a receipt shows. Checked again wherever a logo is used (brandingService.safeLogoUrl).
+    if (updates.logo_url && !isOwnPublicAssetUrl(updates.logo_url)) {
+      return res.status(400).json({ error: 'The logo must be an image uploaded here (Settings → Team → Workspace logo). Links to images on other sites are not accepted.' });
+    }
+
+    const previousPayByDays = payByDays === null ? null : await outrightSale.getPayByDays(req.orgId);
 
     const { data, error } = await supabaseAdmin
       .from('re_org_settings')
@@ -177,11 +201,20 @@ router.put('/', requirePermission('settings.write'), async (req, res, next) => {
       .single();
     if (error) throw error;
 
+    if (payByDays !== null) await outrightSale.setPayByDays(req.orgId, payByDays);
+    data.outright_pay_by_days = await outrightSale.getPayByDays(req.orgId);
+    data.outright_pay_by_options = outrightConfig.PAY_BY_DAY_OPTIONS;
+
     audit(req, {
       action: 'settings.updated',
       entityType: 're_org_settings',
-      summary: 'Workspace settings updated',
-      metadata: { fields: Object.keys(updates).filter((k) => k !== 'organization_id') },
+      summary: payByDays === null
+        ? 'Workspace settings updated'
+        : `Workspace settings updated (outright pay-by window ${previousPayByDays} → ${payByDays} days; existing reservations unchanged)`,
+      metadata: {
+        fields: [...Object.keys(updates).filter((k) => k !== 'organization_id'), ...(payByDays === null ? [] : ['outright_pay_by_days'])],
+        ...(payByDays === null ? {} : { outright_pay_by_days: { from: previousPayByDays, to: payByDays } }),
+      },
     });
 
     res.json(data);
@@ -198,7 +231,22 @@ router.put('/', requirePermission('settings.write'), async (req, res, next) => {
 // workspace needs no team to exist first, unlike everything else under /team.
 // Gated the same as the rest of workspace settings — a logo is the
 // workspace's identity, not a sales action.
-router.post('/logo', requirePermission('settings.write'), logoLimiter, async (req, res, next) => {
+
+async function clearReplacedLogos(orgId, newPath) {
+  try {
+    const [team, settings] = await Promise.all([
+      supabaseAdmin.from('teams').select('logo_url').eq('id', orgId).maybeSingle(),
+      supabaseAdmin.from('re_org_settings').select('logo_url').eq('organization_id', orgId).maybeSingle(),
+    ]);
+    // A row that could not be read might still name an older file: keep everything.
+    if (team.error || settings.error) return;
+    await removeReplacedPublicAssets(`logos/${orgId}`, newPath, [team.data?.logo_url, settings.data?.logo_url].filter(Boolean));
+  } catch (err) {
+    console.warn('[settings] replaced logo not cleared:', err.message);
+  }
+}
+
+async function handleLogoUpload(req, res, next, { auditMetadata } = {}) {
   try {
     const { content, content_type } = req.body || {};
     if (!content || !content_type) {
@@ -233,17 +281,221 @@ router.post('/logo', requirePermission('settings.write'), logoLimiter, async (re
       logoUrl = data.logo_url;
     }
 
+    // Audit C2-L3: the logo this one replaced is deleted, not left at its public address.
+    // Anything either logo column still names is kept (a solo workspace's settings logo
+    // and a team's own logo share this folder). Best effort, after the save.
+    await clearReplacedLogos(req.orgId, stored.path);
+
     audit(req, {
       action: 'team.logo_updated',
       entityType: req.user.team_id ? 'teams' : 're_org_settings',
       entityId: req.orgId,
       summary: 'Workspace logo updated',
-      metadata: { path: stored.path },
+      metadata: auditMetadata ? auditMetadata(stored) : { path: stored.path },
     });
 
     res.json({ logo_url: logoUrl, team });
   } catch (e) { next(e); }
+}
+
+router.post('/logo', requirePermission('settings.write'), logoLimiter, (req, res, next) => handleLogoUpload(req, res, next));
+
+// ── Security: require two-factor sign-in (audit C1-L15, migrations/132) ──────
+// Whether the workspace requires it, and how many active members do not have it on yet
+// (counted, never named here: the Team tab already lists the people). Owner only, both
+// ways — it decides who can open the workspace tomorrow morning.
+async function membersWithoutTwoFactor(req) {
+  let userIds = [req.user.id];
+  if (req.user.team_id) {
+    const { data, error } = await supabaseAdmin
+      .from('team_members').select('user_id').eq('team_id', req.orgId).eq('status', 'active');
+    if (error) throw error;
+    userIds = [...new Set((data || []).map((m) => m.user_id).filter(Boolean))];
+  }
+  if (!userIds.length) return 0;
+  const { data: users, error } = await supabaseAdmin.from('users').select('id, totp_enabled').in('id', userIds);
+  if (error) throw error;
+  return (users || []).filter((u) => u.totp_enabled !== true).length;
+}
+
+router.get('/security', requirePermission('security.require2fa'), async (req, res, next) => {
+  try {
+    res.json({
+      require_2fa: await twoFactor.workspaceRequiresTwoFactor(req.orgId),
+      your_2fa_enabled: req.user.totp_enabled === true,
+      members_without_2fa: await membersWithoutTwoFactor(req),
+    });
+  } catch (e) { next(e); }
 });
+
+router.put('/security', requirePermission('security.require2fa'), async (req, res, next) => {
+  try {
+    if (require('../middleware/auth').refuseWhileImpersonating(req, res, 'change whether this workspace requires two-factor sign-in')) return;
+    const value = req.body?.require_2fa;
+    if (typeof value !== 'boolean') return res.status(400).json({ error: 'require_2fa must be true or false.' });
+    // The owner first: requiring it before their own is on would lock out the one person
+    // who can switch it back off.
+    if (value && req.user.totp_enabled !== true) {
+      return res.status(400).json({
+        error: 'Switch on two-factor sign-in for your own account first (your name, bottom left), then require it for the workspace.',
+        code: 'OWNER_TWO_FACTOR_OFF',
+      });
+    }
+    const { error } = await supabaseAdmin
+      .from('re_org_settings')
+      .upsert({ organization_id: req.orgId, require_2fa: value }, { onConflict: 'organization_id' });
+    if (error) {
+      if (error.code === '42703' || error.code === 'PGRST204') {
+        return res.status(503).json({ error: 'Requiring two-factor sign-in needs a database update that has not been applied yet.' });
+      }
+      throw error;
+    }
+    twoFactor.invalidate(req.orgId);
+    audit(req, {
+      action: value ? 'settings.require_2fa_on' : 'settings.require_2fa_off',
+      entityType: 're_org_settings',
+      entityId: req.orgId,
+      summary: value ? 'Two-factor sign-in is now required for everyone in this workspace' : 'Two-factor sign-in is no longer required',
+      metadata: { require_2fa: value },
+    });
+    res.json({ require_2fa: value, members_without_2fa: await membersWithoutTwoFactor(req) });
+  } catch (e) { next(e); }
+});
+
+// ── Quiet hours (audit C2-L1, migrations/133) ─────────────────────────────
+// The window in which no automated message reaches a buyer (held to its end instead).
+// Read with settings; changed with settings.write, like every other notification setting.
+router.get('/quiet-hours', requirePermission('settings.read'), async (req, res, next) => {
+  try {
+    const value = await quietHours.settingsFor(req.orgId);
+    if (!value) return res.json({ available: false, ...quietHours.DEFAULTS, daily_cap: quietHours.DAILY_CAP });
+    res.json({ available: true, ...value, daily_cap: quietHours.DAILY_CAP });
+  } catch (e) { next(e); }
+});
+
+router.put('/quiet-hours', requirePermission('settings.write'), async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    if (typeof body.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false.' });
+    const start = quietHours.validHour(body.start);
+    const end = quietHours.validHour(body.end);
+    if (start === null || end === null) return res.status(400).json({ error: 'start and end must be whole hours from 0 to 23.' });
+    if (body.enabled && start === end) return res.status(400).json({ error: 'Quiet hours must start and end at different hours.' });
+    const { error } = await supabaseAdmin
+      .from('re_org_settings')
+      .upsert({ organization_id: req.orgId, quiet_hours_enabled: body.enabled, quiet_hours_start: start, quiet_hours_end: end },
+        { onConflict: 'organization_id' });
+    if (error) {
+      if (error.code === '42703' || error.code === 'PGRST204') {
+        return res.status(503).json({ error: 'Quiet hours need a database update that has not been applied yet.' });
+      }
+      throw error;
+    }
+    quietHours.invalidate(req.orgId);
+    audit(req, {
+      action: 'settings.quiet_hours_updated',
+      entityType: 're_org_settings',
+      entityId: req.orgId,
+      summary: body.enabled
+        ? `Quiet hours set to ${String(start).padStart(2, '0')}:00–${String(end).padStart(2, '0')}:00 Lagos`
+        : 'Quiet hours switched off',
+      metadata: { enabled: body.enabled, start, end },
+    });
+    res.json({ available: true, enabled: body.enabled, start, end, daily_cap: quietHours.DAILY_CAP });
+  } catch (e) { next(e); }
+});
+
+// ── Buyer portal brand ───────────────────────────────────────────────────
+// What a buyer sees on the portal and the signing page: the developer's name, logo and
+// accent colour, in place of Archta's. Owner and sales director (brand.manage) — the
+// developer's face to their buyers, not workspace configuration like provider keys.
+//
+// The LOGO is the workspace logo that already exists (same storage, same 2MB JPEG/PNG/WebP
+// rule, same resolution), so changing it here also changes the letterhead on receipts and
+// letters: one logo, one company. It goes through the same upload as POST /logo above.
+//
+// "Powered by Archta" (show_powered_by) is shown to this screen and can NOT be written from
+// it: only the platform admin switches it off (PATCH /api/admin/workspaces/:id/branding). A
+// later plan will decide who else may; there is no plan system yet.
+const migrationPending = () => Object.assign(
+  new Error('Portal branding needs a database update that has not been applied yet.'), { statusCode: 503 });
+
+async function brandView(orgId) {
+  const { data, error } = await supabaseAdmin
+    .from('re_org_settings')
+    .select('brand_display_name, brand_accent_color')
+    .eq('organization_id', orgId)
+    .maybeSingle();
+  if (error && !isMissingBrandColumn(error)) throw error;
+  const brand = await resolvePortalBrand(orgId);
+  return {
+    display_name: data?.brand_display_name || null,
+    accent_color: data?.brand_accent_color || null,
+    // What a buyer actually sees right now, after the fallbacks.
+    effective_name: brand.name,
+    logo_url: brand.logo_url,
+    show_powered_by: brand.show_powered_by,
+    can_change_powered_by: false,
+    migration_pending: Boolean(error),
+  };
+}
+
+router.get('/brand', requirePermission('brand.manage'), async (req, res, next) => {
+  try { res.json(await brandView(req.orgId)); } catch (e) { next(e); }
+});
+
+router.put('/brand', requirePermission('brand.manage'), async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    // Refused loudly, not ignored: a client that thinks it switched the footer off should be told it did not.
+    if (body.show_powered_by !== undefined) {
+      return res.status(403).json({ error: 'The "Powered by" line can only be changed by the platform operator.' });
+    }
+
+    const updates = {};
+    if (body.display_name !== undefined) {
+      if (body.display_name === null || body.display_name === '') updates.brand_display_name = null;
+      else {
+        const name = brandLib.validateDisplayName(body.display_name);
+        if (!name.ok) return res.status(400).json({ error: name.error, field: 'display_name' });
+        updates.brand_display_name = name.value;
+      }
+    }
+    if (body.accent_color !== undefined) {
+      if (body.accent_color === null || body.accent_color === '') updates.brand_accent_color = null;
+      else {
+        const theme = brandLib.themeFor(body.accent_color);
+        if (!theme.ok) {
+          return res.status(400).json({ error: theme.error, field: 'accent_color', suggestion: theme.suggestion || null });
+        }
+        updates.brand_accent_color = theme.value;
+      }
+    }
+    if (!Object.keys(updates).length) return res.status(400).json({ error: 'Nothing to change.' });
+
+    const { error } = await supabaseAdmin
+      .from('re_org_settings')
+      .upsert({ organization_id: req.orgId, ...updates }, { onConflict: 'organization_id' });
+    if (error) {
+      if (isMissingBrandColumn(error)) throw migrationPending();
+      throw error;
+    }
+
+    // Field names only. The values are a company's own name and a colour: nothing the log needs.
+    audit(req, {
+      action: 'brand.updated',
+      entityType: 're_org_settings',
+      entityId: req.orgId,
+      summary: 'Portal brand updated',
+      metadata: { fields: Object.keys(updates).map((k) => k.replace(/^brand_/, '')) },
+    });
+
+    res.json(await brandView(req.orgId));
+  } catch (e) { next(e); }
+});
+
+router.post('/brand/logo', requirePermission('brand.manage'), logoLimiter, (req, res, next) =>
+  handleLogoUpload(req, res, next, { auditMetadata: () => ({ fields: ['logo'] }) }));
 
 // ── Per-workspace Paystack ───────────────────────────────────────────────
 // Owner only, same tier as PUT / — a Paystack secret key settles buyers'
@@ -260,6 +512,17 @@ router.put('/paystack', requirePermission('settings.write'), async (req, res, ne
   try {
     const body = req.body || {};
     const updates = { organization_id: req.orgId };
+
+    // Audit C3-L1: a production server takes live payments only. A test key
+    // saved here would make payment links whose webhook is refused.
+    if (testKeysRefused()) {
+      if (body.paystack_secret_key !== undefined && isPaystackTestKey(body.paystack_secret_key)) {
+        return res.status(400).json({ error: 'This is a Paystack TEST secret key. This server takes live payments only: paste the live secret key (sk_live_…) from your Paystack dashboard.', code: 'PAYSTACK_TEST_KEY' });
+      }
+      if (body.paystack_public_key && isPaystackTestKey(body.paystack_public_key)) {
+        return res.status(400).json({ error: 'This is a Paystack TEST public key. This server takes live payments only: paste the live public key (pk_live_…) from your Paystack dashboard.', code: 'PAYSTACK_TEST_KEY' });
+      }
+    }
 
     if (body.paystack_public_key !== undefined) {
       updates.paystack_public_key = body.paystack_public_key || null;
@@ -516,8 +779,10 @@ router.get('/receipt-template', requirePermission('settings.write'), async (req,
 
 router.patch('/receipt-template', requirePermission('settings.write'), async (req, res, next) => {
   try {
-    const headerHtml = req.body?.header_html != null ? String(req.body.header_html).trim() : null;
-    const footerHtml = req.body?.footer_html != null ? String(req.body.footer_html).trim() : null;
+    // Active content is removed before it is stored (see routes/documents.js's
+    // template editor, same rule); the renderer strips it again regardless.
+    const headerHtml = req.body?.header_html != null ? stripActiveContent(String(req.body.header_html)).trim() : null;
+    const footerHtml = req.body?.footer_html != null ? stripActiveContent(String(req.body.footer_html)).trim() : null;
     const showLogo = req.body?.show_logo !== false;
     const showAddress = req.body?.show_developer_address !== false;
 
@@ -586,9 +851,9 @@ router.patch('/vat', requirePermission('settings.write'), async (req, res, next)
 
 // ── Per-workspace SMS (Termii) ──────────────────────────────────────────
 // Same shape and the same owner-only gate as Paystack and Email above.
-// Configuring this is entirely optional — every text already works against
-// the platform's own Termii account (see notificationService.js); the only
-// thing this changes is which sender ID a buyer sees the text arrive from.
+// This is the ONLY way a workspace sends SMS (#19, audit C2-H2): there is no
+// platform Termii account behind it. Without a key and a sender ID here, every
+// text (payment confirmations, reminders, SMS campaigns) is logged 'skipped'.
 router.put('/termii', requirePermission('settings.write'), async (req, res, next) => {
   try {
     const body = req.body || {};
@@ -626,7 +891,7 @@ router.put('/termii', requirePermission('settings.write'), async (req, res, next
       summary: body.termii_api_key !== undefined
         ? (data.termii_api_key_last4
           ? 'Workspace SMS (Termii) key updated'
-          : 'Workspace SMS key cleared — reverted to the platform default')
+          : 'Workspace SMS key cleared — this workspace sends no SMS until a key is added')
         : 'Workspace Termii sender ID updated',
       metadata: { termii_configured: !!data.termii_api_key_last4 },
     });
@@ -665,13 +930,33 @@ router.post('/termii/test', requirePermission('settings.write'), async (req, res
 // what was proven about the old connection says nothing about the new one.
 // Reconnecting never turns it back on — that needs a fresh test and an explicit
 // enable (routes/whatsapp.js). Clearing the token also tells the workspace admin.
-router.put('/whatsapp', requirePermission('settings.write'), async (req, res, next) => {
+// Never says which workspace holds it.
+const WHATSAPP_NUMBER_TAKEN = {
+  code: 'whatsapp_number_taken',
+  error: 'This WhatsApp number is already connected to another Archta workspace. Disconnect it there first, or contact support.',
+};
+router.put('/whatsapp', requirePermission('settings.write'), requireFeature('whatsapp'), async (req, res, next) => {
   try {
     const body = req.body || {};
     const updates = { organization_id: req.orgId };
 
+    // Audit C2-M2 (#17): the number id is how an inbound message finds its
+    // workspace and the App Secret that must have signed it, so one number belongs
+    // to one workspace (migrations/123 makes that certain; this check answers it
+    // in words first). Stored trimmed, as Meta shows it: digits only.
     if (body.whatsapp_phone_number_id !== undefined) {
-      updates.whatsapp_phone_number_id = body.whatsapp_phone_number_id || null;
+      const numberId = String(body.whatsapp_phone_number_id ?? '').trim();
+      if (numberId && !/^\d{5,32}$/.test(numberId)) {
+        return res.status(400).json({ error: 'The phone number ID is the number Meta shows under WhatsApp → API Setup (digits only).' });
+      }
+      if (numberId) {
+        const { data: holders, error: holderErr } = await supabaseAdmin
+          .from('re_org_settings').select('organization_id')
+          .eq('whatsapp_phone_number_id', numberId).neq('organization_id', req.orgId).limit(1);
+        if (holderErr) throw holderErr;
+        if (holders?.length) return res.status(409).json(WHATSAPP_NUMBER_TAKEN);
+      }
+      updates.whatsapp_phone_number_id = numberId || null;
     }
     if (body.whatsapp_business_account_id !== undefined) {
       updates.whatsapp_business_account_id = body.whatsapp_business_account_id || null;
@@ -688,10 +973,12 @@ router.put('/whatsapp', requirePermission('settings.write'), async (req, res, ne
       }
     }
 
-    // AUDIT FIX (Security #1) — the App Secret Meta signs inbound webhook
-    // deliveries with. Optional, same as every other secret here: a
-    // workspace that leaves this blank keeps receiving WhatsApp messages
-    // exactly as before, just unverified (see routes/webhooks.js).
+    // The App Secret Meta signs inbound webhook deliveries with. Since #17 a
+    // delivery for this workspace's number is accepted only when signed with it
+    // (or, with none saved, with the platform's WHATSAPP_APP_SECRET, if the
+    // deployment has one) — so without it this workspace receives no replies,
+    // STOP included, and automatic sending cannot be switched on
+    // (whatsappPolicy.enableBlockers). Clearing it switches automation off.
     if (body.whatsapp_app_secret !== undefined) {
       const appSecret = String(body.whatsapp_app_secret || '').trim();
       if (appSecret) {
@@ -718,7 +1005,15 @@ router.put('/whatsapp', requirePermission('settings.write'), async (req, res, ne
       .upsert(updates, { onConflict: 'organization_id' })
       .select('whatsapp_phone_number_id, whatsapp_business_account_id, whatsapp_token_last4, whatsapp_app_secret_last4')
       .single();
+    // Two saves of the same number at the same moment: the unique index (123) refuses the second.
+    if (error && error.code === '23505' && /whatsapp_phone_number_id/.test(`${error.message} ${error.details || ''}`)) {
+      return res.status(409).json(WHATSAPP_NUMBER_TAKEN);
+    }
     if (error) throw error;
+
+    if (body.whatsapp_app_secret !== undefined && !data.whatsapp_app_secret_last4) {
+      await automation.noteAppSecretRemoved(req.orgId, { req });
+    }
 
     const nowConnected = Boolean(data.whatsapp_token_last4 && data.whatsapp_phone_number_id);
     const connectionChanged = (body.whatsapp_token !== undefined && String(body.whatsapp_token || '').trim() !== '')
@@ -837,7 +1132,7 @@ router.get('/team', requirePermission('team.read'), async (req, res, next) => {
 
     res.json({
       is_team: true,
-      team: team.data,
+      team: team.data && { ...team.data, logo_url: isOwnPublicAssetUrl(team.data.logo_url) ? team.data.logo_url : null },
       is_branch: isBranch,
       can_configure_branch_managers: canConfigureBranchManagers,
       // Which roles THIS caller may hand out, so the invite form draws the
@@ -859,6 +1154,8 @@ router.get('/team', requirePermission('team.read'), async (req, res, next) => {
         // for a row that grants nothing yet.
         invited_role: m.invited_role || null,
         invite_expires_at: m.invite_expires_at || null,
+        // A waiting invitation whose link no longer works. It holds no staff seat.
+        invite_expired: m.status === 'invited' && !inviteIsLive(m),
         status: m.status,
         joined_at: m.joined_at,
         last_login_at: m.users?.last_login_at || null,
@@ -980,12 +1277,10 @@ router.post('/team/invite', requirePermission('team.invite'), async (req, res, n
       action: 'team.invited',
       entityType: 'team_members',
       entityId: result.member.id,
-      summary: `Invited ${email} as ${ROLE_LABELS[result.invited_role] || result.invited_role}`
-        + (result.joined_immediately ? ' — they already had an account and joined immediately' : ''),
+      summary: `Invited ${email} as ${ROLE_LABELS[result.invited_role] || result.invited_role}`,
       metadata: {
         email,
         role: result.invited_role,
-        existing_account: result.joined_immediately,
         emailed: result.emailed,
         expires_at: result.expires_at,
       },
@@ -1089,7 +1384,7 @@ router.get('/team/:id/workload', requirePermission('team.workload'), async (req,
 // the owner) may configure one; the whitelist and its validation live in
 // permissions.js. Takes effect on the manager's very next request, since
 // auth.js reads branch_permissions fresh every time.
-router.patch('/team/:id/branch-permissions', async (req, res, next) => {
+router.patch('/team/:id/branch-permissions', requireFeature('branchManagers'), async (req, res, next) => {
   try {
     if (!canInviteRole(req.orgRole, 'branch_manager')) {
       return res.status(403).json({ error: 'Only the workspace owner can configure a Branch Manager.' });
@@ -1106,53 +1401,40 @@ router.patch('/team/:id/branch-permissions', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+const TRANSFER_REFUSALS = {
+  team_not_found: [404, 'This workspace has no team to transfer.'],
+  member_not_found: [404, 'Team member not found'],
+  member_not_active: [409, 'Only an active team member can become the owner.'],
+  already_owner: [409, 'This person is already the owner.'],
+  caller_not_owner: [404, 'Your own membership record could not be found.'],
+};
+
 router.post('/team/transfer-owner', requirePermission('settings.transferOwner'), async (req, res, next) => {
   try {
+    // Audit C1-M13: ownership is the owner's alone to give away.
+    if (require('../middleware/auth').refuseWhileImpersonating(req, res, 'transfer ownership')) return;
     const { member_id } = req.body || {};
     if (!member_id) return res.status(400).json({ error: 'member_id is required' });
 
-    const { data: target } = await supabaseAdmin
+    // Read for the audit line's name only; inviteService.transferOwnership decides,
+    // in one transaction (audit C1-L14, migrations/130).
+    const { data: target, error: targetErr } = await supabaseAdmin
       .from('team_members')
       .select('id, user_id, role, status, users(full_name, email)')
       .eq('id', member_id)
       .eq('team_id', req.orgId)
       .maybeSingle();
+    if (targetErr) throw targetErr;
     if (!target) return res.status(404).json({ error: 'Team member not found' });
-    if (target.status !== 'active') {
-      return res.status(409).json({ error: 'Only an active team member can become the owner.' });
-    }
-    if (target.role === 'owner') {
-      return res.status(409).json({ error: 'This person is already the owner.' });
-    }
-
-    const { data: caller } = await supabaseAdmin
-      .from('team_members')
-      .select('id')
-      .eq('team_id', req.orgId)
-      .eq('user_id', req.userId)
-      .eq('role', 'owner')
-      .maybeSingle();
-    if (!caller) return res.status(404).json({ error: 'Your own membership record could not be found.' });
-
-    // Promote first: Supabase's REST client has no cross-row transaction, so
-    // a failure between the two writes should fail toward two owners rather
-    // than zero — recoverable, unlike a workspace nobody can administer.
-    const { error: promoteErr } = await supabaseAdmin
-      .from('team_members')
-      .update({ role: 'owner' })
-      .eq('id', target.id)
-      .eq('team_id', req.orgId);
-    if (promoteErr) throw promoteErr;
 
     // The outgoing owner becomes Head of Sales — the closest thing to what
     // 'admin' meant before this role model existed, and the only role that
     // still sees the whole sales book.
-    const { error: demoteErr } = await supabaseAdmin
-      .from('team_members')
-      .update({ role: 'sales_director' })
-      .eq('id', caller.id)
-      .eq('team_id', req.orgId);
-    if (demoteErr) throw demoteErr;
+    const outcome = await invites.transferOwnership({ teamId: req.orgId, fromUserId: req.userId, toMemberId: target.id });
+    if (!outcome.ok) {
+      const refusal = TRANSFER_REFUSALS[outcome.code] || [409, 'Ownership could not be transferred.'];
+      return res.status(refusal[0]).json({ error: refusal[1] });
+    }
 
     audit(req, {
       action: 'team.owner_transferred',
@@ -1200,7 +1482,7 @@ router.patch('/team/:id', requirePermission('team.manageMembers'), async (req, r
     }
 
     const { data: member } = await supabaseAdmin
-      .from('team_members').select('id, user_id, role, users(full_name, email)')
+      .from('team_members').select('id, user_id, role, status, users(full_name, email)')
       .eq('id', req.params.id).eq('team_id', req.orgId).maybeSingle();
     if (!member) return res.status(404).json({ error: 'Team member not found' });
 
@@ -1212,6 +1494,27 @@ router.patch('/team/:id', requirePermission('team.manageMembers'), async (req, r
     // (permissions.memberChangeRefusal — the one place this rule lives).
     const refusal = memberChangeRefusal(req.orgRole, member.role, updates);
     if (refusal) return res.status(403).json({ error: refusal });
+
+    // Nobody is made active here who has not used their invitation link: a row with no
+    // account on it is an invitation, and activating it would take a seat nobody holds.
+    if (updates.status === 'active' && !member.user_id) {
+      return res.status(409).json({ error: 'They have not accepted an invitation yet. Invite them again to send a new link.' });
+    }
+    // Withdrawing an invitation kills its link — the stored hash and any plain value
+    // from before migrations/130 (audit C2-L8).
+    if (updates.status === 'removed' && !member.user_id) {
+      Object.assign(updates, CLEARED_TOKEN_FIELDS, { invite_expires_at: null });
+    }
+
+    // Plans: bringing a REMOVED member back takes a staff seat again, and making somebody a
+    // Branch Manager is a plan feature. (Removing and re-roling between ordinary roles add
+    // nobody.)
+    const takesSeat = updates.status === 'active' && member.status === 'removed';
+    const seat = takesSeat ? await entitlements.checkAdd(req.orgId, 'staff') : null;
+    if (seat && !seat.allowed) throw entitlements.denialError(seat);
+    if (updates.role === 'branch_manager' && member.role !== 'branch_manager') {
+      await entitlements.assertFeature(req.orgId, 'branchManagers');
+    }
 
     if (updates.role === 'branch_manager' && member.role !== 'branch_manager') {
       try {
@@ -1262,13 +1565,23 @@ router.patch('/team/:id', requirePermission('team.manageMembers'), async (req, r
       });
     }
 
-    const { data, error } = await supabaseAdmin
+    const plainUpdate = (fields) => supabaseAdmin
       .from('team_members')
-      .update(updates)
+      .update(fields)
       .eq('id', req.params.id)
       .eq('team_id', req.orgId)
       .select()
       .single();
+    // Bringing a removed member back takes a seat: counted and written under one lock
+    // (audit C1-L4, migrations/131), so it cannot race an invitation past the limit.
+    const { data, error } = await withHashFallback(async (fields) => {
+      if (!takesSeat) return plainUpdate(fields);
+      const r = await entitlements.writeWithinLimit(req.orgId, 'staff', {
+        rows: [fields], updateId: req.params.id, verdict: seat,
+        fallback: async () => { const p = await plainUpdate(fields); return { data: p.data ? [p.data] : [], error: p.error }; },
+      });
+      return r.error ? r : { data: r.data[0] || null, error: null };
+    }, updates);
     if (error) throw error;
 
     // Removal has to take effect NOW. Team membership is read at authentication
@@ -1301,7 +1614,7 @@ router.patch('/team/:id', requirePermission('team.manageMembers'), async (req, r
       metadata: { ...updates, sessions_ended: sessionsEnded, reassigned },
     });
 
-    res.json({ ...data, sessions_ended: sessionsEnded, reassigned });
+    res.json({ ...invites.withoutToken(data), sessions_ended: sessionsEnded, reassigned });
   } catch (e) { next(e); }
 });
 

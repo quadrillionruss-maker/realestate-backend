@@ -9,6 +9,7 @@ const express = require('express');
 const rateLimit = require('express-rate-limit');
 const documents = require('../services/documentService');
 const { createSignedUrl } = require('../services/documentStorage');
+const { resolvePortalBrand } = require('../services/brandingService');
 const { callerIp } = require('../services/auditService');
 const router = express.Router();
 
@@ -33,7 +34,7 @@ router.use(signLimiter);
 // buyer's OWN reservation.
 router.get('/:token', async (req, res, next) => {
   try {
-    const { doc } = await documents.loadSigningContext(req.params.token);
+    const { doc, orgId } = await documents.loadSigningContext(req.params.token);
     const reservation = doc.re_reservations || {};
     const unit = reservation.re_units || {};
     const project = unit.re_projects || {};
@@ -44,6 +45,10 @@ router.get('/:token', async (req, res, next) => {
       unit_number: unit.unit_number || null,
       project_name: project.name || null,
       preview_url: doc.storage_path ? await createSignedUrl(doc.storage_path) : null,
+      // The developer's own brand — the workspace the SIGNED TOKEN names (never one from the URL
+      // or a body), so a signing link can only ever show the brand of the document's own owner.
+      // A brand that cannot be read leaves the page neutral; it never blocks a signature.
+      brand: await resolvePortalBrand(orgId).catch(() => ({ name: null, logo_url: null, theme: null, show_powered_by: true })),
     });
   } catch (e) { next(e); }
 });

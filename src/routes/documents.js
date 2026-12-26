@@ -1,12 +1,19 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
-const { generateDocument, getDownloadUrl, SIGNABLE_DOC_TYPES, getLegalTemplateHtml } = require('../services/documentService');
-const { createPdfPool } = require('../services/pdfAdapter');
+const { can, requirePermission, isOwnRecordsOnly, salesRepIdsFor, inOwnBook, MATCHES_NOTHING } = require('../middleware/rbac');
+const { generateDocument, getDownloadUrl, SIGNABLE_DOC_TYPES, getLegalTemplateHtml, staffSigningLink } = require('../services/documentService');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const { audit } = require('../services/auditService');
+const { stripActiveContent } = require('../utils/htmlActive');
 const router = express.Router();
+
+// #21: one line for the audit log — what reached the buyer, by channel.
+function signingDeliverySummary(d) {
+  if (!d) return 'not sent';
+  const part = (name, status) => (status === 'sent' ? `${name} sent` : status === 'none' ? `no ${name === 'email' ? 'email' : 'phone'} on file` : `${name} not sent`);
+  return `${part('email', d.email)}, ${part('WhatsApp', d.whatsapp)}`;
+}
 
 // TASK 3 AUDIT FIX (Important #6) — pdfAdapter.js renders through a real
 // headless Chromium per call (Puppeteer), CPU/memory-heavy in a way list/
@@ -38,6 +45,15 @@ const DOC_TYPES = ['allocation_letter', 'deed_of_assignment', 'lease_agreement',
 // state PATCH /:id/status should be able to set or clear by hand.
 const DOC_STATUSES = ['pending', 'generated', 'sent', 'signed'];
 
+// Documents that are a statement of money paid or owed. A role without
+// financial.view (Documentation) never sees one — not in the list, not as a
+// download (audit C1-M4). The contract documents (allocation letter, deed,
+// subscriber agreement, power of attorney) carry the price too, but issuing
+// them is Documentation's job, so they stay.
+const PAYMENT_DOC_TYPES = new Set(['receipt', 'demand_letter', 'financing_letter']);
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 // A Sales Executive's own reservation ids — documents are scoped to them
 // through reservation_id, not a column of their own, so this is one extra
 // read rather than a filterable column. Returns null for every other role,
@@ -46,10 +62,30 @@ async function ownReservationIdsFor(req) {
   if (!isOwnRecordsOnly(req.orgRole)) return null;
   const repIds = await salesRepIdsFor(req);
   if (!repIds.length) return [];
-  const { data } = await supabaseAdmin
+  // A failed read used to come back as "no reservations" and an empty list —
+  // a permission filter must fail loudly, never quietly (audit C1-M5).
+  const { data, error } = await supabaseAdmin
     .from('re_reservations').select('id')
     .eq('organization_id', req.orgId).in('sales_rep_id', repIds);
+  if (error) throw error;
   return (data || []).map((r) => r.id);
+}
+
+// The document by id, as this caller may reach it — null when it is not in
+// the workspace, not in a Sales Executive's own book, or a payment document
+// for a role that may not see money. Every by-id route goes through here: the
+// download used to check the workspace and nothing else, so any rep could open
+// a colleague's buyer's receipt by its id (audit C1-M5).
+async function documentForCaller(req, id) {
+  if (!UUID_RE.test(String(id || ''))) return null;
+  const { data: doc, error } = await supabaseAdmin
+    .from('re_documents').select('id, doc_type, reservation_id')
+    .eq('id', id).eq('organization_id', req.orgId).maybeSingle();
+  if (error) throw error;
+  if (!doc) return null;
+  if (PAYMENT_DOC_TYPES.has(doc.doc_type) && !can(req, 'financial.view')) return null;
+  if (isOwnRecordsOnly(req.orgRole) && !(await inOwnBook(req, 're_reservations', doc.reservation_id))) return null;
+  return doc;
 }
 
 router.get('/', requirePermission('documents.read'), async (req, res, next) => {
@@ -71,7 +107,8 @@ router.get('/', requirePermission('documents.read'), async (req, res, next) => {
 
     const { data, error } = await query;
     if (error) throw error;
-    res.json(data);
+    const seesMoney = can(req, 'financial.view');
+    res.json(seesMoney ? data : (data || []).filter((doc) => !PAYMENT_DOC_TYPES.has(doc.doc_type)));
   } catch (e) { next(e); }
 });
 
@@ -141,14 +178,16 @@ router.post('/', requirePermission('documents.create'), async (req, res, next) =
 // AUDIT FIX (P4) — used to run strictly sequentially because
 // generateDocument renders through a real headless Chromium PROCESS per
 // call, and running several of those at once risked the whole host running
-// out of memory. A pdfAdapter.js pool (createPdfPool) now reuses ONE browser
-// process for the whole batch — every render here opens a PAGE against it
-// instead of a fresh process — so up to 3 documents (the pool's own
-// concurrency cap) render at once instead of one at a time. generateLimiter
-// itself (40/15min) still applies, so this cannot be used to hammer the
-// renderer either.
+// out of memory. generateLimiter itself (40/15min) still applies, so this
+// cannot be used to hammer the renderer either.
+//
+// Renders on the SHARED pool (pdfAdapter.js), not a pool of its own. A batch
+// used to launch a second Chromium beside the shared one, which on Render's
+// 512 MB plan was the difference between fitting and being killed for memory
+// (audit C2-M7). On the shared pool the batch also takes only its workspace's
+// share of the slots (PDF_MAX_PER_WORKSPACE), so one workspace's 200 letters
+// never stop another workspace's receipts from rendering (audit C1-M10).
 router.post('/bulk-generate', generateLimiter, requirePermission('documents.bulkGenerate'), async (req, res, next) => {
-  const pdfPool = createPdfPool();
   try {
     const projectId = req.body?.project_id;
     const docType = req.body?.doc_type || 'allocation_letter';
@@ -198,7 +237,7 @@ router.post('/bulk-generate', generateLimiter, requirePermission('documents.bulk
           .single();
         if (createErr) throw createErr;
 
-        const result = await generateDocument(req.orgId, doc.id, { pdfPool });
+        const result = await generateDocument(req.orgId, doc.id);
         if (result.unsupported) throw new Error(`No template for "${docType}" yet.`);
 
         audit(req, {
@@ -215,9 +254,7 @@ router.post('/bulk-generate', generateLimiter, requirePermission('documents.bulk
     });
 
     res.json({ generated, skipped, failed: failures.length, failures });
-  } catch (e) { next(e); } finally {
-    await pdfPool.close();
-  }
+  } catch (e) { next(e); }
 });
 
 // Render the allocation letter to PDF, store it in a private Storage bucket,
@@ -226,6 +263,7 @@ router.post('/bulk-generate', generateLimiter, requirePermission('documents.bulk
 // never issues one themselves.
 router.post('/:id/generate', generateLimiter, requirePermission('documents.generate'), async (req, res, next) => {
   try {
+    if (!(await documentForCaller(req, req.params.id))) return res.status(404).json({ error: 'Document not found' });
     const result = await generateDocument(req.orgId, req.params.id);
 
     if (result.notFound) return res.status(404).json({ error: 'Document not found' });
@@ -247,8 +285,8 @@ router.post('/:id/generate', generateLimiter, requirePermission('documents.gener
       summary: `${result.document.doc_type.replace(/_/g, ' ')} ${result.was_regeneration ? 'regenerated' : 'generated'}`
         // SECTION 8 — a signing link only exists for the three signable
         // types (documentService.notifySigningLink), so this only appends
-        // for those.
-        + (result.signing_url ? ' — signing link sent to the buyer' : ''),
+        // for those. #21: what actually happened, not "sent to the buyer".
+        + (result.signing_url ? ` — signing link: ${signingDeliverySummary(result.signing_delivery)}` : ''),
       metadata: {
         reservation_id: result.document.reservation_id,
         doc_type: result.document.doc_type,
@@ -267,13 +305,35 @@ router.post('/:id/generate', generateLimiter, requirePermission('documents.gener
     // (WhatsApp Web, say) — the automatic email/WhatsApp send is
     // best-effort and a buyer with neither on file would otherwise have no
     // way to get this document at all.
-    res.json({ ...result.document, download_url: result.download_url, signing_url: result.signing_url || null });
+    res.json({
+      ...result.document, download_url: result.download_url, signing_url: result.signing_url || null,
+      signing_delivery: result.signing_delivery || null,
+    });
   } catch (e) { next(e); }
 });
 
 // Signed links expire, so the link is minted on request rather than stored.
+// #21 (audit C2-M4): the signing link, for staff to send the buyer themselves (the
+// automatic email can fail to reach them). Same permission and limiter as generating,
+// since whoever holds the link can sign as the buyer. Audited without the link.
+router.post('/:id/signing-link', generateLimiter, requirePermission('documents.generate'), async (req, res, next) => {
+  try {
+    if (!(await documentForCaller(req, req.params.id))) return res.status(404).json({ error: 'Document not found' });
+    const result = await staffSigningLink(req.orgId, req.params.id);
+    if (result.notFound) return res.status(404).json({ error: 'Document not found' });
+    audit(req, {
+      action: 'document.signing_link_copied',
+      entityType: 're_documents',
+      entityId: req.params.id,
+      summary: 'Signing link issued to staff to send to the buyer',
+    });
+    res.json(result);
+  } catch (e) { next(e); }
+});
+
 router.get('/:id/download', requirePermission('documents.download'), async (req, res, next) => {
   try {
+    if (!(await documentForCaller(req, req.params.id))) return res.status(404).json({ error: 'Document not found' });
     const result = await getDownloadUrl(req.orgId, req.params.id);
     if (result.notFound) return res.status(404).json({ error: 'Document not found' });
     if (result.notGenerated) {
@@ -290,9 +350,11 @@ router.patch('/:id/status', requirePermission('documents.updateStatus'), async (
       return res.status(400).json({ error: `status must be one of: ${DOC_STATUSES.join(', ')}` });
     }
 
-    const { data: existing } = await supabaseAdmin
+    if (!(await documentForCaller(req, req.params.id))) return res.status(404).json({ error: 'Document not found' });
+    const { data: existing, error: existingErr } = await supabaseAdmin
       .from('re_documents').select('id, doc_type, status')
       .eq('id', req.params.id).eq('organization_id', req.orgId).maybeSingle();
+    if (existingErr) throw existingErr;
     if (!existing) return res.status(404).json({ error: 'Document not found' });
 
     const { data, error } = await supabaseAdmin
@@ -359,7 +421,11 @@ router.put('/templates/:docType', requirePermission('settings.write'), async (re
       return res.status(400).json({ error: `docType must be one of: ${SIGNABLE_DOC_TYPES.join(', ')}` });
     }
 
-    const html = String(req.body?.template_html || '').trim();
+    // Active content (scripts, frames, event handlers, <meta refresh>…) is removed
+    // before it is stored, so what the owner sees in the editor afterwards is what
+    // will render. The renderer strips it again and runs with JavaScript off and the
+    // network closed regardless (pdfAdapter.js, audit C1-H1).
+    const html = stripActiveContent(String(req.body?.template_html || '')).trim();
 
     if (!html) {
       await supabaseAdmin.from('re_document_templates')

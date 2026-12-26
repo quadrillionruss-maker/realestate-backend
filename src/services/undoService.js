@@ -14,7 +14,7 @@
 // that. Re-deriving that logic here, second-hand, would be the riskier
 // choice for a change to real money.
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { voidPayment, applyPaymentsToSchedule } = require('./paystackService');
+const { voidPayment, applyAfterWrite } = require('./paystackService');
 const { audit } = require('./auditService');
 const { loadPaymentContext } = require('./receiptService');
 
@@ -87,12 +87,14 @@ async function undoPaymentVoided(orgId, entry) {
   // figure and potentially re-accruing a commission already earned once on
   // the replacement payment.
   if (scheduleId) {
-    const { data: schedule } = await supabaseAdmin
+    const { data: schedule, error: schedErr } = await supabaseAdmin
       .from('re_installment_schedule')
       .select('status')
       .eq('id', scheduleId)
       .eq('organization_id', orgId)
       .maybeSingle();
+    // A failed read is not "not paid": un-voiding then could count one debt twice.
+    if (schedErr) throw schedErr;
     if (schedule?.status === 'paid') {
       throw badRequest(
         "This installment has since been paid by a different payment — undoing this void would double-count it. Void the newer payment first if that one was the mistake."
@@ -108,7 +110,8 @@ async function undoPaymentVoided(orgId, entry) {
     .not('voided_at', 'is', null);
   if (error) throw error;
 
-  if (scheduleId) await applyPaymentsToSchedule(scheduleId);
+  // The un-void is committed: a failed status update is reported, not a 500 (C1-L6).
+  if (scheduleId) await applyAfterWrite(scheduleId, 'A voided payment was restored', { orgId });
 
   const commissionId = entry.reversal_data?.commission_id;
   if (commissionId) {

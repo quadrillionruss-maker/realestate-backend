@@ -1,10 +1,15 @@
 // jobs/daily.js — 07:00 Africa/Lagos: mark overdue, then brief every org.
 //
-// Scheduled by requiring this file once — server.js does it at the bottom.
+// REQUIRING THIS FILE STARTS NOTHING. It defines the jobs and the schedule and that is all;
+// no timer, no cron, no network, no file is touched on import. The jobs start only when
+// server.js calls start({ entryPoint: __filename }), and start() refuses every other caller
+// (config/jobGuard.js). That is deliberate: this file used to start node-cron as a side
+// effect of require(), and on 2026-12-20 a one-line syntax check run under the local .env,
+// which points at production, registered every schedule against the production database.
 //
 // The host keeps the web process alive, so node-cron is enough; there is no
 // need for a separate scheduler service at this size. Set RE_DISABLE_CRON=true
-// to keep it quiet in local development or tests.
+// to keep the server's jobs off in local development.
 //
 // One caveat if this ever runs on more than one instance: each instance
 // schedules its own timer, so the job would run once per instance. The brief
@@ -16,6 +21,8 @@
 
 const cron = require('node-cron');
 const env = require('../config/env');
+const jobGuard = require('../config/jobGuard');
+const jobsState = require('./jobsState');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { markOverdue, lagosToday } = require('../services/overdueService');
 const { generateDailyBrief, isMonday } = require('../services/aiBrief');
@@ -43,8 +50,12 @@ const { takeSnapshotsForOrg: takeForecastSnapshots } = require('../services/fore
 const { runScheduledForOrg: reconcileOrg, createTransactionCache } = require('../services/reconciliationService');
 const { computeAndStoreForOrg: assessPaymentStress, pruneSnapshots: pruneStressSnapshots } = require('../services/paymentStressService');
 const { anonymiseDue } = require('../services/erasureService');
+const { expireBackups } = require('../services/backupService');
 const { fileRetentionReviews: fileProspectRetentionReviews } = require('../services/inquiryService');
 const { runDailySnapshots: runSalesVelocity } = require('../services/salesVelocityService');
+const entitlements = require('../services/entitlements');
+const planAdmin = require('../services/planAdminService');
+const outrightSale = require('../services/outrightSaleService');
 
 const SCHEDULE = env.cron.schedule;
 
@@ -146,6 +157,29 @@ function cronRunErrors(result) {
   return out;
 }
 
+// ── Plan-gated background work ──────────────────────────────────────────────
+// A workspace whose plan does not include a feature (or whose subscription has lapsed) gets
+// none of that feature's background work: no agent runs, no payment-stress snapshot, no
+// Sales Velocity snapshot. Each asks services/entitlements.js, the same single check the
+// routes use, per workspace and per run — never cached across days. Everything NOT listed
+// here (the brief, overdue sweeps and alerts, reconciliation, forecasts, erasure) is core and
+// runs on every plan in every status. A step that is skipped is reported, not failed.
+async function runAgentSteps(orgId, failedSteps = []) {
+  if (!(await entitlements.backgroundAllows(orgId, 'aiAgents'))) return { ran: false, reason: 'plan' };
+  await runAgent(orgId, 'collections', () => collectionsAgent.run(orgId), failedSteps);
+  await runAgent(orgId, 'document', () => documentAgent.run(orgId), failedSteps);
+  await runAgent(orgId, 'sales', () => salesAgent.run(orgId), failedSteps);
+  await runAgent(orgId, 'finance', () => financeAgent.runIfDue(orgId), failedSteps);
+  await runAgent(orgId, 'market-intel', () => marketIntelAgent.runIfDue(orgId), failedSteps);
+  return { ran: true };
+}
+
+async function runPaymentStressStep(orgId) {
+  if (!(await entitlements.backgroundAllows(orgId, 'paymentStress'))) return { ran: false, inserted: 0, tasks_filed: 0, reason: 'plan' };
+  const stress = await assessPaymentStress(orgId);
+  return { ran: true, inserted: stress.inserted, tasks_filed: stress.tasks_filed };
+}
+
 // ORDER MATTERS, and each step depends on the one above it:
 //
 //   1. markOverdue          pending → overdue, so "overdue" means one thing
@@ -164,6 +198,16 @@ async function runDailyJob() {
   // against) used to throw straight out of runDailyJob() and skip every
   // later step — the promise sweep, the escalation sweep, the brief, the
   // whole rest of the platform-wide job — for EVERY org, not just this one.
+  // Subscription status first: a renewal date that passed overnight puts a workspace in grace
+  // (and, 14 days on, lapsed) in the record and the ledger. Enforcement never waits for this
+  // (planRules.effectiveStatus reads the dates and the clock on every check); this keeps the
+  // stored status, the admin Health list and the ledger honest. Fenced.
+  const planSync = await planAdmin.syncStatuses().catch((err) => {
+    console.error('[re-daily] subscription status sync failed:', err.message);
+    return { checked: 0, changed: 0 };
+  });
+  if (planSync.changed) console.log(`[re-daily] ${planSync.changed} subscription status(es) moved (grace / lapsed)`);
+
   const flipped = await markOverdue().catch((err) => {
     console.error('[re-daily] markOverdue failed:', err.message);
     return 0;
@@ -362,7 +406,7 @@ async function runDailyJob() {
     // reads today's categories, and after the overdue sweeps at the top of this
     // job so it reads the settled picture. Fenced: a failure costs only this step.
     try {
-      const stress = await assessPaymentStress(orgId);
+      const stress = await runPaymentStressStep(orgId);
       stressAssessed += stress.inserted;
       stressTasksFiled += stress.tasks_filed;
     } catch (err) {
@@ -414,11 +458,7 @@ async function runDailyJob() {
     // agent itself — see dealManager.js's own comment on why that check
     // lives per-action rather than as one up-front pass. One agent's failure
     // must not cost the others theirs, same reasoning as every step above.
-    await runAgent(orgId, 'collections', () => collectionsAgent.run(orgId), failedSteps);
-    await runAgent(orgId, 'document', () => documentAgent.run(orgId), failedSteps);
-    await runAgent(orgId, 'sales', () => salesAgent.run(orgId), failedSteps);
-    await runAgent(orgId, 'finance', () => financeAgent.runIfDue(orgId), failedSteps);
-    await runAgent(orgId, 'market-intel', () => marketIntelAgent.runIfDue(orgId), failedSteps);
+    await runAgentSteps(orgId, failedSteps);
 
     // Paystack reconciliation — the same check as Reports → Reconciliation,
     // run daily for a workspace that has a Paystack key (its own or the
@@ -499,9 +539,34 @@ async function runDailyJob() {
     console.log(`[re-daily] anonymised ${anonymised.anonymised}/${anonymised.due} buyer(s) past their retention period`);
   }
 
+  // Workspace backups are a one-hour download, not an archive (audit C1-M6): a
+  // ZIP older than a day is removed, so no full copy of the buyer list outlives
+  // an erasure or a deleted workspace by more than that. Never throws.
+  const backups = await expireBackups().catch((err) => {
+    console.error('[re-daily] backup expiry failed:', err.message);
+    return { checked: 0, removed: 0, failed: 1 };
+  });
+  if (backups.removed || backups.failed) {
+    console.log(`[re-daily] backups: removed ${backups.removed} older than a day${backups.failed ? `, ${backups.failed} folder(s) failed` : ''}`);
+  }
+
+  // Audit C2-L8: invitation links made before migrations/130 still hold their plain
+  // value beside the hash. Once such an invitation has expired the plain value is
+  // removed (the user's ruling: valid until expiry, then gone). Platform-wide, fenced.
+  const plainInviteTokensCleared = await require('../utils/invites')
+    .clearExpiredPlainTokens(supabaseAdmin)
+    .catch((err) => {
+      console.error('[re-daily] clearing expired plain invitation tokens failed:', err.message);
+      return 0;
+    });
+  if (plainInviteTokensCleared) {
+    console.log(`[re-daily] invitations: removed the plain link of ${plainInviteTokensCleared} expired invitation(s)`);
+  }
+
   return {
     flipped, promises, escalations, renewals, expiry, orgs: orgIds.length, succeeded, alerted, reminded,
-    healthComputed, warningTasksFiled, reconciliationTasksFiled, stressAssessed, stressTasksFiled, pruned, anonymised,
+    healthComputed, warningTasksFiled, reconciliationTasksFiled, stressAssessed, stressTasksFiled, pruned, anonymised, backups,
+    plainInviteTokensCleared,
     enumerationError,
     workspaces: { total: orgIds.length, succeeded: orgIds.length - failedWorkspaces.length, failed: failedWorkspaces },
     paystack: { ...transactionCache.stats, truncations: transactionCache.truncations, workspaces_truncated: reconciliationTruncated },
@@ -565,6 +630,19 @@ async function runScheduledCampaignsCheck() {
   return result;
 }
 
+// Outright sales past their pay-by date. Files a staff task (rep + collections) for each one
+// with a balance, once, and does nothing else: no message to the buyer, no escalation, and the
+// unit is never released (outrightSaleService.sweepPastPayBy). Its own job so Admin Health shows
+// it by name; it runs just after the 18:00 cutoff (the day the date passes) and again with the
+// morning job as a catch-up, both idempotent.
+async function runOutrightPayBy() {
+  const result = await outrightSale.sweepPastPayBy();
+  if (result.tasks_filed) {
+    console.log(`[re-outright-pay-by] ${result.tasks_filed} task(s) filed for ${result.past_pay_by} outright sale(s) past their pay-by date`);
+  }
+  return result;
+}
+
 // TASK 1 — wraps a scheduled run (not every direct call of runDailyJob/
 // runEveningSweep, which tests and smoke scripts also make) with a
 // re_cron_runs row, so the admin dashboard's Health section has something to
@@ -586,6 +664,35 @@ async function recordedRun(jobName, fn) {
   } finally {
     await finishCronRun(runId, { orgsProcessed, errors });
   }
+  // A clean run tells the dead-man's switch (HEALTHCHECK_PING_URL, Batch I) that the jobs are
+  // alive. Only reached when fn() did not throw; a run with failed workspaces does not ping.
+  if (!cronRunHasFailures(errors)) await pingDeadMansSwitch();
+}
+
+// True when a run's recorded errors mean it did not go cleanly: a job-level throw, the
+// workspace list unreadable, or any workspace with a failed step. A truncated Paystack list
+// is recorded, not a failure.
+function cronRunHasFailures(errors) {
+  return (errors || []).some((e) => typeof e === 'string'
+    || (e && e.type === 'enumeration_failed')
+    || (e && e.type === 'workspaces' && Number(e.failed) > 0));
+}
+
+async function pingDeadMansSwitch() {
+  try { await require('../services/platformAlerts').ping(); } catch { /* a ping never fails a job */ }
+}
+
+// Platform alerts (migrations/135): the check cycle and the daily digest. Not recorded in
+// re_cron_runs (a row every five minutes would bury the real jobs); each never throws.
+async function runPlatformAlerts() {
+  const r = await require('../services/platformAlerts').runCycle();
+  if (r.opened || r.resolved || (r.errors && r.errors.length)) {
+    console.log(`[alerts] ${r.raised} firing, ${r.opened} new, ${r.emailed} emailed, ${r.resolved} resolved${r.errors.length ? `, ${r.errors.length} error(s)` : ''}`);
+  }
+  return r;
+}
+async function runPlatformAlertsDigest() {
+  return require('../services/platformAlerts').sendDigest();
 }
 
 let task = null;
@@ -616,31 +723,59 @@ const HOURLY_OPTIONS = { ...JOB_TIMEZONE, noOverlap: true };
 
 function buildSchedule() {
   return [
-    { key: 'daily', expression: SCHEDULE, options: JOB_TIMEZONE, label: 'brief',
+    { key: 'daily', job: 'daily_brief', expression: SCHEDULE, options: JOB_TIMEZONE, label: 'brief',
       handler: makeHandler('daily_brief', runDailyJob, '[re-daily] job') },
-    { key: 'evening', expression: EVENING_SCHEDULE, options: JOB_TIMEZONE, label: 'post-cutoff sweep',
+    { key: 'evening', job: 'evening_sweep', expression: EVENING_SCHEDULE, options: JOB_TIMEZONE, label: 'post-cutoff sweep',
       handler: makeHandler('evening_sweep', runEveningSweep, '[re-evening] sweep') },
-    { key: 'scheduledMessages', expression: SCHEDULED_MESSAGES_SCHEDULE, options: HOURLY_OPTIONS, label: 'scheduled messages',
+    { key: 'scheduledMessages', job: 'scheduled_messages', expression: SCHEDULED_MESSAGES_SCHEDULE, options: HOURLY_OPTIONS, label: 'scheduled messages',
       handler: makeHandler('scheduled_messages', runScheduledMessagesCheck, '[re-scheduled-messages] check') },
-    { key: 'scheduledCampaigns', expression: SCHEDULED_MESSAGES_SCHEDULE, options: HOURLY_OPTIONS, label: 'scheduled campaigns',
+    { key: 'scheduledCampaigns', job: 'scheduled_campaigns', expression: SCHEDULED_MESSAGES_SCHEDULE, options: HOURLY_OPTIONS, label: 'scheduled campaigns',
       handler: makeHandler('scheduled_campaigns', runScheduledCampaignsCheck, '[re-scheduled-campaigns] check') },
-    { key: 'salesVelocity', expression: SALES_VELOCITY_SCHEDULE, options: HOURLY_OPTIONS, label: 'sales velocity',
+    { key: 'outrightPayBy', job: 'outright_pay_by', expression: EVENING_SCHEDULE, options: JOB_TIMEZONE, label: 'outright pay-by check (evening)',
+      handler: makeHandler('outright_pay_by', runOutrightPayBy, '[re-outright-pay-by] check') },
+    { key: 'outrightPayByMorning', job: 'outright_pay_by', expression: SCHEDULE, options: JOB_TIMEZONE, label: 'outright pay-by check (morning catch-up)',
+      handler: makeHandler('outright_pay_by', runOutrightPayBy, '[re-outright-pay-by] check') },
+    { key: 'salesVelocity', job: 'sales_velocity_snapshot', expression: SALES_VELOCITY_SCHEDULE, options: HOURLY_OPTIONS, label: 'sales velocity',
       handler: makeHandler('sales_velocity_snapshot', runSalesVelocity, '[sales-velocity] job') },
+    // Not recorded in re_cron_runs, so no `job`: nothing alerts on the alert jobs themselves
+    // (the dead-man's switch covers them).
+    { key: 'platformAlerts', job: null, expression: env.cron.alertsSchedule, options: HOURLY_OPTIONS, label: 'platform alerts',
+      handler: () => runPlatformAlerts().catch((err) => console.error('[alerts] cycle failed:', err.message)) },
+    { key: 'platformAlertsDigest', job: null, expression: env.cron.alertsDigestSchedule, options: JOB_TIMEZONE, label: 'platform alerts digest',
+      handler: () => runPlatformAlertsDigest().catch((err) => console.error('[alerts] digest failed:', err.message)) },
   ];
 }
 
-function start() {
-  if (env.cron.disabled) {
-    console.log('[re-daily] disabled via RE_DISABLE_CRON');
-    return null;
+// The only way the jobs start. server.js calls start({ entryPoint: __filename }) and nothing
+// else may: any other caller (node -e, a script, a test, a REPL) is refused with an error,
+// whatever the environment says and whichever database it loaded. The off-switch is read
+// here, at the moment of starting, not once at load, and fails safe (jobGuard.flagOn).
+// Returns the daily task, or null when the jobs are switched off.
+function start({ entryPoint } = {}) {
+  const refusal = jobGuard.jobsStartRefusal({
+    entryPoint,
+    disableFlag: env.cron.disabled || process.env.RE_DISABLE_CRON,
+    supabaseUrl: env.supabase.url,
+  });
+  if (refusal) {
+    if (refusal.quiet) {
+      console.log('[re-daily] disabled via RE_DISABLE_CRON');
+      return null;
+    }
+    throw new Error(`[re-daily] refusing to start: ${refusal.message}`);
   }
-  if (task) return task; // require() is cached, but guard double-registration
+  if (task) return task; // double-registration guard
+
+  const warning = jobGuard.launchWarning({ nodeEnv: env.nodeEnv, supabaseUrl: env.supabase.url });
+  if (warning) console.warn(`[re-daily] WARNING: ${warning}`);
 
   const tasks = {};
-  for (const job of buildSchedule()) {
+  const schedule = buildSchedule();
+  for (const job of schedule) {
     tasks[job.key] = cron.schedule(job.expression, job.handler, job.options);
     console.log(`[re-daily] scheduled "${job.expression}" Africa/Lagos (${job.label})`);
   }
+  jobsState.recordRegistered(schedule);
   task = tasks.daily;
   eveningTask = tasks.evening;
   scheduledMessagesTask = tasks.scheduledMessages;
@@ -649,7 +784,6 @@ function start() {
   return task;
 }
 
-// Auto-start on require, so mounting is a single line in app.js.
-start();
+// No auto-start. server.js starts the jobs, explicitly (see the header).
 
-module.exports = { runDailyJob, start, buildSchedule, makeHandler, recordedRun, cronRunErrors, MAX_FAILED_IDS_RECORDED };
+module.exports = { runDailyJob, runOutrightPayBy, start, buildSchedule, makeHandler, recordedRun, cronRunErrors, cronRunHasFailures, MAX_FAILED_IDS_RECORDED, runAgentSteps, runPaymentStressStep, runPlatformAlerts, runPlatformAlertsDigest };

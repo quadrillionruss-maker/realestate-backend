@@ -101,7 +101,7 @@ async function runForOrg(orgId) {
   const report = await getInvestorReport(orgId);
   const branding = await resolveBranding(orgId);
   const html = buildInvestorReportHtml(report, branding);
-  const pdf = await renderHtmlToPdf(html);
+  const pdf = await renderHtmlToPdf(html, { orgId, branding });
   const period = report.period_end || lagosToday();
 
   let sentCount = 0;

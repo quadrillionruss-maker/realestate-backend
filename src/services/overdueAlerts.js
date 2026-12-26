@@ -21,6 +21,7 @@ const { describeStage } = require('./escalationService');
 const notify = require('./notificationService');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const outcomes = require('./outcomeService');
+const { isInstallmentPlan } = require('./saleKind');
 
 // Termii calls, one per buyer — a developer with a couple hundred buyers
 // three days from due plus a couple hundred who just missed used to send
@@ -54,13 +55,13 @@ async function notifyOverdue(orgId) {
   const yesterday = yesterdayOf(today);
   const company = settings?.company_name || 'Your developer';
 
-  const { data: rows, error } = await supabaseAdmin
+  const { data: allRows, error } = await supabaseAdmin
     .from('re_installment_schedule')
     .select(`
       id, installment_number, due_date, amount_due,
       re_installment_plans!inner(
         re_reservations!inner(
-          id, escalation_stage,
+          id, escalation_stage, property_type,
           re_customers(full_name, phone),
           re_units(unit_number, re_projects(name)),
           re_sales_reps(id, users(full_name, email))
@@ -71,7 +72,11 @@ async function notifyOverdue(orgId) {
     .eq('due_date', yesterday);
   if (error) throw error;
 
-  if (!rows?.length) return { sent: 0, reason: 'nothing new became overdue' };
+  // A cash buyer who has not paid yet has not missed a payment: an outright sale is never
+  // announced to the rep or the MD as one (saleKind.js). The pay-by sweep files a task instead.
+  const rows = (allRows || []).filter((row) => isInstallmentPlan(row.re_installment_plans?.re_reservations));
+
+  if (!rows.length) return { sent: 0, reason: 'nothing new became overdue' };
 
   // Group by rep. Unassigned buyers fall to the MD — an unassigned overdue
   // buyer is a management problem rather than a rep's.
@@ -213,7 +218,7 @@ async function remindUpcoming(orgId) {
     id, due_date, amount_due, status,
     re_installment_plans!inner(
       re_reservations!inner(
-        id, escalation_stage,
+        id, escalation_stage, property_type,
         re_customers(id, full_name, phone),
         re_units(unit_number, re_projects(name))
       )
@@ -235,6 +240,9 @@ async function remindUpcoming(orgId) {
     const reservation = row.re_installment_plans?.re_reservations;
     const customer = reservation?.re_customers;
     if (!customer?.phone) return;
+    // Never text a cash buyer about a payment "due" or "missed" (saleKind.js): an outright
+    // sale has a pay-by date, and what follows it is a staff decision, not an automatic SMS.
+    if (!isInstallmentPlan(reservation)) return;
 
     // Anything past a gentle reminder is a conversation a person should be
     // having, not a text message.
@@ -259,6 +267,9 @@ async function remindUpcoming(orgId) {
       template: kind === 'upcoming' ? 'reminder_before_due' : 'reminder_after_missed',
       relatedType: 're_installment_schedule',
       relatedId: row.id,
+      // Audit C2-L1: a reminder is an automated nudge — held in quiet hours, capped per day.
+      customerId: customer.id,
+      automation: { capped: true },
     });
     if (result.status === 'sent') {
       sent += 1;
@@ -274,10 +285,13 @@ async function remindUpcoming(orgId) {
     }
   };
 
-  await mapWithConcurrency(upcoming.data || [], SMS_CONCURRENCY, (row) => send(row, 'upcoming'));
-  await mapWithConcurrency(justMissed.data || [], SMS_CONCURRENCY, (row) => send(row, 'missed'));
+  const isInstallmentRow = (row) => isInstallmentPlan(row.re_installment_plans?.re_reservations);
+  const upcomingRows = (upcoming.data || []).filter(isInstallmentRow);
+  const missedRows = (justMissed.data || []).filter(isInstallmentRow);
+  await mapWithConcurrency(upcomingRows, SMS_CONCURRENCY, (row) => send(row, 'upcoming'));
+  await mapWithConcurrency(missedRows, SMS_CONCURRENCY, (row) => send(row, 'missed'));
 
-  return { sent, upcoming: (upcoming.data || []).length, missed: (justMissed.data || []).length };
+  return { sent, upcoming: upcomingRows.length, missed: missedRows.length };
 }
 
 // Inline styles only — Gmail strips <style> blocks, and an alert that renders

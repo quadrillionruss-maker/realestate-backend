@@ -15,6 +15,7 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const { renderHtmlToPdf } = require('./pdfAdapter');
 const notify = require('./notificationService');
 const { escapeHtml } = require('../utils/escapeHtml');
+const { parsePercent } = require('../utils/amount');
 
 const PARTY_TYPES = ['internal_rep', 'external_agent'];
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
@@ -78,10 +79,8 @@ function validateParties(parties) {
     if (party.party_type === 'external_agent' && !String(party.agent_email || '').trim()) {
       throw Object.assign(new Error('An external_agent party needs an agent_email — that is how their commission statement is sent.'), { statusCode: 400 });
     }
-    const pct = Number(party.commission_split_percentage);
-    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
-      throw Object.assign(new Error('Each party needs a commission_split_percentage between 0 and 100.'), { statusCode: 400 });
-    }
+    // utils/amount.js: plain digits, two decimals at most, above 0 and up to 100 ("5e1" is not 50).
+    const pct = parsePercent(party.commission_split_percentage, { field: 'commission_split_percentage', min: 0.01, max: 100 });
     total += pct;
   }
   // Rounding tolerance for the kind of split a human actually types
@@ -226,7 +225,7 @@ async function notifyExternalParties(orgId, {
         const pdf = await renderHtmlToPdf(statementHtml({
           companyName, customerName: customer?.full_name, unitLabel, party,
           shareAmount: party.share_amount, commissionAmount, paymentAmount: payment.amount, paidAt: payment.paid_at,
-        }));
+        }), { orgId });
         await notify.sendEmail({
           orgId,
           to: party.agent_email,

@@ -56,6 +56,13 @@
   // next to it.
   var surveyReservationId = (/[#&]survey=([^&]+)/.exec(window.location.hash) || [])[1] || '';
 
+  // A second portal link opened in the same tab differs only in its fragment, which the browser
+  // treats as the same page: without this, the first account (and the first developer's brand)
+  // stays on screen. replaceState does not fire hashchange, so stripping the token cannot loop.
+  window.addEventListener('hashchange', function () {
+    if (/[#&]token=/.test(window.location.hash)) window.location.reload();
+  });
+
   if (fragmentToken) {
     session(STORE_KEY, fragmentToken);
     try {
@@ -152,6 +159,8 @@
   // which country the buyer happens to be opening it from.
   function fmtDate(value) {
     if (!value) return '—';
+    // The server's marker for a payment whose date nobody knows (utils/paidDate.js).
+    if (String(value).indexOf('1970-01-01') === 0) return 'Date unknown';
     var d = new Date(value);
     return isNaN(d.getTime()) ? '—' : d.toLocaleDateString('en-NG', {
       day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Africa/Lagos',
@@ -412,7 +421,7 @@
       '<div class="card"><div class="card-body">' +
         '<div class="serif portal-empty-title mb-1">Before you continue</div>' +
         '<p class="muted fs-13-5 lh-loose mb-2">' + esc(developer.company_name || 'Your developer') +
-          ' keeps your account on Archta. Please read the Privacy Policy. It explains how your personal data is used ' +
+          ' keeps your account on this portal. Please read the Privacy Policy. It explains how your personal data is used ' +
           'and what your rights are, including the right to ask for it to be erased.</p>' +
         '<p class="mb-2"><a href="./privacy.html" target="_blank" rel="noopener" id="privacy-link">Read the Privacy Policy</a></p>' +
         '<label class="flex-row gap-14 fs-13-5 mb-2" for="privacy-ack">' +
@@ -679,6 +688,11 @@
       return fail(err.message);
     }
 
+    // The developer's own name, logo and accent colour, and the "Powered by" line when the workspace
+    // shows it. Applied before anything else is drawn — including the privacy gate — so the buyer
+    // never sees another company's header first. Without brand.js the page simply stays neutral.
+    if (window.ArchtaBrand) window.ArchtaBrand.applyToPage(account.brand);
+
     // NDPR — nothing of the account is shown until the current privacy notice
     // has been acknowledged.
     if (account.privacy && !account.privacy.acknowledged) return renderPrivacyGate(account);
@@ -768,7 +782,8 @@
             '<div class="stat-value">' + esc(naira(s.balance)) + '</div>' + fxLine(s.balance) + '</div>' +
         '</div>' +
         '<div class="meter mt-2"><i data-w="' + s.progress_percent + '"></i></div>' +
-        '<div class="page-sub mt-1">' + s.progress_percent + '% of ' + esc(naira(s.total_contracted)) + ' settled</div>' +
+        '<div class="page-sub mt-1">' + s.progress_percent + '% of ' + esc(naira(s.total_contracted)) + ' settled' +
+          (s.total_waived ? ' · ' + esc(naira(s.total_waived)) + ' waived, not owed' : '') + '</div>' +
       '</div></div>' +
 
       // The tenancy end date, prominent and near the top — not folded into the
@@ -879,9 +894,9 @@
             '<p class="page-sub mt-1">Use your payment history with us as proof of creditworthiness when applying for financing.</p>' +
             '<button class="btn-quiet mt-1" id="btn-financing-toggle">Apply for bank financing</button>' +
             '<div class="hidden mt-2" id="financing-form">' +
-              '<div class="field"><label>Bank name</label><input class="input" id="financing-bank" placeholder="e.g. GTBank"></div>' +
-              '<div class="field"><label>Amount requested</label><div class="input-money"><input class="input" id="financing-amount" type="number" min="1" step="1"></div></div>' +
-              '<div class="field"><label>Note (optional)</label><textarea class="input" id="financing-notes" rows="2"></textarea></div>' +
+              '<div class="field"><label for="financing-bank">Bank name</label><input class="input" id="financing-bank" placeholder="e.g. GTBank"></div>' +
+              '<div class="field"><label for="financing-amount">Amount requested</label><div class="input-money"><input class="input" id="financing-amount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money></div></div>' +
+              '<div class="field"><label for="financing-notes">Note (optional)</label><textarea class="input" id="financing-notes" rows="2"></textarea></div>' +
               '<button class="btn brass" id="btn-financing-submit">Submit application</button>' +
             '</div>' +
           '</div></div>'
@@ -896,7 +911,7 @@
             '<div class="card-head"><div class="card-title">Messages</div></div>' +
             '<div class="card-body">' +
               '<div id="message-thread" class="message-thread"><p class="page-sub">Loading…</p></div>' +
-              '<div class="field mt-2"><textarea class="input" id="message-input" rows="2" placeholder="Write a message to your developer"></textarea></div>' +
+              '<div class="field mt-2"><textarea class="input" id="message-input" rows="2" aria-label="Message to your developer" placeholder="Write a message to your developer"></textarea></div>' +
               '<button class="btn brass" id="btn-send-message">Send</button>' +
             '</div>' +
           '</div>'
@@ -915,7 +930,7 @@
               // motivates posting/referring in the same breath the buyer is
               // already reading the community, not a separate destination.
               '<div id="community-referrers" class="mt-2"></div>' +
-              '<div class="field mt-2"><textarea class="input" id="community-post-input" rows="2" maxlength="500" placeholder="Share something with other buyers in this project"></textarea></div>' +
+              '<div class="field mt-2"><textarea class="input" id="community-post-input" rows="2" maxlength="500" aria-label="Post to other buyers in this project" placeholder="Share something with other buyers in this project"></textarea></div>' +
               '<button class="btn brass" id="btn-post-community">Post</button>' +
             '</div>' +
           '</div>'
@@ -1080,7 +1095,7 @@
               : '') +
             '<button class="btn-quiet mt-1" data-community-reply-toggle="' + esc(p.id) + '">Reply</button>' +
             '<div class="hidden mt-1" data-community-reply-form="' + esc(p.id) + '">' +
-              '<textarea class="input" data-community-reply-input="' + esc(p.id) + '" rows="2" maxlength="300"></textarea>' +
+              '<textarea class="input" data-community-reply-input="' + esc(p.id) + '" rows="2" maxlength="300" aria-label="Your reply"></textarea>' +
               '<button class="btn-quiet mt-1" data-community-reply-submit="' + esc(p.id) + '">Send reply</button>' +
             '</div>' +
           '</div>';
@@ -1246,7 +1261,7 @@
       '<button class="btn-quiet" data-hardship-toggle="' + esc(r.id) + '">Request payment pause</button>' +
       '<div class="hidden mt-1" data-hardship-form="' + esc(r.id) + '">' +
         '<div class="field"><label>Reason</label>' +
-          '<textarea class="input" data-hardship-reason="' + esc(r.id) + '" rows="3" ' +
+          '<textarea class="input" data-hardship-reason="' + esc(r.id) + '" rows="3" aria-label="Reason for the payment pause" ' +
             'placeholder="Tell us briefly what has changed (at least 20 characters)"></textarea></div>' +
         '<div class="field"><label>How many months do you need?</label>' +
           '<select class="select" data-hardship-months="' + esc(r.id) + '">' +
@@ -1259,6 +1274,29 @@
     '</div>';
   }
 
+  // An outright sale reads as one amount and one date — "Amount to pay" and "Pay by <date>", or
+  // "Paid". It is never "Next payment", never an installment and never "Overdue": the server sends
+  // r.outright already worded for the buyer (saleKind.buyerFacingOutright).
+  function outrightBlock(r, schedule) {
+    var o = r.outright;
+    var row = schedule.filter(function (x) { return x.status !== 'waived'; })[0];
+    var paid = o.state === 'paid';
+    return '<div class="page-sub mt-2 label-caps">' + esc(o.heading) + '</div>' +
+      '<div class="flex-row justify-between gap-14 align-end mt-1" data-outright-block="' + esc(r.id) + '">' +
+        '<div>' +
+          (paid
+            ? '<div class="mono fs-21">' + esc(nairaExact(o.amount_due)) + '</div>' +
+              '<div class="page-sub">Paid in full</div>'
+            : '<div class="mono fs-21">' + esc(nairaExact(o.amount_to_pay)) + '</div>' + fxLine(o.amount_to_pay) +
+              '<div class="page-sub">Pay by <span class="nowrap">' + esc(fmtDate(o.pay_by)) + '</span>' +
+                (o.amount_paid > 0 ? ' · ' + esc(nairaExact(o.amount_paid)) + ' paid so far' : '') + '</div>') +
+        '</div>' +
+        (!paid && row && row.id !== justPaidSchedule
+          ? '<button class="btn brass" data-schedule="' + esc(row.id) + '" aria-label="Pay ' + esc(nairaExact(o.amount_to_pay)) + ' for this unit">Pay now</button>'
+          : (row && row.id === justPaidSchedule && !paid ? '<span class="badge pending">confirming…</span>' : '')) +
+      '</div>';
+  }
+
   function reservationBlock(r) {
     var unit = r.re_units || {};
     var project = unit.re_projects || {};
@@ -1269,7 +1307,10 @@
     plans.forEach(function (plan) {
       (plan.re_installment_schedule || []).forEach(function (row) { schedule.push(row); });
     });
-    schedule.sort(function (a, b) { return a.installment_number - b.installment_number; });
+    // An earlier plan's rows come first: numbers start again on a restructured plan.
+    schedule.sort(function (a, b) {
+      return (b.earlier_plan ? 1 : 0) - (a.earlier_plan ? 1 : 0) || a.installment_number - b.installment_number;
+    });
 
     return '<div class="card mt-2">' +
       '<div class="card-head">' +
@@ -1331,7 +1372,9 @@
               ? '<img class="construction-photo mt-2" src="' + esc(r.construction.latest_photo_url) + '" alt="Latest construction photo — ' + esc(r.construction.name) + '">'
               : '')
           : '') +
-        (schedule.length
+        (r.outright && schedule.length
+          ? outrightBlock(r, schedule)
+          : schedule.length
           ? '<div class="page-sub mt-2 label-caps">' +
               (rental ? 'Monthly rent' : 'Payment plan') +
             '</div>' +
@@ -1345,6 +1388,7 @@
                       // the due date, which would be a bare date again.
                       ? (row.paid_at ? 'paid <span class="nowrap">' + esc(fmtDate(row.paid_at)) + '</span>' : 'paid')
                       : 'due <span class="nowrap">' + esc(dueText(row)) + '</span>') +
+                    (row.earlier_plan ? ' · earlier plan' : '') +
                   '</span></span>' +
                 // A row the buyer has just paid shows "confirming", not
                 // "pending" with a live Pay button beside it. That combination
@@ -1353,7 +1397,7 @@
                 (row.id === justPaidSchedule && row.status !== 'paid'
                   ? '<span class="badge pending">confirming…</span>'
                   : '<span class="badge ' + esc(row.status) + '">' + esc(row.status) + '</span>') +
-                (row.status !== 'paid' && row.id !== justPaidSchedule
+                (row.status !== 'paid' && row.status !== 'waived' && row.status !== 'rescheduled' && row.id !== justPaidSchedule
                   // Every row's button says just "Pay" visually — fine
                   // sighted, since it sits next to its own amount and date,
                   // but a screen reader lists all of them with no context
@@ -1414,7 +1458,7 @@
             '<button class="btn-quiet mt-1" data-snag-toggle="' + esc(r.id) + '">Log a snagging item</button>' +
             '<div class="hidden mt-1" data-snag-form="' + esc(r.id) + '">' +
               '<div class="field"><label>Describe the issue</label>' +
-                '<textarea class="input" data-snag-description="' + esc(r.id) + '" rows="2"></textarea></div>' +
+                '<textarea class="input" data-snag-description="' + esc(r.id) + '" rows="2" aria-label="Describe the issue"></textarea></div>' +
               '<div class="field"><label>Photo (optional)</label>' +
                 '<input class="input" type="file" accept="image/jpeg,image/png,image/webp" data-snag-photo="' + esc(r.id) + '"></div>' +
               '<button class="btn brass" data-snag-submit="' + esc(r.id) + '">Submit</button>' +
@@ -1619,11 +1663,13 @@
     if (financingSubmit) {
       financingSubmit.addEventListener('click', async function () {
         var bank = (el('financing-bank').value || '').trim();
-        var amount = Number(el('financing-amount').value);
         var notes = (el('financing-notes').value || '').trim();
 
         if (!bank) { toast('Enter a bank name.', 'err'); return; }
-        if (!(amount > 0)) { toast('Enter the amount you are requesting.', 'err'); return; }
+        // The text exactly as typed, judged by the one amount rule (amount.js); the server judges again.
+        var amount;
+        try { amount = window.AmountRule.parse(el('financing-amount').value, { blank: 'Enter the amount you are requesting.' }); }
+        catch (err) { toast(err.message, 'err'); return; }
 
         financingSubmit.disabled = true;
         financingSubmit.classList.add('is-working');

@@ -8,6 +8,7 @@
 
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { auditSystem } = require('./auditService');
+const { AmountError, MAX_KOBO, messageFor } = require('../utils/amount');
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -53,6 +54,9 @@ function buildSchedule({ totalAmount, numberOfInstallments, frequency = 'monthly
   if (!Number.isFinite(totalKobo) || totalKobo <= 0) {
     throw new Error('total_amount must be a positive number');
   }
+  // The ceiling every amount in the product shares (utils/amount.js) — a plan total of 5e26 is not
+  // a plan. A 400 AmountError, so no caller turns it into a 500.
+  if (totalKobo > MAX_KOBO) throw new AmountError(messageFor('too_large', { field: 'total_amount' }), 'too_large');
   if (!Number.isInteger(count) || count < 1 || count > 120) {
     throw new Error('number_of_installments must be a whole number between 1 and 120');
   }

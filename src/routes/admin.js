@@ -17,6 +17,9 @@ const adminService = require('../services/adminService');
 const onboarding = require('../services/onboardingService');
 const clientErrors = require('../services/clientErrorService');
 const aiEvaluation = require('../services/aiEvaluationService');
+const planAdmin = require('../services/planAdminService');
+const signups = require('../services/signupService');
+const { assessProxyChain } = require('../middleware/proxyCheck');
 
 const router = express.Router();
 
@@ -132,6 +135,11 @@ router.post('/workspaces/:id/send-test-brief', wrap(async (req, res) => {
   res.json(await adminService.sendTestBrief(req.params.id));
 }));
 
+// The portal's "Powered by Archta" line. Body: { show_powered_by: boolean }.
+router.patch('/workspaces/:id/branding', wrap(async (req, res) => {
+  res.json(await adminService.setPoweredBy(req.params.id, (req.body || {}).show_powered_by));
+}));
+
 router.post('/workspaces/:id/reset-brief-cache', wrap(async (req, res) => {
   res.json(await adminService.resetBriefCache(req.params.id));
 }));
@@ -149,11 +157,48 @@ router.get('/health', wrap(async (req, res) => {
   res.json(await adminService.health());
 }));
 
+// Audit C2-L11 — check the OpenAI model again (after changing OPENAI_BRIEF_MODEL or the
+// key and redeploying, or when OpenAI was unreachable at boot). Read-only at OpenAI:
+// GET /v1/models/<model>, no prompt sent. Answers the same shape Health shows.
+// Batch I — platform alerts (migrations/135, services/platformAlerts.js): what is open,
+// acknowledged and recently resolved, whether email and the dead-man's switch are working;
+// run the checks now; acknowledge one. Never a link, a token or buyer data in any of it.
+router.get('/alerts', wrap(async (req, res) => {
+  res.json(await require('../services/platformAlerts').list());
+}));
+
+router.post('/alerts/check', wrap(async (req, res) => {
+  const r = await require('../services/platformAlerts').runCycle({ doPing: false });
+  res.json({ available: r.available, firing: r.raised, opened: r.opened, emailed: r.emailed, resolved: r.resolved, failed_checks: r.failed_checks, errors: r.errors.length });
+}));
+
+// Body: actor (optional, the name the operator signs with).
+router.post('/alerts/:id/acknowledge', wrap(async (req, res) => {
+  res.json(await require('../services/platformAlerts').acknowledge({ id: req.params.id, actor: req.body?.actor }));
+}));
+
+router.post('/ai-model-check', wrap(async (req, res) => {
+  res.json(await require('../services/aiModelCheck').checkModel());
+}));
+
 // AUDIT FIX (AD7) — the sidebar used to show a static "Archta Admin" label
 // with nothing distinguishing one deploy from the next, so "did my change
 // actually ship" had no answer short of checking Render directly.
 router.get('/version', wrap(async (req, res) => {
   res.json(adminService.version());
+}));
+
+// Audit C1-M15 — whether TRUST_PROXY_HOPS matches the proxies in front, judged
+// from this request (middleware/proxyCheck.js). The address is the caller's own.
+router.get('/proxy-check', wrap(async (req, res) => {
+  res.json({ ...assessProxyChain({ forwardedFor: req.headers['x-forwarded-for'], hops: env.trustProxyHops, ip: req.ip }), your_address_as_seen: req.ip || null });
+}));
+
+// What this process is still doing: requests being answered and background work that outlives its
+// request (utils/inflight.js). Counts only. The e2e harnesses wait for zero before they delete a
+// workspace, so a receipt render finishing late does not write into a workspace that is already gone.
+router.get('/background', wrap(async (req, res) => {
+  res.json(require('../utils/inflight').snapshot());
 }));
 
 router.get('/migrations', wrap(async (req, res) => {
@@ -173,6 +218,65 @@ router.get('/ai-evaluation', wrap(async (req, res) => {
 
 router.get('/revenue', wrap(async (req, res) => {
   res.json(await adminService.revenue());
+}));
+
+// ── Plans (migrations/120; services/planAdminService.js) ────────────────────
+// Billing is manual: the operator records plan changes, dates and payments here. Every change
+// needs a reason and lands in the insert-only ledger.
+router.get('/plans', wrap(async (req, res) => {
+  res.json(await planAdmin.catalog());
+}));
+
+// Expiring within 14 days, in grace, or lapsed — the Health tab's list.
+router.get('/plan-health', wrap(async (req, res) => {
+  res.json(await planAdmin.healthList());
+}));
+
+router.get('/workspaces/:id/plan', wrap(async (req, res) => {
+  res.json(await planAdmin.getWorkspacePlan(req.params.id));
+}));
+
+// Body: any of plan, billing_period, renewal_date, status, grace_until, amount, founding_lock,
+// locked_amount, limit_overrides, feature_overrides — plus `reason` (required) and `actor` (the
+// name the operator signs the change with, optional).
+router.put('/workspaces/:id/plan', wrap(async (req, res) => {
+  const body = req.body || {};
+  res.json(await planAdmin.changePlan(req.params.id, body, { reason: body.reason, actorLabel: body.actor }));
+}));
+
+router.get('/workspaces/:id/plan/ledger', wrap(async (req, res) => {
+  res.json(await planAdmin.listLedger(req.params.id, { limit: req.query.limit }));
+}));
+
+// ── Sign-ups (migrations/134; services/signupService.js) ───────────────────
+// A new sign-up's workspace waits here. Approving assigns the pilot plan; rejecting needs a
+// reason (kept for the platform team, never shown to the applicant) and blocks the address.
+// Every decision and every lifted block is written to re_admin_actions.
+router.get('/signups/summary', wrap(async (req, res) => {
+  res.json(await signups.summary());
+}));
+
+router.get('/signups', wrap(async (req, res) => {
+  res.json(await signups.list({ status: req.query.status || 'pending', limit: req.query.limit }));
+}));
+
+// Body: actor (optional, the name the operator signs with).
+router.post('/signups/:userId/approve', wrap(async (req, res) => {
+  res.json(await signups.decide({ userId: req.params.userId, decision: 'approved', actor: req.body?.actor }));
+}));
+
+// Body: reason (required), actor (optional).
+router.post('/signups/:userId/reject', wrap(async (req, res) => {
+  res.json(await signups.decide({ userId: req.params.userId, decision: 'rejected', reason: req.body?.reason, actor: req.body?.actor }));
+}));
+
+router.get('/signup-blocks', wrap(async (req, res) => {
+  res.json(await signups.listBlocks({ limit: req.query.limit }));
+}));
+
+// Body: reason (required), actor (optional).
+router.post('/signup-blocks/:id/lift', wrap(async (req, res) => {
+  res.json(await signups.liftBlock({ id: req.params.id, reason: req.body?.reason, actor: req.body?.actor }));
 }));
 
 router.get('/feature-usage', wrap(async (req, res) => {

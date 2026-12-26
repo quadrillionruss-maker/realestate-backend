@@ -207,6 +207,10 @@ async function notifyReferrer(orgId, { referrer, referred, rewardType, amount, a
       template: 'referral_completed',
       relatedType: 're_customers',
       relatedId: referrer.id,
+      // Audit C2-L1: sent when a referred buyer's payment lands — at any hour, so held in
+      // quiet hours (counted, not capped).
+      customerId: referrer.id,
+      automation: { capped: false },
     });
   }
   if (referrer.phone) {
@@ -218,6 +222,7 @@ async function notifyReferrer(orgId, { referrer, referred, rewardType, amount, a
       relatedType: 're_customers',
       relatedId: referrer.id,
       initiator: 'automated', customerId: referrer.id,
+      automation: { capped: false },
     });
   }
 }

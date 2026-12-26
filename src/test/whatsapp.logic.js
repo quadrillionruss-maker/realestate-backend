@@ -35,7 +35,12 @@ function loadMutated(relativeFile, mutate) {
   return m.exports;
 }
 
-async function run({ assert, test, testAsync, section, withFakeStore }) {
+async function run({ assert, test, testAsync, section, withFakeStore, atClock }) {
+  // Quiet hours (migration 133, audit C2-L1) hold automated messages from 20:00 to 08:00 Lagos.
+  // The send tests below are not about quiet hours, so they run at 11:00 Lagos, whatever the
+  // real time is (they used to pass or fail by the hour the suite ran).
+  const DAYTIME = '2026-12-21T10:00:00Z';
+  const inDaytime = (body) => () => atClock(DAYTIME, body);
   const { encrypt } = require('../utils/credentials');
   const policy = require('../services/whatsappPolicy');
   const notify = require('../services/notificationService');
@@ -52,6 +57,9 @@ async function run({ assert, test, testAsync, section, withFakeStore }) {
     return {
       re_org_settings: [{
         organization_id: ORG, whatsapp_token_encrypted: encrypt('workspace-token'), whatsapp_phone_number_id: 'PN-ORG',
+        // Its own App Secret, so buyers' replies can be verified (#17: without one, and with no
+        // platform secret, automatic sending cannot be switched on).
+        whatsapp_app_secret_encrypted: encrypt('workspace-app-secret'),
         whatsapp_automation_enabled: false, whatsapp_test_succeeded_at: null, whatsapp_connection_changed_at: null,
         notify_md_email: null, ...settings,
       }],
@@ -521,7 +529,7 @@ async function run({ assert, test, testAsync, section, withFakeStore }) {
     });
   });
 
-  await testAsync('the Sales Agent audience: phone + no live reservation + consent GRANTED; with automation off it does nothing at all', async () => {
+  await testAsync('the Sales Agent audience: phone + no live reservation + consent GRANTED; with automation off it does nothing at all', inDaytime(async () => {
     const salesAgent = require('../services/salesAgent');
     const lead = (id, extra) => buyer(id, { created_at: new Date().toISOString(), ...extra });
     const leads = [
@@ -541,9 +549,9 @@ async function run({ assert, test, testAsync, section, withFakeStore }) {
       assert.strictEqual(result.sent, 1);
       assert.deepStrictEqual(calls.map((c) => c.body.to), ['2348031230001'], 'only the consented lead was messaged');
     }));
-  });
+  }));
 
-  await testAsync('the hourly scheduled-message sweep: a message queued before automation was off / WhatsApp was disconnected is not sent, and a task says why', async () => {
+  await testAsync('the hourly scheduled-message sweep: a message queued before automation was off / WhatsApp was disconnected is not sent, and a task says why', inDaytime(async () => {
     const { checkScheduledMessages } = require('../services/scheduledMessageService');
     const row = (id, customerId, extra = {}) => ({
       id, organization_id: ORG, customer_id: customerId, message: 'Reminder', status: 'pending',
@@ -570,9 +578,9 @@ async function run({ assert, test, testAsync, section, withFakeStore }) {
       assert.strictEqual(tables.re_scheduled_messages.find((m) => m.id === 'sm-2').status, 'failed');
       assert.match(tables.re_tasks[0].notes, /not been recorded as agreeing/);
     }));
-  });
+  }));
 
-  await testAsync('a WhatsApp campaign is refused up front when WhatsApp is not connected or automation is off, and reaches only consented buyers when it is on', async () => {
+  await testAsync('a WhatsApp campaign is refused up front when WhatsApp is not connected or automation is off, and reaches only consented buyers when it is on', inDaytime(async () => {
     const campaigns = require('../services/campaignService');
     const tables = { ...world(), re_campaigns: [], re_campaign_deliveries: [] };
     tables.re_campaigns.push({
@@ -586,7 +594,7 @@ async function run({ assert, test, testAsync, section, withFakeStore }) {
       assert.strictEqual(tables.re_campaigns[0].status, 'draft', 'a refused campaign stays sendable');
       assert.strictEqual(calls.length, 0);
     }));
-  });
+  }));
 
   test('every WhatsApp call site names its initiator, and every automated one names its buyer', () => {
     const offenders = [];

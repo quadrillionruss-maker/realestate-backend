@@ -9,12 +9,14 @@
 // should still be recorded, just capped.
 
 const { supabaseRaw } = require('../middleware/orgContext');
+const { redactLinkTokens } = require('../utils/linkTokens');
 
 const MAX_MESSAGE = 1000;
 const MAX_STACK = 4000;
 const MAX_SHORT = 500;
 
-const trunc = (value, max) => (value == null ? null : String(value).slice(0, max));
+// Cut to length, and never with a sign-in link in it: a page's address can carry one.
+const trunc = (value, max) => (value == null ? null : redactLinkTokens(String(value)).slice(0, max));
 
 async function report({ orgId, userId, app, message, stack, screen, url, userAgent }) {
   const { error } = await supabaseRaw.from('re_client_errors').insert({
@@ -207,7 +209,24 @@ async function reportJobWarning(job, message, { now = Date.now(), orgId = null }
   }
 }
 
+// A process-level event (audit C1-M11): an unhandled rejection the process survived,
+// or the uncaught exception it is about to exit on (utils/processGuards.js). Only the
+// one-line description that file builds — never the rejected value itself — masked
+// again here, under the same dedupe and flood limits as every server error. Never throws.
+async function reportProcessEvent(kind, summary, { now = Date.now() } = {}) {
+  try {
+    const clean = scrubMessage(summary);
+    return await recordServerRow({
+      screen: `PROCESS ${String(kind || 'event')}`.slice(0, MAX_SHORT), message: clean,
+      rowMessage: `${String(kind || 'event')}: ${clean}`, orgId: null, userId: null, url: null,
+    }, now);
+  } catch (e) {
+    console.warn('[server-errors] could not record a process event:', e && e.message);
+    return { recorded: false, reason: 'failed' };
+  }
+}
+
 module.exports = {
-  report, list, resolve, reportServerError, reportJobWarning, resetServerErrorState, scrubMessage,
+  report, list, resolve, reportServerError, reportJobWarning, reportProcessEvent, resetServerErrorState, scrubMessage,
   SERVER_ERROR_LIMITS: { DEDUPE_WINDOW_MS, GLOBAL_MAX_PER_WINDOW, MAX_FINGERPRINTS },
 };

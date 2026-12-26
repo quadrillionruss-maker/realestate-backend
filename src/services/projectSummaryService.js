@@ -13,6 +13,7 @@
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const timeline = require('./projectTimelineService');
+const aiUsage = require('./aiUsage');
 const { createRefTokenizer, resolveRefsInText } = require('./aiAssistantService');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
@@ -169,7 +170,11 @@ async function generateSummary(orgId, projectId) {
   let generatedBy = 'model';
   let lastError = env.openai.apiKey ? null : new Error('OPENAI_API_KEY not configured');
 
-  if (env.openai.apiKey) {
+  // #19 (C2-M5): the workspace's stored daily allowance (config/aiCaps.js), taken before the call.
+  const quota = env.openai.apiKey ? await aiUsage.takeModelCall(orgId, 'project_summary') : null;
+  if (env.openai.apiKey && !quota.allowed) lastError = new Error(`AI allowance: ${quota.reason}`);
+
+  if (env.openai.apiKey && quota.allowed) {
     for (const delay of [0, 4_000]) {
       if (delay) await sleep(delay);
       try {

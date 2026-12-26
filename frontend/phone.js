@@ -57,11 +57,21 @@
     intl_leading_zero: 'An international number cannot start with +0 or 000.'
   };
 
+  // #23 (audit C2-L5): a spreadsheet that stored the phone column as a number shows it as
+  // 2.34803E+12 — the digits after the fifth are already gone, so it cannot be repaired.
+  // Same reason code as any other letter (the SQL twin, re_phone_parse, agrees on codes);
+  // only the sentence says what happened and what to do.
+  var SCIENTIFIC = /^[+-]?\d+(?:[.,]\d+)?[eE][+-]?\d+$/;
+  var EXCEL_MESSAGE = 'This looks like a number a spreadsheet turned into scientific notation (for example 2.34803E+12), ' +
+    'which has lost digits. Format the phone column as Text, re-enter the numbers, and import again.';
+
   function invalid(original, reason) {
+    var message = MESSAGES[reason] || 'Not a valid phone number.';
+    if (reason === 'letters' && SCIENTIFIC.test(String(original).replace(/\s+/g, ''))) message = EXCEL_MESSAGE;
     return {
       original: original, valid: false, kind: reason === 'empty' ? 'empty' : 'invalid',
       e164: null, digits: null, verified: false,
-      reason: reason, message: MESSAGES[reason] || 'Not a valid phone number.',
+      reason: reason, message: message,
       label: reason === 'empty' ? 'No number' : 'Invalid number'
     };
   }
@@ -146,6 +156,20 @@
     return invalid(original, 'no_country_code');
   }
 
+  // A spreadsheet that strips the "+" from "+44 7700 900123" leaves 447700900123: digits that are
+  // not Nigerian-shaped, so the number is (rightly) refused as having no country code. The refusal
+  // alone reads as "your number is wrong"; this says what probably happened and how to fix the
+  // file. It never changes the verdict — a number without "+" or "00" is still not accepted as
+  // international — and it speaks only for the one reason it can be sure of. Returns text or null.
+  function droppedPlusHint(raw) {
+    var p = parsePhone(raw);
+    if (p.valid || p.reason !== 'no_country_code') return null;
+    var digits = String(raw).replace(/\D/g, '');
+    if (digits.length < 9 || digits.length > 15) return null;
+    return 'If this is an international number, the "+" was probably dropped by the spreadsheet (Excel and Google Sheets do this when a column is formatted as a number): it reads ' +
+      digits + '. Format the column as Text and write it as +' + digits + '.';
+  }
+
   // The form WhatsApp's API and wa.me want: country code + number, digits only.
   function toWhatsAppDigits(raw, options) {
     var p = parsePhone(raw, options);
@@ -171,6 +195,7 @@
     toWhatsAppDigits: toWhatsAppDigits,
     toE164: toE164,
     samePhone: samePhone,
+    droppedPlusHint: droppedPlusHint,
     MESSAGES: MESSAGES
   };
 });

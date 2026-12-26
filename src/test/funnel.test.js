@@ -8,7 +8,7 @@
 // A separate file from logic.test.js on purpose: that file is large and shared, and this
 // feature's rules read better in one place.
 
-process.env.SUPABASE_URL = process.env.SUPABASE_URL || 'http://localhost:54321';
+require('./support/testEnv').apply(); // a production SUPABASE_URL stops the run; anything else is forced local (item 8)
 process.env.SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || 'test-service-role-key';
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret-at-least-thirty-two-characters-long';
 process.env.RE_DISABLE_CRON = 'true';
@@ -24,6 +24,11 @@ const inquiry = require('../services/inquiryService');
 const rules = require('../services/funnelRules');
 const perms = require('../services/permissions');
 const { supabaseAdmin, supabaseRaw } = require('../middleware/orgContext');
+// These tests are about matching an inquirer to a buyer, not about plans. Creating a person is
+// gated by the buyer limit (services/entitlements.js), which would read re_subscriptions from
+// the one-table stand-in below; a workspace with no subscription is a pilot, so the gate is a
+// pass. The gate itself is tested in plans.test.js.
+require('../services/entitlements').assertCanAdd = async () => ({ allowed: true });
 
 const ROOT = path.join(__dirname, '..', '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');

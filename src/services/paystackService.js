@@ -9,7 +9,9 @@
 const crypto = require('crypto');
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { isPastDue } = require('./overdueService');
+const { isPastDue, lagosToday } = require('./overdueService');
+const { addDays, isBareDate } = require('../utils/lagosTime');
+const { isInstallmentPlan, reservationOfScheduleRow } = require('./saleKind');
 const { decrypt } = require('../utils/credentials');
 const { applyVatToPayment } = require('./vatService');
 const creditScoreService = require('./creditScoreService');
@@ -23,16 +25,53 @@ const REFERENCE_PREFIX = 'REINST-';
 // A workspace with its own Paystack account uses ITS key for every payment
 // operation; one that has never configured one keeps using the platform's
 // own PAYSTACK_SECRET_KEY, exactly as before this feature existed.
+//
+// Audit C3-L1: a production server never uses a Paystack TEST key. A test-mode
+// charge is not money, and its webhook is refused (paystackEventService.
+// refuseTestModeEvent), so a payment link made with one would take a "payment"
+// the schedule never sees. Refused with a clear 503, never replaced by another
+// key — the platform's key would settle a workspace's money into the wrong business.
+function isPaystackTestKey(key) {
+  return /^(sk|pk)_test_/i.test(String(key || '').trim());
+}
+
+function testKeysRefused() {
+  return env.nodeEnv === 'production';
+}
+
+function testKeyRefusal(own) {
+  return Object.assign(new Error(own
+    ? 'This workspace\'s Paystack key is a TEST key. Live payments need the live secret key (sk_live_…): update it in Settings → Payments.'
+    : 'Online payments are unavailable: the platform\'s Paystack key is a test key. Contact support.'), {
+    statusCode: 503, code: 'PAYSTACK_TEST_KEY',
+  });
+}
+
 async function resolvePaystackSecretKey(orgId) {
-  const { data } = await supabaseAdmin
+  const key = await resolveConfiguredSecretKey(orgId);
+  if (key && testKeysRefused() && isPaystackTestKey(key.value)) throw testKeyRefusal(key.own);
+  return key ? key.value : null;
+}
+
+async function resolveConfiguredSecretKey(orgId) {
+  const { data, error } = await supabaseAdmin
     .from('re_org_settings')
     .select('paystack_secret_key_encrypted')
     .eq('organization_id', orgId)
     .maybeSingle();
+  // Audit C1-L6: a read that FAILED is not "this workspace has no key of its own".
+  // Reading it that way fell back to the platform key on a transient database
+  // error — a payment link for a workspace with its own Paystack account, made
+  // on the platform's, settles a buyer's money into the wrong business.
+  if (error) {
+    throw Object.assign(new Error('This workspace\'s payment settings could not be read. Try again shortly.'), {
+      statusCode: 503, code: 'PAYSTACK_KEY_LOOKUP_FAILED',
+    });
+  }
 
   if (data?.paystack_secret_key_encrypted) {
     try {
-      return decrypt(data.paystack_secret_key_encrypted);
+      return { value: decrypt(data.paystack_secret_key_encrypted), own: true };
     } catch (err) {
       // Decryption failing (a bad CREDENTIALS_ENCRYPTION_KEY, a corrupted
       // row) must not silently fall back to charging through the PLATFORM's
@@ -42,83 +81,130 @@ async function resolvePaystackSecretKey(orgId) {
       throw Object.assign(new Error('This workspace\'s Paystack key could not be read. Contact support.'), { statusCode: 500, code: 'PAYSTACK_KEY_UNREADABLE' });
     }
   }
-  return env.paystack.secretKey || null;
+  return env.paystack.secretKey ? { value: env.paystack.secretKey, own: false } : null;
 }
 
-// The webhook has the opposite problem: an incoming charge.success carries
-// no organization_id until AFTER its signature is trusted, and a shared
-// endpoint now receives events signed by however many distinct Paystack
-// accounts workspaces have configured. The only safe order of operations is
-// to try every KNOWN key against the signature and trust nothing about the
-// body until one actually matches — see CLAUDE.md's "Roles and permissions"
-// neighbour section, "Per-workspace credentials", for why looking at the
-// reference first (to decide which key to check) would be backwards: it
-// would let an unauthenticated caller force a database lookup with no proof
-// of anything, which today's single-key check rejects before touching the
-// database at all.
+// ── The webhook: find the workspace first, then check only its key ─────────
+// Audit C1-L6 (Phase 3, Batch E). An incoming event carries no organization_id
+// that can be trusted before its signature is, and one shared endpoint receives
+// events signed by the platform's key and by every workspace that has its own.
+// The previous design tried EVERY stored key: each webhook — a forged one
+// included — decrypted every workspace's Paystack secret into memory, and the
+// work grew with the number of workspaces. Now:
 //
-// Each entry carries WHICH workspace the key belongs to (null for the
-// platform key) — matching a signature is proof that the caller holds that
-// specific principal's secret, and handleRealEstateCharge below uses exactly
-// that identity to refuse an event whose reference points at a DIFFERENT
-// workspace's schedule. Discarding which key matched (the previous shape:
-// a bare boolean) threw that identity away, which is what let a workspace
-// with its own real, valid Paystack key sign a forged charge.success body
-// naming another workspace's installment and have it accepted.
+//   1. The platform key is tried first, with no database read at all — the
+//      common case, every workspace with no key of its own.
+//   2. Otherwise the installment reference in the body (the same field the
+//      handler will act on — data.reference for charge.success, the transaction
+//      reference for a refund or dispute) names ONE installment. One read finds
+//      its workspace; only that workspace's key is decrypted and compared.
+//   3. Anything else — no REINST reference, an unknown installment, a workspace
+//      with no key of its own, a key that does not match — is not verified (401).
 //
-// HMAC-SHA512 against N keys is microseconds each — cheap enough that this
-// scales fine to however many workspaces actually configure their own
-// account, which will never be a large fraction of "every webhook Paystack
-// ever sends this endpoint".
-async function allConfiguredSecretKeys() {
-  const entries = [];
-  if (env.paystack.secretKey) entries.push({ key: env.paystack.secretKey, orgId: null });
-
-  const { data } = await supabaseAdmin
-    .from('re_org_settings')
-    .select('organization_id, paystack_secret_key_encrypted')
-    .not('paystack_secret_key_encrypted', 'is', null);
-
-  for (const row of data || []) {
-    try {
-      const key = decrypt(row.paystack_secret_key_encrypted);
-      if (key) entries.push({ key, orgId: row.organization_id });
-    } catch (err) {
-      // One workspace's corrupted key must not take down webhook processing
-      // for every other workspace — skip it, log it, move on.
-      console.warn('[re-paystack] skipping an org Paystack key that failed to decrypt:', err.message);
-    }
+// The cost the old comment warned about is accepted deliberately: an unsigned
+// request can now cause one indexed primary-key read of one column. It is bounded
+// by the global rate limiter and learns nothing — the answer is the same 401
+// whether the installment exists or not. The comparison stays constant-time.
+//
+// matchedOrgId keeps its meaning: the workspace whose OWN key signed the event
+// (null for the platform key). settlePaystackCharge and the refund/dispute
+// handler still refuse an event whose reference names another workspace's
+// installment, so a key matching is never, by itself, a licence to settle.
+//
+// The installment is read WITHOUT the live filter (supabaseRaw), and only its
+// organization_id: a payment made on a link whose installment was deleted later
+// must still verify, so it reaches the "unknown installment" path that puts it in
+// front of a human — not a 401 Paystack retries for hours that nobody ever sees.
+//
+// A database error, or a workspace key that cannot be decrypted, THROWS:
+// routes/webhooks.js answers 503 so Paystack delivers again, and files the second
+// in the admin error feed. Neither is ever read as "not signed".
+//
+// In production a TEST key is left out (audit C3-L1): Paystack signs test-mode
+// events with the test secret, so leaving it out refuses them at the signature.
+const warnedTestKeyOwners = new Set();
+function skipTestKey(key, orgId) {
+  if (!testKeysRefused() || !isPaystackTestKey(key)) return false;
+  const owner = orgId || 'platform';
+  if (!warnedTestKeyOwners.has(owner)) {
+    warnedTestKeyOwners.add(owner);
+    console.warn('[re-paystack] a Paystack TEST key is configured on a production server and is ignored'
+      + (orgId ? ' (one workspace\'s own key)' : ' (the platform key)'));
   }
-  return entries;
+  return true;
 }
 
-// Returns which principal's key matched, not a bare boolean — constant-time
-// per comparison, same as the single-key check this replaces, so WHICH key
-// matched is not observable by timing, only the eventual return value is.
-//
-//   { verified: false, matchedOrgId: null }        — no configured key matched
+function signatureMatches(key, rawBody, provided) {
+  const expected = Buffer.from(crypto.createHmac('sha512', key).update(rawBody).digest('hex'), 'utf8');
+  return expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+}
+
+// The installment the event names, read the way its handler will read it. Pure.
+// null when the body is not JSON or names no REINST installment.
+function webhookScheduleId(rawBody) {
+  let event;
+  try { event = JSON.parse(Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody)); } catch { return null; }
+  const data = event && typeof event.data === 'object' && event.data ? event.data : {};
+  const tx = data.transaction && typeof data.transaction === 'object' ? data.transaction : {};
+  const reference = event?.event === 'charge.success'
+    ? data.reference
+    : (data.transaction_reference || tx.reference || data.reference);
+  const parsed = typeof reference === 'string' ? parseInstallmentReference(reference.trim()) : null;
+  return parsed ? parsed.scheduleId : null;
+}
+
+async function webhookWorkspaceOf(scheduleId) {
+  const { supabaseRaw } = require('../middleware/orgContext');
+  const { data, error } = await supabaseRaw
+    .from('re_installment_schedule')
+    .select('organization_id')
+    .eq('id', scheduleId)
+    .maybeSingle();
+  if (error) throw Object.assign(new Error('Could not look up the installment this webhook names.'), { statusCode: 503, code: 'WEBHOOK_LOOKUP_FAILED' });
+  return data?.organization_id || null;
+}
+
+async function webhookKeyOf(orgId) {
+  const { data, error } = await supabaseAdmin
+    .from('re_org_settings')
+    .select('paystack_secret_key_encrypted')
+    .eq('organization_id', orgId)
+    .maybeSingle();
+  if (error) throw Object.assign(new Error('Could not read the Paystack key of the workspace this webhook names.'), { statusCode: 503, code: 'WEBHOOK_LOOKUP_FAILED' });
+  if (!data?.paystack_secret_key_encrypted) return null;
+  let key;
+  try {
+    key = decrypt(data.paystack_secret_key_encrypted);
+  } catch (err) {
+    console.error('[re-paystack] a workspace Paystack key could not be decrypted; its webhooks cannot be verified:', err.message);
+    throw Object.assign(new Error('A workspace\'s own Paystack key could not be read, so a webhook signed with it cannot be verified.'), {
+      statusCode: 503, code: 'PAYSTACK_KEY_UNREADABLE', orgId,
+    });
+  }
+  return key && !skipTestKey(key, orgId) ? key : null;
+}
+
+//   { verified: false, matchedOrgId: null }        — not signed by a key this deployment knows
 //   { verified: true,  matchedOrgId: null }        — the PLATFORM key matched
 //   { verified: true,  matchedOrgId: '<uuid>' }     — that workspace's own key matched
-//
-// Callers that only care whether the request is genuinely from Paystack can
-// read `.verified`; handleRealEstateCharge below also needs `.matchedOrgId`
-// to refuse a workspace-key-signed event that names a different org's
-// schedule. (routes/webhooks.js is not owned by this change — if it has not
-// been updated to read `.verified` instead of treating this return value as
-// a plain boolean, note that in review: an object is always truthy in JS.)
+// An object is always truthy: callers read `.verified`.
 async function verifyWebhookSignature(rawBody, signatureHeader) {
-  if (!signatureHeader) return { verified: false, matchedOrgId: null };
+  const NOT = { verified: false, matchedOrgId: null };
+  if (!signatureHeader) return NOT;
   const provided = Buffer.from(String(signatureHeader), 'utf8');
 
-  for (const { key, orgId } of await allConfiguredSecretKeys()) {
-    const expected = Buffer.from(
-      crypto.createHmac('sha512', key).update(rawBody).digest('hex'), 'utf8'
-    );
-    if (expected.length === provided.length && crypto.timingSafeEqual(expected, provided)) {
-      return { verified: true, matchedOrgId: orgId };
-    }
+  const platform = env.paystack.secretKey;
+  if (platform && !skipTestKey(platform, null) && signatureMatches(platform, rawBody, provided)) {
+    return { verified: true, matchedOrgId: null };
   }
-  return { verified: false, matchedOrgId: null };
+
+  const scheduleId = webhookScheduleId(rawBody);
+  if (!scheduleId) return NOT;
+  const orgId = await webhookWorkspaceOf(scheduleId);
+  if (!orgId) return NOT;
+  const key = await webhookKeyOf(orgId);
+  if (!key || !signatureMatches(key, rawBody, provided)) return NOT;
+  return { verified: true, matchedOrgId: orgId };
 }
 
 // The Settings "test these keys" button. A read-only, no-side-effect call
@@ -127,6 +213,9 @@ async function verifyWebhookSignature(rawBody, signatureHeader) {
 // real charge just to see if the key works.
 async function verifyPaystackKey(secretKey) {
   if (!secretKey) return { valid: false, reason: 'No key provided.' };
+  if (testKeysRefused() && isPaystackTestKey(secretKey)) {
+    return { valid: false, reason: 'This is a Paystack TEST key. This server takes live payments only: use the live secret key (sk_live_…).' };
+  }
 
   let response;
   try {
@@ -161,34 +250,86 @@ function parseInstallmentReference(reference) {
   return match ? { scheduleId: match[1], issuedAt: Number(match[2]) } : null;
 }
 
+const { isUndated } = require('../utils/paidDate');
 const { toKobo, toNaira } = require('../utils/money');
+const { parseNaira } = require('../utils/amount');
 
 // ── Recompute one installment's status from the payments recorded against it ──
 // Single source of truth for "is this installment settled", shared by the
 // webhook and by manually recorded bank transfers. Partial payments are common
 // (a buyer sends ₦400k of a ₦500k due), so an installment only flips to paid
 // once the payments actually cover the amount due.
+// The paid_at of the payment that, taken in date order, first brought the
+// total to the amount due. Kobo throughout; ties keep the order given. Pure.
+// What THIS payment adds above the amount due, in kobo. Once an installment is
+// covered, every further payment on it is excess in full — and only in full:
+// the earlier excess is not counted again. `prior + amount − due` (the formula
+// this replaced, in Node and in migrations 094/104) counted it a second time, so a
+// ₦100k payment onto an installment already overpaid by ₦100k recorded ₦200k of
+// credit, which reallocation could then spend. The SQL functions use the same
+// formula (migrations/126, 128). Pure.
+function excessKoboOf(priorKobo, amountKobo, dueKobo) {
+  return Math.max(0, amountKobo - Math.max(0, dueKobo - priorKobo));
+}
+
+function coveredAt(payments, amountDue) {
+  const dueKobo = toKobo(amountDue || 0);
+  const dated = (payments || []).filter((p) => p && p.paid_at)
+    .map((p, i) => ({ p, i, t: Date.parse(p.paid_at) }))
+    .filter((x) => Number.isFinite(x.t))
+    .sort((a, b) => a.t - b.t || a.i - b.i);
+  let sum = 0;
+  for (const { p } of dated) {
+    sum += toKobo(p.amount || 0);
+    if (sum >= dueKobo) return new Date(Date.parse(p.paid_at)).toISOString();
+  }
+  return null;
+}
+
+// Audit C1-L6: every read and write here is checked. A failed status update used
+// to be ignored — the payment was recorded and the installment silently kept
+// reading "overdue", so reminders went on chasing money already paid — and a
+// failed read of the installment was reported as "Installment not found". Sums
+// are integer kobo (a float sum of naira strings drifts), naira at the edge.
+// A paid installment's paid_at once an imported payment has been given its date: when the
+// money that covered it arrived, or null while any part of that is still undated.
+async function dateCoveredInstallment(orgId, scheduleId) {
+  const { data: schedule, error } = await supabaseAdmin
+    .from('re_installment_schedule').select('id, amount_due, status')
+    .eq('organization_id', orgId).eq('id', scheduleId).maybeSingle();
+  if (error) throw error;
+  if (!schedule || schedule.status !== 'paid') return;
+  const { data: payments, error: payErr } = await supabaseAdmin
+    .from('re_payments').select('amount, paid_at').eq('schedule_id', scheduleId).is('voided_at', null);
+  if (payErr) throw payErr;
+  const paidAt = (payments || []).some(isUndated) ? null : coveredAt(payments, schedule.amount_due);
+  const { error: upErr } = await supabaseAdmin
+    .from('re_installment_schedule').update({ paid_at: paidAt }).eq('id', scheduleId).eq('organization_id', orgId);
+  if (upErr) throw upErr;
+}
+
 async function applyPaymentsToSchedule(scheduleId) {
   const { data: schedule, error: schedErr } = await supabaseAdmin
     .from('re_installment_schedule')
-    .select('id, amount_due, status, due_date, waived_before_payment')
+    .select('id, amount_due, status, due_date, waived_before_payment, re_installment_plans(re_reservations(property_type))')
     .eq('id', scheduleId)
-    .single();
-  if (schedErr || !schedule) throw new Error('Installment not found');
+    .maybeSingle();
+  if (schedErr) throw schedErr;
+  if (!schedule) throw Object.assign(new Error('Installment not found'), { statusCode: 404 });
 
   const { data: payments, error: payErr } = await supabaseAdmin
     .from('re_payments')
-    .select('amount')
+    .select('amount, paid_at')
     .eq('schedule_id', scheduleId)
     .is('voided_at', null);
   if (payErr) throw payErr;
 
-  const totalPaid = (payments || []).reduce((sum, p) => sum + Number(p.amount), 0);
-  const covered = toKobo(totalPaid) >= toKobo(schedule.amount_due);
+  const totalPaidKobo = (payments || []).reduce((sum, p) => sum + toKobo(p.amount || 0), 0);
+  const covered = totalPaidKobo >= toKobo(schedule.amount_due);
 
   // Compare in kobo: 0.1 + 0.2 >= 0.3 is false in floating point.
   if (covered && schedule.status !== 'paid') {
-    await supabaseAdmin
+    const { error: upErr } = await supabaseAdmin
       .from('re_installment_schedule')
       // AUDIT FIX (F5) — nothing at the API is SUPPOSED to let a payment
       // land on a waived row (routes/payments.js's own check, F4's fix to
@@ -198,25 +339,60 @@ async function applyPaymentsToSchedule(scheduleId) {
       // instant before this payment covered it, so voiding the payment
       // later can tell "was pending/overdue" apart from "was waived" —
       // both look identical once status says 'paid'.
-      .update({ status: 'paid', paid_at: new Date().toISOString(), waived_before_payment: schedule.status === 'waived' })
+      // paid_at is WHEN the money that covered it arrived (C1-M9) — the
+      // payment whose paid_at, in date order, took the total to amount_due —
+      // not when this ran. creditScoreService compares it with the due date,
+      // so a transfer received on time and typed in late now reads on time.
+      .update({ status: 'paid', paid_at: (payments || []).some(isUndated) ? null : coveredAt(payments, schedule.amount_due) || new Date().toISOString(), waived_before_payment: schedule.status === 'waived' })
       .eq('id', scheduleId);
+    if (upErr) throw upErr;
   } else if (!covered && schedule.status === 'paid') {
     // Only reachable by voiding the payment(s) that made this row paid — a
     // payment is never otherwise removed once recorded. Reverts to whatever
     // this row would read as had it never been paid in the first place —
     // 'waived' if that's genuinely what it was (AUDIT FIX F5), otherwise
     // whichever of pending/overdue the due date says now.
-    await supabaseAdmin
+    const { error: upErr } = await supabaseAdmin
       .from('re_installment_schedule')
       .update(
         schedule.waived_before_payment
           ? { status: 'waived', paid_at: null, waived_before_payment: false }
-          : { status: isPastDue(schedule.due_date) ? 'overdue' : 'pending', paid_at: null }
+          // An outright sale's row is a pay-by date, never overdue (saleKind.js).
+          : { status: isPastDue(schedule.due_date) && isInstallmentPlan(reservationOfScheduleRow(schedule)) ? 'overdue' : 'pending', paid_at: null }
       )
       .eq('id', scheduleId);
+    if (upErr) throw upErr;
   }
 
-  return { totalPaid, amountDue: Number(schedule.amount_due), fullyPaid: covered };
+  return { totalPaid: toNaira(totalPaidKobo), amountDue: Number(schedule.amount_due), fullyPaid: covered };
+}
+
+// After a payment has been WRITTEN (recorded, reallocated, voided, un-voided), the
+// installment's status is brought in line. The write is already committed, so a
+// failure here must not become a 500: the operator would retry, and a retried
+// payment is a second payment. Instead it is tried once more, then reported —
+// in the admin error feed, and as `scheduleUpdateFailed` so the caller can say
+// "recorded, but the installment's status could not be updated". The next
+// payment, void or webhook redelivery on the installment re-applies it.
+const RETRY_APPLY_MS = 250;
+async function applyAfterWrite(scheduleId, what, { orgId = null, wait = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const result = await applyPaymentsToSchedule(scheduleId);
+      return { ...result, scheduleUpdateFailed: false };
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) await wait(RETRY_APPLY_MS);
+    }
+  }
+  console.error(`[re-paystack] ${what}, but the installment status could not be updated:`, lastErr && lastErr.message);
+  try {
+    await require('./clientErrorService').reportJobWarning('payments',
+      `${what}, but the installment's status could not be updated (${lastErr && lastErr.message}). It is re-applied by the next payment or void on that installment.`,
+      { orgId });
+  } catch { /* reporting never throws */ }
+  return { totalPaid: null, amountDue: null, fullyPaid: null, scheduleUpdateFailed: true };
 }
 
 // ── Payment link for one installment ──────────────────────────────────────
@@ -319,6 +495,8 @@ function staffPaymentLinkFailure(err) {
       return { status: 503, code: err.code, message: 'Online payment links are not set up for this workspace. Add your Paystack keys under Settings → Payments, or record the payment as a bank transfer.' };
     case 'PAYSTACK_KEY_UNREADABLE':
       return { status: 503, code: err.code, message: 'This workspace\'s saved Paystack key could not be read. Re-enter it under Settings → Payments, or contact support.' };
+    case 'PAYSTACK_TEST_KEY':
+      return { status: 503, code: err.code, message: err.message };
     case 'PAYSTACK_UNREACHABLE':
       return { status: 503, code: err.code, message: 'Paystack is not responding right now. Try again shortly, or record the payment as a bank transfer.' };
     case 'PAYSTACK_REJECTED':
@@ -481,7 +659,7 @@ async function settlePaystackCharge(event, verification = null) {
     const { data: priorPayments } = await supabaseAdmin
       .from('re_payments').select('amount').eq('schedule_id', schedule.id).is('voided_at', null);
     const priorKobo = (priorPayments || []).reduce((sum, p) => sum + toKobo(p.amount), 0);
-    const excessKobo = priorKobo + toKobo(amountNaira) - toKobo(schedule.amount_due);
+    const excessKobo = excessKoboOf(priorKobo, toKobo(amountNaira), toKobo(schedule.amount_due));
     overpayment = excessKobo > 0 ? toNaira(excessKobo) : 0;
 
     const { data: row, error: insertErr } = await supabaseAdmin.from('re_payments').insert({
@@ -625,7 +803,7 @@ async function recordManualPaymentUnlocked(orgId, scheduleId, schedule, {
   const { data: priorPayments } = await supabaseAdmin
     .from('re_payments').select('amount').eq('schedule_id', scheduleId).is('voided_at', null);
   const priorKobo = (priorPayments || []).reduce((sum, p) => sum + toKobo(p.amount), 0);
-  const excessKobo = priorKobo + toKobo(numericAmount) - toKobo(schedule.amount_due);
+  const excessKobo = excessKoboOf(priorKobo, toKobo(numericAmount), toKobo(schedule.amount_due));
 
   const { data: payment, error: payErr } = await supabaseAdmin
     .from('re_payments')
@@ -649,17 +827,51 @@ async function recordManualPaymentUnlocked(orgId, scheduleId, schedule, {
   return { payment, payErr };
 }
 
+// ── The date a manual payment was received (audit C1-M9, migrations/126) ──
+// Today by default; never in the future; up to RECEIVED_WINDOW_DAYS back for
+// anyone who may record a payment; further back only with payments.backdate
+// (owner, sales director) and a reason. Checked here for a clear answer before
+// anything is read, and again by re_record_manual_payment, which also owns the
+// clock that decides. Pure apart from the clock, which is passed in.
+const RECEIVED_WINDOW_DAYS = 30;
+const RECEIVED_REASON_MIN = 10;
+const RECEIVED_REASON_MAX = 500;
+
+function checkReceivedOn({ receivedOn, receivedReason, mayBackdate, today }) {
+  const fail = (statusCode, message, code) => Object.assign(new Error(message), { statusCode, code });
+  const date = receivedOn == null || receivedOn === '' ? today : String(receivedOn).trim();
+  if (!isBareDate(date)) throw fail(400, 'The date received must be a date (YYYY-MM-DD).', 'RECEIVED_ON_INVALID');
+  const reason = typeof receivedReason === 'string' && receivedReason.trim() ? receivedReason.trim() : null;
+  if (date > today) throw fail(400, "The date received can't be in the future.", 'RECEIVED_IN_FUTURE');
+  if (reason && reason.length > RECEIVED_REASON_MAX) {
+    throw fail(400, `The reason can be at most ${RECEIVED_REASON_MAX} characters.`, 'RECEIVED_REASON_REQUIRED');
+  }
+  const earliest = addDays(today, -RECEIVED_WINDOW_DAYS);
+  const backdated = date < earliest;
+  if (backdated && !mayBackdate) {
+    throw fail(403, `A payment received before ${earliest} (more than ${RECEIVED_WINDOW_DAYS} days ago) can only be recorded by an owner or a sales director, with a reason.`, 'RECEIVED_TOO_OLD');
+  }
+  if (backdated && (!reason || reason.length < RECEIVED_REASON_MIN)) {
+    throw fail(400, `This payment was received more than ${RECEIVED_WINDOW_DAYS} days ago. Give a reason of at least ${RECEIVED_REASON_MIN} characters.`, 'RECEIVED_REASON_REQUIRED');
+  }
+  return { date, reason, backdated, isToday: date === today, earliest };
+}
+
 async function recordManualPayment(orgId, scheduleId, {
   amount,
   method = 'bank_transfer',
   reference = null,
   payerName = null,
   idempotencyKey = null,
+  receivedOn = null,
+  receivedReason = null,
+  mayBackdate = false,
 }) {
-  const numericAmount = Number(amount);
-  if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-    throw Object.assign(new Error('amount must be a positive number'), { statusCode: 400 });
-  }
+  // Defence in depth: the route has already judged this, but the service is also what a script or
+  // another route would call, and the next line of defence after it is a bigint cast in SQL
+  // (migrations/094). The same rule, from the same place (utils/amount.js).
+  const numericAmount = parseNaira(amount, { field: 'amount' });
+  const received = checkReceivedOn({ receivedOn, receivedReason, mayBackdate, today: lagosToday() });
 
   const { data: schedule, error } = await supabaseAdmin
     .from('re_installment_schedule')
@@ -683,7 +895,9 @@ async function recordManualPayment(orgId, scheduleId, {
     .eq('schedule_id', scheduleId)
     .eq('amount', numericAmount)
     .is('voided_at', null)
-    .gte('paid_at', new Date(Date.now() - 24 * 3600_000).toISOString())
+    // RECORDED in the last 24 hours: paid_at is now the date received (C1-M9),
+    // and two people entering one transfer is about when it was typed in.
+    .gte('created_at', new Date(Date.now() - 24 * 3600_000).toISOString())
     .limit(1);
   const possibleDuplicate = Boolean(recentSame?.length);
 
@@ -696,7 +910,7 @@ async function recordManualPayment(orgId, scheduleId, {
   // pg_advisory_xact_lock keyed on the reservation. Checked here in Node,
   // two concurrent requests both read the same balance and both inserted.
   // The lock lives in Postgres, so it holds across every API process.
-  let { data: payment, error: payErr } = await supabaseAdmin.rpc('re_record_manual_payment', {
+  const baseArgs = {
     p_org_id: orgId,
     p_schedule_id: scheduleId,
     p_amount: numericAmount,
@@ -707,7 +921,29 @@ async function recordManualPayment(orgId, scheduleId, {
     p_vat_amount: vat.vat_amount,
     p_vat_inclusive: vat.vat_inclusive,
     p_idempotency_key: idempotencyKey || null,
+  };
+  // The 126 overload carries the date received (C1-M9). Its three extra
+  // arguments have no defaults, so this call can only match it.
+  let { data: payment, error: payErr } = await supabaseAdmin.rpc('re_record_manual_payment', {
+    ...baseArgs,
+    p_received_on: received.date,
+    p_received_reason: received.reason,
+    p_may_backdate: Boolean(mayBackdate),
   });
+
+  if (payErr && isMissingFunction(payErr)) {
+    // A database that has not run 126. A payment received TODAY is recorded
+    // exactly as before (094's function, or the unlocked path below it): today
+    // is what paid_at says anyway. An earlier date is refused rather than
+    // recorded as today — that wrong date is the very thing being fixed.
+    if (!received.isToday) {
+      console.warn('[payments] re_record_manual_payment (126) missing — apply migrations/126; refusing an earlier date received');
+      throw Object.assign(
+        new Error('Recording a payment received on an earlier day is unavailable until database migration 126 is applied. Record it with today\'s date only if it really arrived today.'),
+        { statusCode: 503 });
+    }
+    ({ data: payment, error: payErr } = await supabaseAdmin.rpc('re_record_manual_payment', baseArgs));
+  }
 
   if (payErr && isMissingFunction(payErr)) {
     // A database that has not run 094 yet. Same checks as before the
@@ -727,6 +963,17 @@ async function recordManualPayment(orgId, scheduleId, {
     }
     if (/AMOUNT_NOT_POSITIVE/.test(msg)) {
       throw Object.assign(new Error('Amount must be greater than zero.'), { statusCode: 400 });
+    }
+    // The database's own clock disagreed with ours (a request across midnight,
+    // Lagos), or another caller skipped the check above: same answers.
+    if (/RECEIVED_IN_FUTURE/.test(msg)) {
+      throw Object.assign(new Error("The date received can't be in the future."), { statusCode: 400, code: 'RECEIVED_IN_FUTURE' });
+    }
+    if (/RECEIVED_TOO_OLD/.test(msg)) {
+      throw Object.assign(new Error(`A payment received before ${payErr.details || received.earliest} can only be recorded by an owner or a sales director, with a reason.`), { statusCode: 403, code: 'RECEIVED_TOO_OLD' });
+    }
+    if (/RECEIVED_REASON_REQUIRED/.test(msg)) {
+      throw Object.assign(new Error(`Give a reason of ${RECEIVED_REASON_MIN} to ${RECEIVED_REASON_MAX} characters for a payment received more than ${RECEIVED_WINDOW_DAYS} days ago.`), { statusCode: 400, code: 'RECEIVED_REASON_REQUIRED' });
     }
   }
   if (Array.isArray(payment)) payment = payment[0];
@@ -759,7 +1006,7 @@ async function recordManualPayment(orgId, scheduleId, {
   }
   if (payErr) throw payErr;
 
-  const result = await applyPaymentsToSchedule(scheduleId);
+  const result = await applyAfterWrite(scheduleId, 'A payment was recorded', { orgId });
 
   return {
     ...payment,
@@ -767,6 +1014,7 @@ async function recordManualPayment(orgId, scheduleId, {
     total_paid: result.totalPaid,
     amount_due: Number(schedule.amount_due),
     possible_duplicate: possibleDuplicate,
+    schedule_update_failed: result.scheduleUpdateFailed,
   };
 }
 
@@ -776,9 +1024,10 @@ async function recordManualPayment(orgId, scheduleId, {
 // inserted a brand-new, independent payment row for money that was never a
 // second transfer — double commission, a second receipt, and a buyer total
 // inflated by the reallocated amount. This instead marks the new row as
-// MOVED credit (reallocated_from_payment_id), which commissionService reads
-// to skip accrual a second time, and which every "total paid across the
-// plan" sum excludes, since that money was already counted once.
+// MOVED credit (reallocated_from_payment_id), which every "total paid across
+// the plan" sum excludes, since that money was already counted once. Its
+// commission is on the credit it applies — the payment it came from earned
+// none on that credit (commissionService.accrueForPayment, audit C1-M7).
 async function reallocateOverpayment(orgId, sourcePaymentId, toScheduleId) {
   const { data: source, error: sourceErr } = await supabaseAdmin
     .from('re_payments')
@@ -820,11 +1069,13 @@ async function reallocateOverpayment(orgId, sourcePaymentId, toScheduleId) {
     );
   }
 
-  const { data: priorPayments } = await supabaseAdmin
+  const { data: priorPayments, error: priorErr } = await supabaseAdmin
     .from('re_payments').select('amount').eq('schedule_id', toScheduleId).is('voided_at', null);
+  // A failed read is not "nothing paid yet": the excess would be computed from zero.
+  if (priorErr) throw priorErr;
   const priorKobo = (priorPayments || []).reduce((sum, p) => sum + toKobo(p.amount), 0);
   const creditAmount = toNaira(creditKobo);
-  const excessKobo = priorKobo + creditKobo - toKobo(schedule.amount_due);
+  const excessKobo = excessKoboOf(priorKobo, creditKobo, toKobo(schedule.amount_due));
   const overpayment = excessKobo > 0 ? toNaira(excessKobo) : 0;
 
   const { data: payment, error: payErr } = await supabaseAdmin
@@ -857,13 +1108,14 @@ async function reallocateOverpayment(orgId, sourcePaymentId, toScheduleId) {
   }
   if (payErr) throw payErr;
 
-  const result = await applyPaymentsToSchedule(toScheduleId);
+  const result = await applyAfterWrite(toScheduleId, 'A credit was moved onto an installment', { orgId });
 
   return {
     ...payment,
     installment_fully_paid: result.fullyPaid,
     total_paid: result.totalPaid,
     amount_due: Number(schedule.amount_due),
+    schedule_update_failed: result.scheduleUpdateFailed,
   };
 }
 
@@ -899,12 +1151,15 @@ async function voidPayment(orgId, paymentId, reason) {
   // installment has to be unwound in that order — voiding this one first
   // would leave the reallocated row pointing at money that turned out never
   // to have existed.
-  const { data: reallocation } = await supabaseAdmin
+  const { data: reallocation, error: reallocErr } = await supabaseAdmin
     .from('re_payments')
     .select('id')
     .eq('reallocated_from_payment_id', paymentId)
     .is('voided_at', null)
     .maybeSingle();
+  // A failed read is not "no allocation": voiding then would leave the moved
+  // credit standing on money that no longer exists.
+  if (reallocErr) throw reallocErr;
   if (reallocation) {
     throw Object.assign(
       new Error("This payment's credit has already been allocated to another installment — void that allocation first."),
@@ -921,7 +1176,7 @@ async function voidPayment(orgId, paymentId, reason) {
     .single();
   if (voidErr) throw voidErr;
 
-  const result = await applyPaymentsToSchedule(payment.schedule_id);
+  const result = await applyAfterWrite(payment.schedule_id, 'A payment was voided', { orgId });
 
   // AUDIT FIXES (F2 — supersede the receipt; F3 — recompute the scores this
   // payment fed into). Both used to live only in routes/payments.js's void
@@ -932,7 +1187,7 @@ async function voidPayment(orgId, paymentId, reason) {
   // that happened to duplicate the extra steps by hand.
   await voidDownstreamEffects(orgId, paymentId, payment.schedule_id);
 
-  return { ...voided, installment_still_paid: result.fullyPaid, total_paid: result.totalPaid };
+  return { ...voided, installment_still_paid: result.fullyPaid, total_paid: result.totalPaid, schedule_update_failed: result.scheduleUpdateFailed };
 }
 
 // ── "Needs review" flags (migrations/104 review_reason, 105 reviewed_*) ──────
@@ -1077,6 +1332,11 @@ async function voidDownstreamEffects(orgId, paymentId, scheduleId) {
 }
 
 module.exports = {
+  dateCoveredInstallment,
+  checkReceivedOn,
+  coveredAt,
+  excessKoboOf,
+  RECEIVED_WINDOW_DAYS,
   initInstallmentPayment,
   handleRealEstateCharge,
   settlePaystackCharge,
@@ -1087,10 +1347,14 @@ module.exports = {
   markPaymentReviewed,
   isMissingColumn,
   applyPaymentsToSchedule,
+  applyAfterWrite,
+  webhookScheduleId,
   parseInstallmentReference,
   isRealEstateReference,
   buildReference,
   resolvePaystackSecretKey,
+  isPaystackTestKey,
+  testKeysRefused,
   staffPaymentLinkFailure,
   verifyWebhookSignature,
   verifyPaystackKey,

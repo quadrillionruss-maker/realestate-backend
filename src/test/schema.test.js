@@ -48,7 +48,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql', '113_sales_funnel_foundation.sql', '114_phone_normalisation.sql', '115_whatsapp_automation_consent.sql', '116_sales_funnel_decisions.sql', '117_sales_velocity.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql', '113_sales_funnel_foundation.sql', '114_phone_normalisation.sql', '115_whatsapp_automation_consent.sql', '116_sales_funnel_decisions.sql', '117_sales_velocity.sql', '118_outright_sales.sql', '119_portal_brand.sql', '120_plans.sql', '121_branch_access_links.sql', '122_totp_replay_guard.sql', '123_whatsapp_number_unique.sql', '124_ai_usage_caps.sql', '125_reservation_closures.sql', '126_payment_received_on.sql', '127_paystack_refunds_disputes.sql', '128_overpayment_counts_once.sql', '129_erasure_completeness.sql', '130_security_hygiene.sql', '131_plan_limits_atomic.sql', '132_require_two_factor.sql', '133_quiet_hours.sql', '134_signup_approval.sql', '135_platform_alerts.sql', '136_function_execute_privileges.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -96,7 +96,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql', '113_sales_funnel_foundation.sql', '114_phone_normalisation.sql', '115_whatsapp_automation_consent.sql', '116_sales_funnel_decisions.sql', '117_sales_velocity.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql', '113_sales_funnel_foundation.sql', '114_phone_normalisation.sql', '115_whatsapp_automation_consent.sql', '116_sales_funnel_decisions.sql', '117_sales_velocity.sql', '118_outright_sales.sql', '119_portal_brand.sql', '120_plans.sql', '121_branch_access_links.sql', '122_totp_replay_guard.sql', '123_whatsapp_number_unique.sql', '124_ai_usage_caps.sql', '125_reservation_closures.sql', '126_payment_received_on.sql', '127_paystack_refunds_disputes.sql', '128_overpayment_counts_once.sql', '129_erasure_completeness.sql', '130_security_hygiene.sql', '131_plan_limits_atomic.sql', '132_require_two_factor.sql', '133_quiet_hours.sql', '134_signup_approval.sql', '135_platform_alerts.sql', '136_function_execute_privileges.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -799,6 +799,19 @@ function check(name, cond, detail) {
   const [{ failed_login_count: defaultFailedCount }] = await q(
     `select failed_login_count from users where id=$1`, [userId]);
   check('failed_login_count defaults to 0', Number(defaultFailedCount) === 0, `${defaultFailedCount}`);
+
+  // ── 122: a 2FA code is accepted once (audit C1-L2) ────────────────────────
+  const [stepCol] = await q(`select data_type, is_nullable from information_schema.columns
+                             where table_name = 'users' and column_name = 'totp_last_step'`);
+  check('users.totp_last_step exists, bigint, nullable (migrations/122)',
+    stepCol && stepCol.data_type === 'bigint' && stepCol.is_nullable === 'YES', JSON.stringify(stepCol));
+  // The conditional write authService.claimTotpStep sends: only a LATER step is recorded.
+  const claimStep = async (step) => (await q(
+    `update users set totp_last_step = $2 where id = $1 and (totp_last_step is null or totp_last_step < $2) returning id`,
+    [userId, step])).length;
+  check('a step is recorded once, a replay or an older step is not, a later one is',
+    (await claimStep(1000)) === 1 && (await claimStep(1000)) === 0 && (await claimStep(999)) === 0 && (await claimStep(1001)) === 1);
+  await q(`update users set totp_last_step = null where id = $1`, [userId]);
 
   // ── 010: distinct_reservation_org_ids() backs the daily job's org fan-out ──
 
@@ -4273,7 +4286,7 @@ function check(name, cond, detail) {
       const m = at < 0 ? null : /\[([^\]]*)\]/.exec(src.slice(at));
       return m ? [...m[1].matchAll(/'([a-z_]+)'/g)].map((x) => x[1]) : [];
     };
-    const listed = [...listOf('PAYMENT_LIST_BASE'), ...listOf('PAYMENT_LIST_M104')];
+    const listed = [...listOf('PAYMENT_LIST_BASE'), ...listOf('PAYMENT_LIST_M104'), ...listOf('PAYMENT_LIST_M126'), ...listOf('PAYMENT_LIST_M127')];
     // m105's two columns are chosen by role inside paymentListColumnSets.
     const reviewCols = ['reviewed_at', 'reviewed_by'];
     check('payments list: the column lists were found in the route source', listed.length >= 15, listed.join(', '));
@@ -4871,9 +4884,15 @@ function check(name, cond, detail) {
     const notOrg = (await q(`select table_name from information_schema.tables t where table_schema = 'public' and table_type = 'BASE TABLE'
         and not exists (select 1 from information_schema.columns c where c.table_schema = 'public' and c.table_name = t.table_name and c.column_name = 'organization_id') order by 1`)).map((r) => r.table_name);
     const EXPECTED_NOT_MOVED = ['parent_organizations', 're_admin_actions', 're_branch_access_grants', 're_campaign_deliveries', 're_cron_runs',
-      're_joint_sale_parties', 're_processed_whatsapp_messages', 're_sentiment_cache', 'schema_migrations', 'team_members', 'teams', 'users'];
+      're_joint_sale_parties', 're_processed_whatsapp_messages', 're_sentiment_cache',
+      // 134: platform-level, keyed by the account (user_id) or by an address hash, so a solo-to-team move leaves them be.
+      're_signup_blocks', 're_signup_requests',
+      // 135: platform alerts, deliveries and process starts: the platform's, no workspace's.
+      're_alert_deliveries', 're_platform_alerts', 're_process_starts',
+      'schema_migrations', 'team_members', 'teams', 'users'];
+    // Compared as sets: the catalogue's collation decides where an underscore sorts.
     check('111 guard: the tables that carry no organization_id are exactly the ones migration 111 documents as not moved — a new table must be classified here',
-      JSON.stringify(notOrg) === JSON.stringify(EXPECTED_NOT_MOVED), notOrg.join(', '));
+      JSON.stringify([...notOrg].sort()) === JSON.stringify([...EXPECTED_NOT_MOVED].sort()), notOrg.join(', '));
 
     // A solo workspace with a real row in every one of those tables.
     const mkUser = async (tag) => (await q(`insert into users (email) values ($1) returning id`, [`move-${tag}-${Date.now()}@example.com`]))[0].id;
@@ -5893,7 +5912,7 @@ function check(name, cond, detail) {
       // feed for the buyer, not evidence, and a prune job may later want to delete from it. Moving
       // a table is a deliberate edit here, in src/config/appendOnlyTables.js and in a migration.
       'parent_organizations', 
-      're_ai_briefs', 're_ai_proactive_insights',
+      're_ai_briefs', 're_ai_proactive_insights', 're_ai_usage',
       're_approval_requests', 're_attendance', 're_branch_access_grants', 're_campaign_deliveries',
       're_campaigns', 're_client_errors', 're_community_posts',
       're_community_replies', 're_construction_milestones', 're_contractor_payments',
@@ -5921,10 +5940,16 @@ function check(name, cond, detail) {
     check('107 guard: every classified table exists (a renamed or dropped table is removed from the lists)', gone.length === 0, gone.join(', '));
     const overlap = DELETABLE.filter((t) => APPEND_ONLY_TABLES.includes(t) || IMMUTABLE_TABLES.includes(t));
     check('107 guard: no table is both append-only and deletable', overlap.length === 0, overlap.join(', '));
-    check('107 guard: the append-only list is the twenty-two tables 107, 112 and 113 revoke, and the immutable list names the snapshots, the two status-event tables and 117\'s four',
-      APPEND_ONLY_TABLES.length === 22 && new Set(APPEND_ONLY_TABLES).size === 22
+    check('107 guard: the append-only list is the twenty-seven tables 107, 112, 113, 134 and 135 revoke, and the immutable list names the snapshots, the two status-event tables, 117\'s four and 118\'s discount record',
+      APPEND_ONLY_TABLES.length === 27 && new Set(APPEND_ONLY_TABLES).size === 27
         && IMMUTABLE_TABLES.join() === 're_payment_stress_snapshots,re_unit_status_events,re_reservation_status_events,'
-          + 're_velocity_snapshots,re_velocity_recommendations,re_velocity_decisions,re_velocity_narrations');
+          + 're_velocity_snapshots,re_velocity_recommendations,re_velocity_decisions,re_velocity_narrations,re_outright_discounts'
+          // 120's plan-change log is another batch's entry in the same list; accepted here, not asserted.
+          + (IMMUTABLE_TABLES.includes('re_subscription_changes') ? ',re_subscription_changes' : '')
+          // 125's closure record (audit C1-M8).
+          + (IMMUTABLE_TABLES.includes('re_reservation_closures') ? ',re_reservation_closures' : '')
+          // 127's Paystack refund and dispute events (audit C3-M2).
+          + (IMMUTABLE_TABLES.includes('re_payment_provider_events') ? ',re_payment_provider_events' : ''));
     for (const t of IMMUTABLE_TABLES) {
       const r = (await q(`select has_table_privilege('service_role', $1, 'update') or has_table_privilege('service_role', $1, 'delete') or has_table_privilege('service_role', $1, 'truncate') as any`, [`public.${t}`]))[0];
       check(`107 guard: ${t} (immutable) refuses update, delete and truncate`, r.any === false);
@@ -6246,6 +6271,1930 @@ function check(name, cond, detail) {
         where id = any($1::uuid[]) and organization_id = $2 and whatsapp_opt_out = false and whatsapp_consent_status = 'not_recorded' returning id`,
       [[foreign], org]);
     check('115: the bulk record\'s conditional update, handed another workspace\'s buyer id, changes nothing', touched.length === 0 && (await row(foreign)).whatsapp_consent_status === 'not_recorded');
+  }
+
+  // ── 118 — outright sales: the pay-by window and the discount record ──────
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const codeOf = async (sql, params) => { try { await q(sql, params); return null; } catch (err) { return err.code || err.message; } };
+    const FILE118 = '118_outright_sales.sql';
+    const sql118 = fs.readFileSync(`${M}/${FILE118}`, 'utf8');
+    const applied118 = await (async () => { try { await db.exec(sql118); await db.exec(sql118); return null; } catch (e) { return e; } })();
+    check('118: applies, and applies again', !applied118, applied118 && applied118.message);
+
+    const orgA = crypto.randomUUID();
+    const orgB = crypto.randomUUID();
+    const mk = async (org, unitNo, listPrice, type = 'outright') => {
+      const proj = (await q(`insert into re_projects (organization_id, name) values ($1,'P') returning id`, [org]))[0].id;
+      const unit = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price) values ($1,$2,$3,$4) returning id`, [org, proj, unitNo, listPrice]))[0].id;
+      const cust = (await q(`insert into re_customers (organization_id, full_name) values ($1,'Buyer') returning id`, [org]))[0].id;
+      const res = (await q(`insert into re_reservations (organization_id, unit_id, customer_id, property_type) values ($1,$2,$3,$4) returning id`, [org, unit, cust, type]))[0].id;
+      return { org, unit, cust, res };
+    };
+    const A = await mk(orgA, 'U1', 50000000);
+    const B = await mk(orgB, 'U1', 30000000);
+    const approver = (await q(`insert into users (email, full_name) values ($1,'Approver') returning id`, [`a-${crypto.randomUUID()}@example.com`]))[0].id;
+    const ins = (r, list, agreed, code, text, pct) => q(
+      `insert into re_outright_discounts (organization_id, reservation_id, unit_id, list_price, agreed_price, discount_amount, discount_percent, reason_code, reason_text, approved_by)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [r.org, r.res, r.unit, list, agreed, Math.round((list - agreed) * 100) / 100, pct, code, text, approver]);
+
+    // Each reason on the list is a code the table accepts; "other" needs its words.
+    const { DISCOUNT_REASONS } = require('../config/outrightSale');
+    for (const reason of DISCOUNT_REASONS.filter((r) => !r.requiresText)) {
+      const x = await mk(orgA, `R-${reason.code}`, 10000000);
+      const err = await codeOf(`insert into re_outright_discounts (organization_id, reservation_id, unit_id, list_price, agreed_price, discount_amount, discount_percent, reason_code)
+        values ($1,$2,$3,10000000,9000000,1000000,10,$4)`, [x.org, x.res, x.unit, reason.code]);
+      check(`118: reason "${reason.code}" is accepted by the table`, err === null, err);
+    }
+    check('118: a discount row is accepted', (await codeOf(`insert into re_outright_discounts (organization_id, reservation_id, unit_id, list_price, agreed_price, discount_amount, discount_percent, reason_code, approved_by)
+      values ($1,$2,$3,50000000,45000000,5000000,10,'bulk_purchase',$4)`, [A.org, A.res, A.unit, approver])) === null);
+    check('118: a second discount on the same reservation is refused (one per reservation)',
+      (await codeOf(`insert into re_outright_discounts (organization_id, reservation_id, unit_id, list_price, agreed_price, discount_amount, discount_percent, reason_code)
+        values ($1,$2,$3,50000000,44000000,6000000,12,'negotiated_price')`, [A.org, A.res, A.unit])) === '23505');
+
+    const C = await mk(orgA, 'U2', 20000000);
+    const base = (agreed, amount, pct, code, text) => codeOf(
+      `insert into re_outright_discounts (organization_id, reservation_id, unit_id, list_price, agreed_price, discount_amount, discount_percent, reason_code, reason_text)
+       values ($1,$2,$3,20000000,$4,$5,$6,$7,$8)`, [C.org, C.res, C.unit, agreed, amount, pct, code, text]);
+    check('118: "other" without text is refused by the database', (await base(18000000, 2000000, 10, 'other', null)) === '23514');
+    check('118: "other" with 9 characters is refused', (await base(18000000, 2000000, 10, 'other', '123456789')) === '23514');
+    check('118: "other" with only spaces for text is refused', (await base(18000000, 2000000, 10, 'other', '           ')) === '23514');
+    check('118: a price at or above list is not a discount', (await base(20000000, 0, 0, 'bulk_purchase', null)) === '23514');
+    check('118: the amounts must add up to the kobo (discount = list - agreed)', (await base(18000000, 1999999.99, 10, 'bulk_purchase', null)) === '23514');
+    check('118: a percentage over 100 is refused', (await base(18000000, 2000000, 101, 'bulk_purchase', null)) === '23514');
+    check('118: "other" with 10 characters is accepted', (await base(18000000, 2000000, 10, 'other', '1234567890')) === null);
+
+    // Append-only: the application's role cannot change or remove a discount.
+    const priv = (await q(`select has_table_privilege('service_role','public.re_outright_discounts','SELECT') as s,
+      has_table_privilege('service_role','public.re_outright_discounts','INSERT') as i,
+      has_table_privilege('service_role','public.re_outright_discounts','UPDATE') as u,
+      has_table_privilege('service_role','public.re_outright_discounts','DELETE') as d,
+      has_table_privilege('service_role','public.re_outright_discounts','TRUNCATE') as t,
+      has_table_privilege('anon','public.re_outright_discounts','SELECT') as anon_s,
+      has_table_privilege('authenticated','public.re_outright_discounts','SELECT') as auth_s`))[0];
+    check('118: service_role can select and insert, and nothing else', priv.s && priv.i && !priv.u && !priv.d && !priv.t, JSON.stringify(priv));
+    check('118: the browser keys (anon, authenticated) can read nothing', !priv.anon_s && !priv.auth_s, JSON.stringify(priv));
+    check('118: row level security is on with no policy',
+      (await q(`select relrowsecurity as r from pg_class where oid = 'public.re_outright_discounts'::regclass`))[0].r === true
+      && (await q(`select count(*)::int as n from pg_policies where tablename = 're_outright_discounts'`))[0].n === 0);
+
+    // The setting: 7, 14 or 30 only; default 14; one workspace's value is its own.
+    await q(`insert into re_org_settings (organization_id) values ($1), ($2)`, [orgA, orgB]);
+    check('118: the pay-by window defaults to 14 days', (await q(`select outright_pay_by_days as d from re_org_settings where organization_id = $1`, [orgA]))[0].d === 14);
+    for (const ok of [7, 14, 30]) {
+      check(`118: ${ok} days is accepted`, (await codeOf(`update re_org_settings set outright_pay_by_days = $2 where organization_id = $1`, [orgA, ok])) === null);
+    }
+    for (const bad of [0, 1, 10, 15, 21, 31, 60, -7]) {
+      check(`118: ${bad} days is refused by the database`, (await codeOf(`update re_org_settings set outright_pay_by_days = $2 where organization_id = $1`, [orgA, bad])) === '23514');
+    }
+    await q(`update re_org_settings set outright_pay_by_days = 30 where organization_id = $1`, [orgA]);
+    check('118: one workspace\'s window never appears on another\'s', (await q(`select outright_pay_by_days as d from re_org_settings where organization_id = $1`, [orgB]))[0].d === 14);
+
+    // Tenant isolation as the application reads it: the org filter finds nothing for another workspace.
+    const crossRead = await q(`select count(*)::int as n from re_outright_discounts where organization_id = $1 and reservation_id = $2`, [orgB, A.res]);
+    check('118: a discount read through another workspace\'s id finds nothing', crossRead[0].n === 0);
+    // A discount is deleted with its reservation (the buyer hard-delete and the wipe rely on it).
+    await q(`delete from re_reservations where id = $1`, [A.res]);
+    check('118: deleting the reservation deletes its discount (cascade)', (await q(`select count(*)::int as n from re_outright_discounts where reservation_id = $1`, [A.res]))[0].n === 0);
+
+    const verify118 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-118-verify.sql'), 'utf8'));
+    check('118: the read-only verification query reports every check true',
+      verify118.length === 13 && verify118.every((r) => r.ok === true), verify118.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('118: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE118]))[0].n === 1);
+    check('118: the workspace wipe (cascade chain) leaves no discount behind',
+      await (async () => {
+        const W = await mk(crypto.randomUUID(), 'W1', 9000000);
+        await q(`insert into re_outright_discounts (organization_id, reservation_id, unit_id, list_price, agreed_price, discount_amount, discount_percent, reason_code)
+          values ($1,$2,$3,9000000,8000000,1000000,11.1111,'promotional_discount')`, [W.org, W.res, W.unit]);
+        await q(`delete from re_reservations where id = $1`, [W.res]);
+        return (await q(`select count(*)::int as n from re_outright_discounts where organization_id = $1`, [W.org]))[0].n === 0;
+      })());
+
+    // ── The one-off correction of outright sales that were wrongly marked overdue ──
+    {
+      const dir = path.join(M, '../scripts/one-off');
+      const file = (n) => fs.readFileSync(path.join(dir, n), 'utf8');
+      const PLACEHOLDER = 'PASTE-THE-TOKEN-FROM-STEP-1-HERE';
+      const preview = file('2026-12-outright-overdue-1-preview.sql');
+      const apply = file('2026-12-outright-overdue-2-apply.sql');
+      const verify = file('2026-12-outright-overdue-3-verify.sql');
+      const run = async (sql) => { try { await db.exec(sql); return ''; } catch (e) { return e.message; } };
+
+      const o1 = crypto.randomUUID();
+      const o2 = crypto.randomUUID();
+      const seedSale = async (org, type, status, stage, amount = 1000000) => {
+        const x = await mk(org, `S-${crypto.randomUUID().slice(0, 6)}`, amount, type);
+        await q(`update re_reservations set escalation_stage = $2, escalated_at = case when $2 = 'none' then null else now() end where id = $1`, [x.res, stage]);
+        const plan = (await q(`insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date) values ($1,$2,$3,1,'2026-06-01') returning id`, [org, x.res, amount]))[0].id;
+        const sched = (await q(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due, status) values ($1,$2,1,'2026-06-01',$3,$4) returning id`, [org, plan, amount, status]))[0].id;
+        return { ...x, plan, sched };
+      };
+      const oOver = await seedSale(o1, 'outright', 'overdue', 'final_notice');
+      const oPart = await seedSale(o1, 'outright', 'overdue', 'reminder', 2500000.5);
+      await q(`insert into re_payments (organization_id, schedule_id, amount, method) values ($1,$2,500000.25,'bank_transfer')`, [o1, oPart.sched]);
+      const oLegal = await seedSale(o2, 'outright', 'overdue', 'legal');
+      await q(`insert into re_legal_cases (organization_id, customer_id, reservation_id) values ($1,$2,$3)`, [o2, oLegal.cust, oLegal.res]);
+      const oPending = await seedSale(o2, 'outright', 'pending', 'none');
+      const offPlan = await seedSale(o1, 'off_plan', 'overdue', 'reminder');
+      const snap = async () => (await q(
+        `select s.id, s.status, s.amount_due::text as amount_due, s.due_date::text as due_date, r.escalation_stage, r.organization_id, r.property_type
+           from re_installment_schedule s join re_installment_plans p on p.id = s.plan_id join re_reservations r on r.id = p.reservation_id
+          where r.organization_id in ($1,$2) order by s.id`, [o1, o2]));
+      const before = await snap();
+      const payBefore = JSON.stringify(await q(`select id, amount::text, schedule_id from re_payments where organization_id in ($1,$2) order by id`, [o1, o2]));
+
+      const prev = (await db.query(preview)).rows;
+      const tokenRow = prev.find((r) => r.section === 'TOKEN');
+      check('outright correction step 1: reads, changes nothing, prints a token',
+        tokenRow && /^[0-9a-f]{12}$/.test(tokenRow.detail) && JSON.stringify(await snap()) === JSON.stringify(before), JSON.stringify(tokenRow));
+      check('outright correction step 1: counts the three overdue outright rows and the escalated ones (not off-plan, not the legal case)',
+        Number(prev.find((r) => r.section === 'OUTCOME' && r.item.startsWith('schedule rows')).n) === 3
+        && Number(prev.find((r) => r.section === 'OUTCOME' && r.item.startsWith('reservations escalation')).n) === 2,
+        JSON.stringify(prev.filter((r) => r.section === 'OUTCOME')));
+      check('outright correction step 1: names the part-paid row and the legal-case reservation',
+        prev.some((r) => r.section === 'PART PAID') && prev.some((r) => r.section === 'LEGAL' && r.item === oLegal.res.slice(0, 8)));
+
+      let msg = await run(apply);
+      check('outright correction step 2: refuses until the step 1 token is pasted', /step 1 has not been run/.test(msg), msg);
+      msg = await run(apply.replace(PLACEHOLDER, 'deadbeef0000'));
+      check('outright correction step 2: refuses a token that does not match', /changed since step 1/.test(msg), msg);
+      check('outright correction step 2: a refusal changes nothing', JSON.stringify(await snap()) === JSON.stringify(before));
+
+      msg = await run(apply.replace(PLACEHOLDER, tokenRow.detail));
+      check('outright correction step 2: runs with the right token', msg === '', msg);
+      const after = await snap();
+      const by = (rows, id) => rows.find((r) => r.id === id);
+      check('outright correction: the overdue outright rows are pending again and the escalation is cleared',
+        [oOver, oPart].every((x) => by(after, x.sched).status === 'pending' && by(after, x.sched).escalation_stage === 'none'), JSON.stringify(after));
+      check('outright correction: a live legal case keeps its escalation stage (a person\'s decision), though the row is pending',
+        by(after, oLegal.sched).status === 'pending' && by(after, oLegal.sched).escalation_stage === 'legal');
+      check('outright correction: an off-plan sale\'s overdue row and stage are untouched',
+        by(after, offPlan.sched).status === 'overdue' && by(after, offPlan.sched).escalation_stage === 'reminder');
+      check('outright correction: amounts, due dates and every payment are exactly as they were',
+        before.every((b) => by(after, b.id).amount_due === b.amount_due && by(after, b.id).due_date === b.due_date && by(after, b.id).organization_id === b.organization_id)
+        && JSON.stringify(await q(`select id, amount::text, schedule_id from re_payments where organization_id in ($1,$2) order by id`, [o1, o2])) === payBefore);
+      const audits = await q(`select action, metadata from re_audit_log where action in ('outright.overdue_corrected','outright.escalation_cleared') and organization_id in ($1,$2)`, [o1, o2]);
+      check('outright correction: history kept — an audit row per change holding the previous value',
+        audits.filter((a) => a.action === 'outright.overdue_corrected').length === 3
+        && audits.filter((a) => a.action === 'outright.overdue_corrected').every((a) => a.metadata.previous_status === 'overdue')
+        && audits.filter((a) => a.action === 'outright.escalation_cleared').map((a) => a.metadata.previous_stage).sort().join() === 'final_notice,reminder', JSON.stringify(audits));
+      check('outright correction: nothing was sent (no notification row written)',
+        (await q(`select count(*)::int as n from re_notifications where organization_id in ($1,$2)`, [o1, o2]))[0].n === 0);
+
+      const again = await db.query(preview);
+      const t2 = again.rows.find((r) => r.section === 'TOKEN');
+      msg = await run(apply.replace(PLACEHOLDER, t2.detail));
+      check('outright correction step 2: a second run changes nothing', msg === '' && JSON.stringify(await snap()) === JSON.stringify(after), msg);
+      const v = (await db.query(verify)).rows;
+      check('outright correction step 3: every check reports true', v.length === 5 && v.every((r) => r.ok === true), JSON.stringify(v.filter((r) => r.ok !== true)));
+      check('outright correction: the pending outright row that was never overdue is unchanged',
+        by(after, oPending.sched).status === 'pending' && by(after, oPending.sched).escalation_stage === 'none');
+    }
+  }
+
+  // ── 119 — the branded buyer portal ────────────────────────────────────────
+  {
+    const tryQ = async (sql, params) => { try { await q(sql, params); return null; } catch (err) { return err; } };
+    const orgA = crypto.randomUUID();
+    const orgB = crypto.randomUUID();
+    await q(`insert into re_org_settings (organization_id) values ($1)`, [orgA]);
+    const defaults = (await q(`select brand_display_name, brand_accent_color, show_powered_by from re_org_settings where organization_id = $1`, [orgA]))[0];
+    check('119: a workspace with no brand set shows "Powered by" and has no name or colour', defaults.show_powered_by === true && defaults.brand_display_name === null && defaults.brand_accent_color === null);
+
+    await q(`update re_org_settings set brand_display_name = 'Adron Homes & Sons', brand_accent_color = '#1e4f63' where organization_id = $1`, [orgA]);
+    check('119: a valid name and colour are stored', (await q(`select brand_accent_color from re_org_settings where organization_id = $1`, [orgA]))[0].brand_accent_color === '#1e4f63');
+
+    for (const [label, sql, val] of [
+      ['a colour name', `update re_org_settings set brand_accent_color = $2 where organization_id = $1`, 'teal'],
+      ['3-digit shorthand', `update re_org_settings set brand_accent_color = $2 where organization_id = $1`, '#abc'],
+      ['upper case (the application lower-cases first)', `update re_org_settings set brand_accent_color = $2 where organization_id = $1`, '#ABCDEF'],
+      ['a CSS injection', `update re_org_settings set brand_accent_color = $2 where organization_id = $1`, '#000000;background:url(//x)'],
+      ['an rgba() value', `update re_org_settings set brand_accent_color = $2 where organization_id = $1`, 'rgba(0,0,0,.5)'],
+      ['a one-character name', `update re_org_settings set brand_display_name = $2 where organization_id = $1`, 'A'],
+      ['an 81-character name', `update re_org_settings set brand_display_name = $2 where organization_id = $1`, 'x'.repeat(81)],
+      ['a name with angle brackets', `update re_org_settings set brand_display_name = $2 where organization_id = $1`, '<script>alert(1)</script>'],
+    ]) {
+      const err = await tryQ(sql, [orgA, val]);
+      check(`119: the database refuses ${label}`, err && /check/i.test(err.message), err && err.message);
+    }
+
+    // Another workspace's row is its own: setting A's brand changes nothing of B's.
+    await q(`insert into re_org_settings (organization_id) values ($1)`, [orgB]);
+    const b = (await q(`select brand_display_name, brand_accent_color, show_powered_by from re_org_settings where organization_id = $1`, [orgB]))[0];
+    check('119: one workspace\'s brand never appears on another workspace\'s row', b.brand_display_name === null && b.brand_accent_color === null && b.show_powered_by === true);
+
+    const verify119 = await q(fs.readFileSync(`${M}/../scripts/one-off/2026-12-119-verify.sql`, 'utf8'));
+    check('119: the read-only verification query reports every check true',
+      verify119.length === 9 && verify119.every((r) => r.ok === true), verify119.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    const ledger119 = (await q(`select count(*)::int as n from schema_migrations where filename = '119_portal_brand.sql'`))[0].n;
+    check('119: registered in the migrations ledger exactly once', ledger119 === 1, String(ledger119));
+  }
+
+  // ── 120 — plans, limits, feature flags and manual billing ─────────────────
+  {
+    // Earlier blocks re-ran 106 and 113 (each carries its own admin_wipe_organization), so put 120's back,
+    // which is also the idempotency check on a database that already holds subscription rows.
+    {
+      const reapply120 = await (async () => { try { await db.exec(fs.readFileSync(`${M}/120_plans.sql`, 'utf8')); return null; } catch (e) { return e; } })();
+      check('120: re-applying the migration is harmless', reapply120 === null, reapply120 && reapply120.message);
+    }
+    const tryQ = async (sql, params) => { try { await q(sql, params); return null; } catch (err) { return err; } };
+    const fn = (org, next, by = 'admin:test', reason = 'because', cap = 3) =>
+      q(`select re_change_subscription($1, $2::jsonb, 'admin_change', $3, $4, $5) as r`, [org, JSON.stringify(next), by, reason, cap]).then((r) => r[0].r);
+    const state = (o = {}) => ({
+      plan: 'starter', billing_period: 'monthly', period_amount: 90000, monthly_amount: 90000, status: 'active',
+      renewal_date: '2027-01-10', grace_until: null, founding_lock: false, locked_amount: null,
+      limit_overrides: {}, feature_overrides: {}, ...o });
+    const orgA = crypto.randomUUID();
+    const orgB = crypto.randomUUID();
+
+    // The retired plans: a database that still holds 'founder' / 'scale' rows (the old CHECK allowed them).
+    {
+      const fo = crypto.randomUUID(); const sc = crypto.randomUUID(); const fz = crypto.randomUUID();
+      await q(`alter table re_subscriptions drop constraint re_subscriptions_plan_check`);
+      await q(`insert into re_subscriptions (organization_id, plan, monthly_amount) values ($1, 'founder', 70000), ($2, 'scale', 400000), ($3, 'founder', 0)`, [fo, sc, fz]);
+      await db.exec(fs.readFileSync(`${M}/120_plans.sql`, 'utf8'));
+      const g = async (o) => (await q(`select plan, founding_lock, locked_amount::float as locked, period_amount::float as pa from re_subscriptions where organization_id = $1`, [o]))[0];
+      const a1 = await g(fo); const a2 = await g(sc); const a3 = await g(fz);
+      check('120: a founder row becomes growth with a founding-customer lock at its old price',
+        a1.plan === 'growth' && a1.founding_lock === true && a1.locked === 70000 && a1.pa === 70000, JSON.stringify(a1));
+      check('120: a scale row becomes growth with no lock', a2.plan === 'growth' && a2.founding_lock === false && a2.pa === 400000, JSON.stringify(a2));
+      check('120: a free founder row becomes growth without a lock (a lock needs an amount)', a3.plan === 'growth' && a3.founding_lock === false, JSON.stringify(a3));
+      await q(`delete from re_subscriptions where organization_id in ($1,$2,$3)`, [fo, sc, fz]);
+    }
+
+    // Defaults: nobody has a row, so everybody is a pilot (the application reads "no current row" as pilot).
+    check('120: a workspace with no subscription row has none written for it (implicit pilot)',
+      (await q(`select count(*)::int as n from re_subscriptions where organization_id = $1`, [orgA]))[0].n === 0);
+
+    // The constraints.
+    const bad = [
+      ['a retired plan (founder)', `insert into re_subscriptions (organization_id, plan, monthly_amount) values ($1, 'founder', 1)`],
+      ['a retired plan (scale)', `insert into re_subscriptions (organization_id, plan, monthly_amount) values ($1, 'scale', 1)`],
+      ['a pilot that costs money', `insert into re_subscriptions (organization_id, plan, monthly_amount, period_amount) values ($1, 'pilot', 5, 5)`],
+      ['a pilot with a renewal date', `insert into re_subscriptions (organization_id, plan, monthly_amount, renewal_date) values ($1, 'pilot', 0, '2027-01-01')`],
+      ['a pilot with a founding lock', `insert into re_subscriptions (organization_id, plan, monthly_amount, founding_lock, locked_amount) values ($1, 'pilot', 0, true, 5)`],
+      ['a pilot in grace', `insert into re_subscriptions (organization_id, plan, monthly_amount, status) values ($1, 'pilot', 0, 'grace')`],
+      ['an unknown billing period', `insert into re_subscriptions (organization_id, plan, monthly_amount, billing_period) values ($1, 'starter', 1, 'weekly')`],
+      ['an unknown status', `insert into re_subscriptions (organization_id, plan, monthly_amount, status) values ($1, 'starter', 1, 'paused')`],
+      ['a founding lock with no locked amount', `insert into re_subscriptions (organization_id, plan, monthly_amount, founding_lock) values ($1, 'starter', 1, true)`],
+      ['overrides that are not objects', `insert into re_subscriptions (organization_id, plan, monthly_amount, limit_overrides) values ($1, 'starter', 1, '[]'::jsonb)`],
+    ];
+    for (const [label, sql] of bad) {
+      const err = await tryQ(sql, [crypto.randomUUID()]);
+      check(`120: the database refuses ${label}`, err && err.code === '23514', err ? `${err.code} ${err.message}` : 'accepted');
+    }
+    check('120: the database accepts a free pilot row',
+      (await tryQ(`insert into re_subscriptions (organization_id, plan, monthly_amount) values ($1, 'pilot', 0)`, [crypto.randomUUID()])) === null);
+
+    // One current row per workspace.
+    await q(`insert into re_subscriptions (organization_id, plan, monthly_amount) values ($1, 'starter', 90000)`, [orgA]);
+    const dup = await tryQ(`insert into re_subscriptions (organization_id, plan, monthly_amount) values ($1, 'growth', 250000)`, [orgA]);
+    check('120: a second current row for one workspace is refused (23505)', dup && dup.code === '23505', dup && dup.code);
+    await q(`delete from re_subscriptions where organization_id = $1`, [orgA]);
+
+    // The function: first write, no-op, in-place edit, new period.
+    const first = await fn(orgA, state());
+    check('120: the first change starts a period and writes one ledger row from the implicit pilot',
+      first.new_period === true && first.unchanged === false
+        && (await q(`select from_state->>'plan' as f, to_state->>'plan' as t, changed_by, reason from re_subscription_changes where organization_id = $1`, [orgA]))
+          .every((r) => r.f === 'pilot' && r.t === 'starter' && r.changed_by === 'admin:test' && r.reason === 'because'));
+    const same = await fn(orgA, state());
+    check('120: saving the same state again writes nothing (no row, no ledger entry)',
+      same.unchanged === true && (await q(`select count(*)::int as n from re_subscription_changes where organization_id = $1`, [orgA]))[0].n === 1
+        && (await q(`select count(*)::int as n from re_subscriptions where organization_id = $1`, [orgA]))[0].n === 1);
+    const inPlace = await fn(orgA, state({ status: 'grace', renewal_date: '2027-02-10', limit_overrides: { buyers: 500 } }));
+    check('120: a status/date/override change edits the row in place (same id, no new period)',
+      inPlace.new_period === false && inPlace.subscription.id === first.subscription.id
+        && (await q(`select count(*)::int as n from re_subscriptions where organization_id = $1`, [orgA]))[0].n === 1);
+    const up = await fn(orgA, state({ plan: 'growth', period_amount: 250000, monthly_amount: 250000, status: 'active', renewal_date: '2027-02-10', limit_overrides: { buyers: 500 } }));
+    const rows = await q(`select plan, ended_at is null as cur from re_subscriptions where organization_id = $1 order by started_at, created_at`, [orgA]);
+    check('120: a plan change ends the old period and starts a new one; exactly one is current',
+      up.new_period === true && rows.length === 2 && rows.filter((r) => r.cur).length === 1 && rows.find((r) => r.cur).plan === 'growth');
+    const led = await q(`select changed_fields from re_subscription_changes where organization_id = $1 order by created_at, id`, [orgA]);
+    check('120: every change has a ledger row naming the fields that moved', led.length === 3 && led[2].changed_fields.includes('plan') && led[2].changed_fields.includes('monthly_amount'), JSON.stringify(led));
+    // numeric equality across jsonb: 90000 vs 90000.00 is "no change".
+    await fn(orgB, state({ period_amount: 90000.0, monthly_amount: 90000.0 }));
+    const num = await fn(orgB, state({ period_amount: 90000.00, monthly_amount: 90000.00 }));
+    check('120: an amount written as 90000 and as 90000.00 is the same state', num.unchanged === true);
+
+    // Founding-lock cap, enforced in the function under a global lock.
+    const lockOrgs = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+    const lockState = state({ founding_lock: true, locked_amount: 70000 });
+    for (const o of lockOrgs.slice(0, 3)) await fn(o, lockState, 'admin:test', 'founding', 3);
+    const capErr = await (async () => { try { await fn(lockOrgs[3], lockState, 'admin:test', 'founding', 3); return null; } catch (e) { return e; } })();
+    check('120: the founding-lock cap refuses the one past the cap, writing neither a row nor a ledger entry',
+      capErr && /founding_lock_cap_reached/.test(capErr.message)
+        && (await q(`select count(*)::int as n from re_subscriptions where organization_id = $1`, [lockOrgs[3]]))[0].n === 0
+        && (await q(`select count(*)::int as n from re_subscription_changes where organization_id = $1`, [lockOrgs[3]]))[0].n === 0, capErr && capErr.message);
+    const reLock = await fn(lockOrgs[0], { ...lockState, status: 'grace' }, 'admin:test', 'still locked', 3);
+    check('120: a workspace that already holds the lock can be edited at the cap', reLock.unchanged === false && reLock.subscription.founding_lock === true);
+    const noLock = await fn(lockOrgs[3], state(), 'admin:test', 'no lock', 3);
+    check('120: the cap does not stop a workspace joining without the lock', noLock.subscription.founding_lock === false);
+
+    // Ledger: insert/select only; the browser keys hold nothing.
+    const priv = (await q(`select has_table_privilege('service_role','public.re_subscription_changes','SELECT') as s,
+        has_table_privilege('service_role','public.re_subscription_changes','INSERT') as i,
+        has_table_privilege('service_role','public.re_subscription_changes','UPDATE') as u,
+        has_table_privilege('service_role','public.re_subscription_changes','DELETE') as d,
+        has_table_privilege('service_role','public.re_subscription_changes','TRUNCATE') as t,
+        has_table_privilege('anon','public.re_subscription_changes','SELECT') as anon_s,
+        has_table_privilege('authenticated','public.re_subscriptions','SELECT') as auth_s,
+        has_function_privilege('service_role','public.re_change_subscription(uuid, jsonb, text, text, text, integer)','EXECUTE') as fx,
+        has_function_privilege('anon','public.re_change_subscription(uuid, jsonb, text, text, text, integer)','EXECUTE') as anon_fx,
+        has_function_privilege('authenticated','public.re_change_subscription(uuid, jsonb, text, text, text, integer)','EXECUTE') as auth_fx`))[0];
+    check('120: the ledger: service_role selects and inserts, never updates, deletes or truncates',
+      priv.s && priv.i && !priv.u && !priv.d && !priv.t, JSON.stringify(priv));
+    check('120: anon and authenticated reach neither plan table nor the function',
+      !priv.anon_s && !priv.auth_s && priv.fx && !priv.anon_fx && !priv.auth_fx, JSON.stringify(priv));
+    check('120: RLS is on for the ledger with no policy',
+      (await q(`select relrowsecurity as r from pg_class where oid = 'public.re_subscription_changes'::regclass`))[0].r === true
+        && (await q(`select count(*)::int as n from pg_policies where tablename = 're_subscription_changes'`))[0].n === 0);
+
+    // Tenant isolation at the table: one workspace's rows never carry another's id.
+    const leak = await q(`select count(*)::int as n from re_subscription_changes where organization_id = $1 and (from_state::text like $2 or to_state::text like $2)`, [orgB, `%${orgA}%`]);
+    check('120: one workspace\'s ledger never mentions another workspace', leak[0].n === 0);
+
+    // The wipe takes the ledger with the workspace's own rows; the subscription (platform-level) is covered by the wipe guard.
+    const wiped = crypto.randomUUID();
+    await fn(wiped, state());
+    await q(`select admin_wipe_organization($1)`, [wiped]);
+    check('120: the admin wipe clears the workspace\'s change ledger',
+      (await q(`select count(*)::int as n from re_subscription_changes where organization_id = $1`, [wiped]))[0].n === 0);
+
+    const verify120 = await q(fs.readFileSync(`${M}/../scripts/one-off/2026-12-120-verify.sql`, 'utf8'));
+    check('120: the read-only verification query reports every check true',
+      verify120.length === 14 && verify120.every((r) => r.ok === true), verify120.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    const ledger120 = (await q(`select count(*)::int as n from schema_migrations where filename = '120_plans.sql'`))[0].n;
+    check('120: registered in the migrations ledger exactly once', ledger120 === 1, String(ledger120));
+  }
+
+  // ── 121: branch access goes through a link, and stored links are redacted ──────────────
+  // (migrations/121 and scripts/one-off/2026-12-redact-links-*.sql, run from the files.)
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const oneOff = (n) => fs.readFileSync(path.join(__dirname, '../../scripts/one-off', n), 'utf8');
+    const run = async (sql) => { try { await db.exec(sql); return ''; } catch (e) { return e.message; } };
+    const rowsOf = async (sql) => { const out = await db.exec(sql); return out[out.length - 1].rows; };
+
+    const verify121 = await q(oneOff('2026-12-121-verify.sql'));
+    check('121: the read-only verification query reports every check true',
+      verify121.length === 6 && verify121.every((r) => r.ok === true), verify121.filter((r) => !r.ok).map((r) => r.what).join('; '));
+
+    const owner = (await q(`insert into users (email, full_name) values ('link-owner@example.com','L') returning id`))[0].id;
+    const grp = (await q(`insert into parent_organizations (name, owner_id) values ('Link Group', $1) returning id`, [owner]))[0].id;
+    const br = (await q(`insert into teams (name, owner_id, parent_organization_id) values ('Link Branch', $1, $2) returning id`, [owner, grp]))[0].id;
+    const invite = (email, tok) => q(`insert into re_branch_access_grants (group_id, team_id, invited_email, invite_token, invite_expires_at, status)
+                                        values ($1,$2,$3,$4, now() + interval '7 days', 'invited') returning id`, [grp, br, email, tok]);
+    const refused = async (fn, what) => { try { await fn(); return false; } catch (e) { return what.test(e.message); } };
+    const g1 = (await invite('a@example.com', 'a'.repeat(64)))[0].id;
+    check('121: a pending invitation needs no account', Boolean(g1));
+    check('121: active access with no account is refused',
+      await refused(() => q(`update re_branch_access_grants set status = 'active' where id = $1`, [g1]), /holder_check|check constraint/));
+    check('121: one waiting invitation per address per branch', await refused(() => invite('a@example.com', 'b'.repeat(64)), /unique|duplicate/));
+    check('121: a token is never shared by two rows', await refused(() => invite('b@example.com', 'a'.repeat(64)), /unique|duplicate/));
+
+    const org = crypto.randomUUID();
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJidXllciIsImF1ZCI6InJlLXBvcnRhbCJ9.c2lnbmF0dXJlMTIz';
+    const hex = 'c0de'.repeat(16);
+    const note = async (body, status = 'sent', channel = 'email') => (await q(
+      `insert into re_notifications (organization_id, channel, recipient, body, status) values ($1,$2,'x@example.com',$3,$4) returning id`, [org, channel, body, status]))[0].id;
+    await note(`View your payment account: https://app.example.com/portal.html#token=${jwt}`);
+    await note(`Sign here: https://app.example.com/sign.html#token=${jwt} today`, 'failed', 'whatsapp');
+    await note(`Join: https://app.example.com/index.html#/accept-invite?token=${hex}`, 'skipped');
+    await note('Nothing secret here ?token=abc');
+    await q(`insert into re_audit_log (organization_id, actor_kind, action, entity_type, summary, metadata) values ($1,'system','test.link','re_customers', $2, $3::jsonb)`,
+      [org, `Sent https://app.example.com/portal.html#token=${jwt}`, JSON.stringify({ url: `/index.html#/reset?token=${hex}`, keep: 'me' })]);
+    await q(`insert into re_client_errors (organization_id, app, message, url, screen) values ($1,'operator', $2, $3, $4)`,
+      [org, `GET /api/auth/invite/${hex} failed`, `https://app.example.com/index.html#/accept-invite?token=${hex}`, `#token=${jwt}`]);
+    const cust = (await q(`insert into re_customers (organization_id, full_name) values ($1,'Link Buyer') returning id`, [org]))[0].id;
+    await q(`insert into re_scheduled_messages (organization_id, customer_id, message, scheduled_for, status) values ($1,$2,$3, now() + interval '1 day','pending')`,
+      [org, cust, `Your account: https://app.example.com/portal.html#token=${jwt}`]);
+    const push = `https://wns2.notify.windows.com/w/?token=BQYAAAB${'x'.repeat(80)}`;
+    await q(`insert into re_campaigns (organization_id, name, type, message_body, status) values ($1,'c','sms',$2,'sent')`, [org, `See ${push}`]);
+
+    const shape = async () => JSON.stringify(await q(`select id, created_at::text, channel, status, recipient from re_notifications where organization_id = $1 order by id`, [org]));
+    const holding = async () => (await q(`select count(*)::int as n from re_notifications where organization_id = $1 and (body like $2 or body like $3)`, [org, `%${jwt}%`, `%${hex}%`]))[0].n;
+    const before = await shape();
+    const files = ['2026-12-redact-links-1-preview.sql', '2026-12-redact-links-2-apply.sql', '2026-12-redact-links-3-verify.sql'].map(oneOff);
+    const [preview, apply, verify] = files;
+    check('redaction: the paste placeholder appears in exactly one place across the three files', files.join('').split('<<PASTE TOKEN>>').length === 2);
+
+    let report = await rowsOf(preview);
+    const token = report.find((r) => r.section === 'TOKEN').detail;
+    const counted = Object.fromEntries(report.filter((r) => r.section === 'TABLE').map((r) => [r.item, Number(r.n)]));
+    check('redaction step 1: changes nothing and counts per table and column',
+      await holding() === 3 && counted['re_notifications.body'] === 3 && counted['re_audit_log.summary'] === 1
+      && counted['re_audit_log.metadata'] === 1 && counted['re_client_errors.url'] === 1 && counted['re_client_errors.screen'] === 1 && counted['re_client_errors.message'] === 1,
+      JSON.stringify(counted));
+    check('redaction step 1: the unsent message is listed as left alone, and a push address is not counted',
+      report.some((r) => r.section === 'WAITING' && r.item === 're_scheduled_messages.message' && Number(r.n) === 1) && !counted['re_campaigns.message_body']
+      && !counted['re_scheduled_messages.message'], JSON.stringify(report));
+
+    let msg = await run(apply);
+    check('redaction step 2: refuses until a token is pasted', /step 1 has not been run/.test(msg), msg);
+    msg = await run(apply.replace('<<PASTE TOKEN>>', 'deadbeef0000'));
+    check('redaction step 2: refuses a token that does not match', /changed since step 1/.test(msg), msg);
+    check('redaction step 2: nothing changed by either refusal', await holding() === 3);
+    msg = await run(apply.replace('<<PASTE TOKEN>>', token));
+    check('redaction step 2: runs with the token from step 1', msg === '', msg);
+    check('redaction step 2: no link or token left in the message log, and each row keeps its time, channel, status and recipient',
+      await holding() === 0 && await shape() === before, await shape());
+    const texts = (await q(`select body from re_notifications where organization_id = $1 order by body`, [org])).map((r) => r.body);
+    check('redaction step 2: only the token is replaced; the words around it stay',
+      texts.some((t) => t === 'Sign here: https://app.example.com/sign.html#token=[removed] today')
+      && texts.some((t) => t.endsWith('#/accept-invite?token=[removed]')) && texts.includes('Nothing secret here ?token=abc'), texts.join(' | '));
+    const audit = (await q(`select summary, metadata from re_audit_log where organization_id = $1 and action = 'test.link'`, [org]))[0];
+    check('redaction step 2: the audit entry is redacted and its other fields kept',
+      !JSON.stringify(audit).includes(jwt) && !JSON.stringify(audit).includes(hex) && audit.metadata.keep === 'me', JSON.stringify(audit));
+    check('redaction step 2: the unsent message and the push address are untouched',
+      (await q(`select message from re_scheduled_messages where organization_id = $1`, [org]))[0].message.includes(jwt)
+      && (await q(`select message_body from re_campaigns where organization_id = $1`, [org]))[0].message_body.includes(push));
+    check('redaction step 2: one audit line in the affected workspace says it happened, with counts only',
+      (await q(`select metadata->>'messages' as m from re_audit_log where organization_id = $1 and action = 'log.links_redacted'`, [org]))[0].m === '3');
+
+    const checks = await rowsOf(verify);
+    check('redaction step 3: every check is true', checks.length === 3 && checks.every((r) => r.ok === true), JSON.stringify(checks));
+    report = await rowsOf(preview);
+    const second = report.find((r) => r.section === 'TOKEN');
+    msg = await run(apply.replace('<<PASTE TOKEN>>', second.detail));
+    check('redaction: a second run finds nothing and changes nothing',
+      Number(second.n) === 0 && msg === ''
+      && (await q(`select count(*)::int as n from re_audit_log where organization_id = $1 and action = 'log.links_redacted'`, [org]))[0].n === 1, `${second.n} ${msg}`);
+  }
+
+  // ── 123: one WhatsApp number, one workspace (audit C2-M2, Phase 2 #17) ──────────────
+  {
+    const path = require('path');
+    const file123 = fs.readFileSync(path.join(M, '123_whatsapp_number_unique.sql'), 'utf8');
+    const oneOff = (n) => fs.readFileSync(path.join(__dirname, '../../scripts/one-off', n), 'utf8');
+    const [a, b, c, d] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+    const NUM = '100000000000555';
+    const setNum = (org, num) => q(`insert into re_org_settings (organization_id, whatsapp_phone_number_id) values ($1, $2)
+                                    on conflict (organization_id) do update set whatsapp_phone_number_id = excluded.whatsapp_phone_number_id`, [org, num]);
+    const indexThere = async () => (await q(`select count(*)::int as n from pg_indexes where tablename = 're_org_settings'
+                                             and indexname = 'uniq_re_org_settings_whatsapp_phone_number_id'`))[0].n === 1;
+
+    check('123: the unique index on the WhatsApp number id exists', await indexThere());
+    await setNum(a, NUM);
+    let code = null;
+    try { await setNum(b, NUM); } catch (err) { code = err.code; }
+    check('123: a second workspace cannot save a number id another one holds (23505)', code === '23505', String(code));
+    await setNum(b, null); await setNum(c, null);
+    check('123: any number of workspaces may have no number', (await q(`select count(*)::int as n from re_org_settings
+      where organization_id = any($1::uuid[]) and whatsapp_phone_number_id is null`, [[b, c]]))[0].n === 2);
+    await setNum(b, '100000000000556');
+    check('123: a different number in another workspace is fine',
+      (await q(`select whatsapp_phone_number_id as n from re_org_settings where organization_id = $1`, [b]))[0].n === '100000000000556');
+
+    // A database that already holds a duplicate: the migration refuses and names the way out.
+    await db.exec('drop index if exists uniq_re_org_settings_whatsapp_phone_number_id');
+    await setNum(d, `  ${NUM} `); // the same number with spaces: a duplicate once trimmed
+    await setNum(c, '   ');       // blank: becomes "no number"
+    const pre = await db.exec(oneOff('2026-12-123-preflight.sql'));
+    const dupRows = pre[0].rows;
+    check('123 preflight: lists both workspaces holding the number, masked to its last four digits',
+      dupRows.length === 2 && dupRows.every((r) => r.number_id_last4 === '…0555') && !JSON.stringify(dupRows).includes(NUM)
+      && new Set(dupRows.map((r) => r.workspace_id)).size === 2 && dupRows.map((r) => r.workspace_id).includes(a) && dupRows.map((r) => r.workspace_id).includes(d),
+      JSON.stringify(dupRows));
+    check('123 preflight: counts what the first step will trim and empty',
+      Number(pre[1].rows[0].will_be_trimmed) >= 1 && Number(pre[1].rows[0].will_become_empty) >= 1, JSON.stringify(pre[1].rows));
+    let refusal = '';
+    try { await db.exec(file123); } catch (err) { refusal = err.message; }
+    check('123: refuses to run while a number is held twice, and says what to run',
+      /migration 123/.test(refusal) && /2026-12-123-preflight\.sql/.test(refusal), refusal);
+    check('123: ...and leaves no index behind', !(await indexThere()));
+
+    await q(`update re_org_settings set whatsapp_phone_number_id = null where organization_id = $1`, [d]);
+    await setNum(d, ` ${'100000000000557'}  `);
+    let rerun = null;
+    try { await db.exec(file123); } catch (err) { rerun = err.message; }
+    check('123: once resolved it runs, and again (idempotent)', rerun === null && await indexThere(), String(rerun));
+    try { await db.exec(file123); } catch (err) { rerun = err.message; }
+    check('123: a second run changes nothing and does not fail', rerun === null && await indexThere(), String(rerun));
+    const stored = Object.fromEntries((await q(`select organization_id, whatsapp_phone_number_id as n from re_org_settings
+      where organization_id = any($1::uuid[])`, [[c, d]])).map((r) => [r.organization_id, r.n]));
+    check('123: spaces are trimmed and a blank number id becomes no number', stored[d] === '100000000000557' && stored[c] === null, JSON.stringify(stored));
+
+    const verify123 = await q(oneOff('2026-12-123-verify.sql'));
+    check('123: the read-only verification query reports every check true',
+      verify123.length === 7 && verify123.every((r) => r.ok === true), verify123.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    const ledger123 = (await q(`select count(*)::int as n from schema_migrations where filename = '123_whatsapp_number_unique.sql'`))[0].n;
+    check('123: registered in the migrations ledger exactly once', ledger123 === 1, String(ledger123));
+    await q(`delete from re_org_settings where organization_id = any($1::uuid[])`, [[a, b, c, d]]);
+  }
+
+  // ── 124: a stored daily allowance of AI calls per workspace (audit C2-M5, Phase 2 #19) ──
+  {
+    const orgA = '12412412-0000-4000-8000-000000000001';
+    const orgB = '12412412-0000-4000-8000-000000000002';
+    const take = async (org, kind, day, limit) =>
+      (await q(`select re_ai_usage_take($1::uuid, $2, $3::date, $4) as n`, [org, kind, day, limit]))[0].n;
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+
+    const cols124 = await colsOf('re_ai_usage');
+    check('124: re_ai_usage has the columns the service relies on',
+      ['organization_id', 'usage_day', 'kind', 'calls', 'updated_at'].every((c) => cols124.includes(c)), cols124.join(', '));
+
+    const taken = [];
+    for (let i = 0; i < 4; i += 1) taken.push(await take(orgA, 'assistant', '2026-12-18', 3));
+    check('124: calls are numbered 1, 2, 3 up to the limit, and the next is refused (NULL)',
+      JSON.stringify(taken) === JSON.stringify([1, 2, 3, null]), JSON.stringify(taken));
+    const stored = (await q(`select calls from re_ai_usage where organization_id = $1 and kind = 'assistant' and usage_day = '2026-12-18'`, [orgA]))[0].calls;
+    check('124: a refused call is not counted (the counter stays at the limit)', stored === 3, String(stored));
+
+    check('124: another kind, another day and another workspace each have their own allowance',
+      (await take(orgA, 'brief', '2026-12-18', 3)) === 1
+      && (await take(orgA, 'assistant', '2026-12-19', 3)) === 1
+      && (await take(orgB, 'assistant', '2026-12-18', 3)) === 1);
+
+    check('124: a limit of 0, a null limit or a missing workspace takes nothing',
+      (await take(orgB, 'forecast', '2026-12-18', 0)) === null
+      && (await take(orgB, 'forecast', '2026-12-18', null)) === null
+      && (await take(null, 'forecast', '2026-12-18', 5)) === null);
+    const forecastRows = (await q(`select count(*)::int as n from re_ai_usage where organization_id = $1 and kind = 'forecast'`, [orgB]))[0].n;
+    check('124: ...and writes no row', forecastRows === 0, String(forecastRows));
+
+    // Ten simultaneous takes against a limit of 4: exactly four succeed. PGlite runs one
+    // statement at a time, so this proves the statement, not the lock; the single
+    // insert … on conflict … where is what makes it hold on a real server too.
+    const burst = await Promise.all(Array.from({ length: 10 }, () => take(orgB, 'sentiment', '2026-12-18', 4)));
+    check('124: ten takes against a limit of 4 → exactly four granted',
+      burst.filter((n) => n !== null).length === 4 && burst.filter((n) => n === null).length === 6, JSON.stringify(burst));
+
+    const serviceTake = await asService(() => take(orgB, 'market_intel', '2026-12-18', 2));
+    check('124: service_role may execute re_ai_usage_take', serviceTake === 1, String(serviceTake));
+    const priv = (await q(
+      `select has_function_privilege('anon', 'public.re_ai_usage_take(uuid, text, date, integer)', 'EXECUTE') as anon_fn,
+              has_table_privilege('anon', 'public.re_ai_usage', 'SELECT') as anon_sel,
+              has_table_privilege('authenticated', 'public.re_ai_usage', 'INSERT') as auth_ins,
+              has_table_privilege('service_role', 'public.re_ai_usage', 'UPDATE') as svc_upd`))[0];
+    check('124: the browser keys reach neither the table nor the function; service_role can update',
+      !priv.anon_fn && !priv.anon_sel && !priv.auth_ins && priv.svc_upd, JSON.stringify(priv));
+
+    // The 120 tests above re-apply 120_plans.sql, which puts 120's wipe back. Re-applying the
+    // set in order (how Grants are picked up) ends with 124's; do that here.
+    const file124 = fs.readFileSync(require('path').join(M, '124_ai_usage_caps.sql'), 'utf8');
+    await db.exec(file124);
+    const wipeBody = (await q(`select prosrc from pg_proc where proname = 'admin_wipe_organization'`))[0].prosrc;
+    const wipe120 = fs.readFileSync(require('path').join(M, '120_plans.sql'), 'utf8');
+    const body120 = wipe120.slice(wipe120.indexOf('as $$', wipe120.indexOf('create or replace function admin_wipe_organization')) + 5,
+      wipe120.indexOf('$$;', wipe120.indexOf('create or replace function admin_wipe_organization')));
+    const normalise = (s) => s.replace(/--[^\n]*/g, '').replace(/\s+/g, ' ').trim();
+    check('124: the wipe is 120\'s, with re_ai_usage added and nothing else changed',
+      wipeBody.includes("'re_ai_usage'")
+      && normalise(wipeBody) === normalise(body120).replace("'re_sessions' ]", "'re_sessions', 're_ai_usage' ]"),
+      'the live wipe differs from 120 + re_ai_usage');
+
+    await q(`select admin_wipe_organization($1::uuid)`, [orgA]);
+    const leftA = (await q(`select count(*)::int as n from re_ai_usage where organization_id = $1`, [orgA]))[0].n;
+    const leftB = (await q(`select count(*)::int as n from re_ai_usage where organization_id = $1`, [orgB]))[0].n;
+    check('124: the wipe clears the workspace\'s counters and no one else\'s', leftA === 0 && leftB > 0, `${leftA}/${leftB}`);
+
+    await db.exec(file124);
+    const again = await take(orgB, 'sentiment', '2026-12-18', 4);
+    check('124: runs again cleanly and keeps the counts', again === null);
+    const ledger124 = (await q(`select count(*)::int as n from schema_migrations where filename = '124_ai_usage_caps.sql'`))[0].n;
+    check('124: registered in the migrations ledger exactly once', ledger124 === 1, String(ledger124));
+
+    const verify124 = fs.readFileSync(require('path').join(__dirname, '..', '..', 'scripts', 'one-off', '2026-12-124-verify.sql'), 'utf8');
+    const vrows = (await db.query(verify124)).rows;
+    check('124: the verify script answers ok on every line', vrows.length === 8 && vrows.every((r) => r.ok === true),
+      JSON.stringify(vrows.filter((r) => r.ok !== true)));
+    await q(`delete from re_ai_usage where organization_id = any($1::uuid[])`, [[orgA, orgB]]);
+  }
+
+  // ── 125 — closing a reservation that has money on it (audit C1-M8) ──────
+  // The status change runs AS service_role, the role the API connects as: the
+  // function is SECURITY INVOKER, so a test run as the superuser would not notice
+  // a missing grant on re_reservations, re_units or the closure table.
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const FILE125 = '125_reservation_closures.sql';
+    const sql125 = fs.readFileSync(path.join(M, FILE125), 'utf8');
+    const applied125 = await (async () => { try { await db.exec(sql125); await db.exec(sql125); return null; } catch (e) { return e; } })();
+    check('125: applies, and applies again', !applied125, applied125 && applied125.message);
+
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const errOf = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+    const codeOf = async (sql, params) => { const e = await errOf(() => q(sql, params)); return e ? (e.code || e.message) : null; };
+
+    const orgA = crypto.randomUUID();
+    const orgB = crypto.randomUUID();
+    const director = (await q(`insert into users (email, full_name) values ($1,'Director') returning id`, [`d-${crypto.randomUUID()}@example.com`]))[0].id;
+    const project = async (org) => (await q(`insert into re_projects (organization_id, name) values ($1,'Closure Estate') returning id`, [org]))[0].id;
+    const projA = await project(orgA);
+    const projB = await project(orgB);
+    // A reservation with an active plan of two ₦1m installments; optionally a payment on the first.
+    const mk = async (org, proj, no, { type = 'off_plan', status = 'confirmed', pay = 0, customer = null } = {}) => {
+      const unit = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,$3,2000000,'reserved') returning id`, [org, proj, no]))[0].id;
+      const cust = customer || (await q(`insert into re_customers (organization_id, full_name) values ($1,'Buyer') returning id`, [org]))[0].id;
+      const res = (await q(`insert into re_reservations (organization_id, unit_id, customer_id, property_type, status) values ($1,$2,$3,$4,$5) returning id`, [org, unit, cust, type, status]))[0].id;
+      const plan = (await q(`insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date) values ($1,$2,2000000,2,'2026-01-01') returning id`, [org, res]))[0].id;
+      const s1 = (await q(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due) values ($1,$2,1,'2026-01-01',1000000) returning id`, [org, plan]))[0].id;
+      const s2 = (await q(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due) values ($1,$2,2,'2026-02-01',1000000) returning id`, [org, plan]))[0].id;
+      let payment = null;
+      if (pay > 0) payment = (await q(`insert into re_payments (organization_id, schedule_id, amount, method) values ($1,$2,$3,'bank_transfer') returning id`, [org, s1, pay]))[0].id;
+      return { org, unit, cust, res, plan, s1, s2, payment };
+    };
+    const money = async (r) => (await asService(() => q(`select * from re_reservation_money($1,$2)`, [r.org, r.res])))[0];
+    const change = (r, to, may, outcome = null, reason = null) => asService(() => q(
+      `select re_change_reservation_status($1,$2,$3,$4,$5,$6,$7) as out`, [r.org, r.res, to, may, outcome, reason, director]));
+    const unitStatus = async (r) => (await q(`select status from re_units where id = $1`, [r.unit]))[0].status;
+    const resStatus = async (r) => (await q(`select status from re_reservations where id = $1`, [r.res]))[0].status;
+    const closuresOf = async (r) => q(`select * from re_reservation_closures where reservation_id = $1 order by closed_at, id`, [r.res]);
+    const REASON = 'Buyer withdrew after relocating abroad';
+
+    // ── What counts as money recorded ──
+    const empty = await mk(orgA, projA, 'C-0');
+    const m0 = await money(empty);
+    check('125: no payment — nothing recorded, the whole plan outstanding',
+      Number(m0.money_recorded) === 0 && Number(m0.escrow_held) === 0 && Number(m0.balance_outstanding) === 2000000, JSON.stringify(m0));
+    const paid = await mk(orgA, projA, 'C-1', { pay: 250000.5 });
+    const m1 = await money(paid);
+    check('125: a live payment is money recorded, to the kobo, and reduces the balance',
+      Number(m1.money_recorded) === 250000.5 && Number(m1.balance_outstanding) === 1749999.5, JSON.stringify(m1));
+    const voided = await mk(orgA, projA, 'C-2', { pay: 400000 });
+    await q(`update re_payments set voided_at = now(), void_reason = 'entered twice' where id = $1`, [voided.payment]);
+    check('125: a voided payment is not money recorded', Number((await money(voided)).money_recorded) === 0);
+    const softDel = await mk(orgA, projA, 'C-3', { pay: 400000 });
+    await q(`update re_payments set deleted_at = now() where id = $1`, [softDel.payment]);
+    check('125: a soft-deleted payment is not money recorded', Number((await money(softDel)).money_recorded) === 0);
+
+    // Credit moved within the reservation is counted once; credit moved in from the buyer's other reservation counts here.
+    const over = await mk(orgA, projA, 'C-4', { pay: 1300000 });
+    await q(`update re_payments set overpayment = 300000 where id = $1`, [over.payment]);
+    await q(`insert into re_payments (organization_id, schedule_id, amount, method, reallocated_from_payment_id) values ($1,$2,300000,'bank_transfer',$3)`, [orgA, over.s2, over.payment]);
+    const m4 = await money(over);
+    check('125: credit moved onto another installment of the same reservation is not counted twice',
+      Number(m4.money_recorded) === 1300000 && Number(m4.balance_outstanding) === 700000, JSON.stringify(m4));
+    const sibling = await mk(orgA, projA, 'C-5', { customer: over.cust });
+    const src = await mk(orgA, projA, 'C-6', { pay: 1200000, customer: over.cust });
+    await q(`update re_payments set overpayment = 200000 where id = $1`, [src.payment]);
+    await q(`insert into re_payments (organization_id, schedule_id, amount, method, reallocated_from_payment_id) values ($1,$2,200000,'bank_transfer',$3)`, [orgA, sibling.s1, src.payment]);
+    check('125: credit moved in from the same buyer\'s other reservation is money recorded here',
+      Number((await money(sibling)).money_recorded) === 200000);
+    const superseded = await mk(orgA, projA, 'C-7', { pay: 500000 });
+    await q(`update re_installment_plans set status = 'superseded' where id = $1`, [superseded.plan]);
+    const m7 = await money(superseded);
+    check('125: a payment on a superseded plan is still money recorded (the money arrived); no active plan, no balance',
+      Number(m7.money_recorded) === 500000 && Number(m7.balance_outstanding) === 0, JSON.stringify(m7));
+    const escrowOnly = await mk(orgA, projA, 'C-8');
+    await q(`insert into re_escrow_holdings (organization_id, reservation_id, custodian_name, amount_held, received_on) values ($1,$2,'A. Lawyer',750000,'2026-03-01')`, [orgA, escrowOnly.res]);
+    const m8 = await money(escrowOnly);
+    check('125: escrow held is reported on its own, not added to money recorded',
+      Number(m8.money_recorded) === 0 && Number(m8.escrow_held) === 750000, JSON.stringify(m8));
+    check('125: another workspace\'s id finds no money on this reservation',
+      Number((await asService(() => q(`select * from re_reservation_money($1,$2)`, [orgB, paid.res])))[0].money_recorded) === 0);
+
+    // ── The rule ──
+    const noMoney = await mk(orgA, projA, 'C-9');
+    const outNo = (await change(noMoney, 'cancelled', false))[0].out;
+    check('125: without money, a seller who may not close with money can still cancel; the unit is freed; nothing recorded',
+      outNo.changed === true && (await resStatus(noMoney)) === 'cancelled' && (await unitStatus(noMoney)) === 'available'
+        && (await closuresOf(noMoney)).length === 0 && outNo.closure_id === null, JSON.stringify(outNo));
+
+    for (const to of ['cancelled', 'completed']) {
+      const e = await errOf(() => change(paid, to, false, 'refunded', REASON));
+      check(`125: with money, a Sales Executive cannot move to ${to} (CLOSE_NEEDS_DIRECTOR, kobo in the detail)`,
+        e && /CLOSE_NEEDS_DIRECTOR/.test(e.message) && e.detail === '25000050|0', e && `${e.message} ${e.detail}`);
+    }
+    check('125: a refused close changes nothing — reservation, unit, record',
+      (await resStatus(paid)) === 'confirmed' && (await unitStatus(paid)) === 'reserved' && (await closuresOf(paid)).length === 0);
+    const escrowRefused = await errOf(() => change(escrowOnly, 'cancelled', false, 'refunded', REASON));
+    check('125: escrow alone is enough to need a director', escrowRefused && /CLOSE_NEEDS_DIRECTOR/.test(escrowRefused.message));
+
+    check('125: a director cancelling with money must say what happened to it',
+      /CLOSE_OUTCOME_REQUIRED/.test((await errOf(() => change(paid, 'cancelled', true, null, REASON)))?.message || ''));
+    check('125: an outcome outside the three is refused',
+      /CLOSE_OUTCOME_REQUIRED/.test((await errOf(() => change(paid, 'cancelled', true, 'kept', REASON)))?.message || ''));
+    check('125: a director closing with money must give a reason',
+      /CLOSE_REASON_REQUIRED/.test((await errOf(() => change(paid, 'cancelled', true, 'refunded', null)))?.message || ''));
+    check('125: a reason under 10 characters (after trimming) is refused',
+      /CLOSE_REASON_REQUIRED/.test((await errOf(() => change(paid, 'cancelled', true, 'refunded', '   too short   ')))?.message || ''));
+    check('125: completing with money needs a reason too',
+      /CLOSE_REASON_REQUIRED/.test((await errOf(() => change(paid, 'completed', true, null, '')))?.message || ''));
+
+    const outCancel = (await change(paid, 'cancelled', true, 'refunded', `  ${REASON}  `))[0].out;
+    const [closure] = await closuresOf(paid);
+    check('125: a director cancels with an outcome and a reason — reservation cancelled, unit available',
+      outCancel.changed === true && (await resStatus(paid)) === 'cancelled' && (await unitStatus(paid)) === 'available');
+    check('125: the closure record holds the move, outcome, trimmed reason, figures and who',
+      closure && closure.from_status === 'confirmed' && closure.to_status === 'cancelled' && closure.outcome === 'refunded'
+        && closure.reason === REASON && Number(closure.money_recorded) === 250000.5 && Number(closure.escrow_held) === 0
+        && Number(closure.balance_outstanding) === 1749999.5 && closure.closed_by === director
+        && closure.organization_id === orgA && outCancel.closure_id === closure.id, JSON.stringify(closure));
+
+    // Repeating the move changes nothing, and above all does not touch the unit (it may be someone else's by now).
+    await q(`update re_units set status = 'reserved' where id = $1`, [paid.unit]);
+    const outAgain = (await change(paid, 'cancelled', false))[0].out;
+    check('125: moving to the status it already has is a no-op — no unit change, no record, even for a Sales Executive',
+      outAgain.changed === false && (await unitStatus(paid)) === 'reserved' && (await closuresOf(paid)).length === 1);
+    await q(`update re_units set status = 'available' where id = $1`, [paid.unit]);
+
+    const reopenRefused = await errOf(() => change(paid, 'reserved', false));
+    check('125: with money, re-opening a cancelled reservation needs a director', reopenRefused && /CLOSE_NEEDS_DIRECTOR/.test(reopenRefused.message));
+    const outReopen = (await change(paid, 'reserved', true))[0].out;
+    check('125: a director re-opens it — the unit is reserved again; a re-open writes no closure',
+      outReopen.changed === true && (await resStatus(paid)) === 'reserved' && (await unitStatus(paid)) === 'reserved'
+        && (await closuresOf(paid)).length === 1);
+
+    const outComplete = (await change(paid, 'completed', true, 'refunded', 'Keys handed over; balance settled off-book'))[0].out;
+    const completedRows = await closuresOf(paid);
+    check('125: completing with money records the reason and NO outcome (an outcome sent anyway is dropped); unit sold',
+      outComplete.changed === true && (await unitStatus(paid)) === 'sold' && completedRows.length === 2
+        && completedRows[1].to_status === 'completed' && completedRows[1].outcome === null && completedRows[1].from_status === 'reserved',
+      JSON.stringify(completedRows[1]));
+
+    const rental = await mk(orgA, projA, 'C-10', { type: 'rental', pay: 150000 });
+    await change(rental, 'completed', true, null, 'Tenancy ended at the end of the lease term');
+    check('125: a rental that ends returns its unit to available, not sold', (await unitStatus(rental)) === 'available');
+
+    const confirmOnly = await mk(orgA, projA, 'C-11', { status: 'reserved', pay: 100000 });
+    const outConfirm = (await change(confirmOnly, 'confirmed', false))[0].out;
+    check('125: reserved -> confirmed with money is any seller\'s (not a close)',
+      outConfirm.changed === true && (await resStatus(confirmOnly)) === 'confirmed' && (await closuresOf(confirmOnly)).length === 0);
+
+    // Re-opening onto a unit somebody else now holds is the double-allocation index's 23505, as before.
+    const first = await mk(orgA, projA, 'C-12');
+    await change(first, 'cancelled', false);
+    await q(`insert into re_reservations (organization_id, unit_id, customer_id, status) values ($1,$2,$3,'reserved')`, [orgA, first.unit, first.cust]);
+    const dbl = await errOf(() => change(first, 'reserved', false));
+    check('125: re-opening onto a unit another live reservation holds is refused by the index (23505)', dbl && dbl.code === '23505', dbl && dbl.message);
+    check('125: ...and nothing was changed', (await resStatus(first)) === 'cancelled');
+
+    check('125: another workspace cannot change this reservation (RESERVATION_NOT_FOUND)',
+      /RESERVATION_NOT_FOUND/.test((await errOf(() => asService(() => q(`select re_change_reservation_status($1,$2,'cancelled',true,'refunded',$3,null)`, [orgB, rental.res, REASON]))))?.message || ''));
+    const deletedRes = await mk(orgA, projA, 'C-13');
+    await q(`update re_reservations set deleted_at = now() where id = $1`, [deletedRes.res]);
+    check('125: a soft-deleted reservation is not found', /RESERVATION_NOT_FOUND/.test((await errOf(() => change(deletedRes, 'cancelled', true)))?.message || ''));
+    check('125: an unknown status is refused', /STATUS_INVALID/.test((await errOf(() => change(noMoney, 'archived', true)))?.message || ''));
+
+    // ── The table's own rules, whatever writes to it ──
+    const rawIns = (to, outcome, reason, moneyAmt, escrowAmt, from = 'confirmed') => codeOf(
+      `insert into re_reservation_closures (organization_id, reservation_id, from_status, to_status, outcome, reason, money_recorded, escrow_held)
+       values ($1,$2,$3,$4,$5,$6,$7,$8)`, [orgA, noMoney.res, from, to, outcome, reason, moneyAmt, escrowAmt]);
+    check('125: table — a cancellation without an outcome is refused', (await rawIns('cancelled', null, REASON, 1, 0)) === '23514');
+    check('125: table — a completion with an outcome is refused', (await rawIns('completed', 'refunded', REASON, 1, 0)) === '23514');
+    check('125: table — a reason under 10 characters is refused', (await rawIns('cancelled', 'refunded', 'short', 1, 0)) === '23514');
+    check('125: table — a closure with no money is refused', (await rawIns('cancelled', 'refunded', REASON, 0, 0)) === '23514');
+    check('125: table — a move to the same status is refused', (await rawIns('cancelled', 'refunded', REASON, 1, 0, 'cancelled')) === '23514');
+    check('125: table — only cancelled or completed can be a closure', (await rawIns('reserved', null, REASON, 1, 0)) === '23514');
+    check('125: table — escrow alone is enough', (await rawIns('cancelled', 'forfeited', REASON, 0, 5)) === null);
+
+    // ── Privileges ──
+    const priv = (await q(`select has_table_privilege('service_role','public.re_reservation_closures','SELECT') as s,
+      has_table_privilege('service_role','public.re_reservation_closures','INSERT') as i,
+      has_table_privilege('service_role','public.re_reservation_closures','UPDATE') as u,
+      has_table_privilege('service_role','public.re_reservation_closures','DELETE') as d,
+      has_table_privilege('service_role','public.re_reservation_closures','TRUNCATE') as t,
+      has_table_privilege('anon','public.re_reservation_closures','SELECT') as anon_s,
+      has_table_privilege('authenticated','public.re_reservation_closures','SELECT') as auth_s,
+      has_function_privilege('service_role','public.re_change_reservation_status(uuid, uuid, text, boolean, text, text, uuid)','EXECUTE') as fn_svc,
+      has_function_privilege('anon','public.re_change_reservation_status(uuid, uuid, text, boolean, text, text, uuid)','EXECUTE') as fn_anon,
+      has_function_privilege('authenticated','public.re_reservation_money(uuid, uuid)','EXECUTE') as money_auth`))[0];
+    check('125: service_role can select and insert closures, and nothing else', priv.s && priv.i && !priv.u && !priv.d && !priv.t, JSON.stringify(priv));
+    check('125: the browser keys reach neither the table nor the functions; service_role executes',
+      !priv.anon_s && !priv.auth_s && priv.fn_svc && !priv.fn_anon && !priv.money_auth, JSON.stringify(priv));
+    check('125: service_role cannot rewrite a closure (immutable)',
+      ((await errOf(() => asService(() => q(`update re_reservation_closures set reason = 'rewritten afterwards' where id = $1`, [closure.id])))) || {}).code === '42501');
+    check('125: row level security is on with no policy',
+      (await q(`select relrowsecurity as r from pg_class where oid = 'public.re_reservation_closures'::regclass`))[0].r === true
+      && (await q(`select count(*)::int as n from pg_policies where tablename = 're_reservation_closures'`))[0].n === 0);
+
+    // ── Removal: with the reservation, and by the wipe ──
+    await q(`delete from re_reservations where id = $1`, [rental.res]);
+    check('125: deleting the reservation deletes its closures (cascade)', (await closuresOf(rental)).length === 0);
+    await q(`select admin_wipe_organization($1::uuid)`, [orgA]);
+    check('125: the workspace wipe leaves no closure behind',
+      (await q(`select count(*)::int as n from re_reservation_closures where organization_id = $1`, [orgA]))[0].n === 0);
+
+    const verify125 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-125-verify.sql'), 'utf8'));
+    check('125: the read-only verification query reports every check true',
+      verify125.length === 12 && verify125.every((r) => r.ok === true), verify125.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('125: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE125]))[0].n === 1);
+    await q(`delete from users where id = $1`, [director]);
+  }
+  // ── 126 — the date a manual payment was received (audit C1-M9) ──────────
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const FILE126 = '126_payment_received_on.sql';
+    const sql126 = fs.readFileSync(path.join(M, FILE126), 'utf8');
+    const applied126 = await (async () => { try { await db.exec(sql126); await db.exec(sql126); return null; } catch (e) { return e; } })();
+    check('126: applies, and applies again', !applied126, applied126 && applied126.message);
+
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const errOf = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+    const org = crypto.randomUUID();
+    const proj = (await q(`insert into re_projects (organization_id, name) values ($1,'Received Estate') returning id`, [org]))[0].id;
+    const unit = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,'R-1',9000000,'reserved') returning id`, [org, proj]))[0].id;
+    const cust = (await q(`insert into re_customers (organization_id, full_name) values ($1,'Buyer') returning id`, [org]))[0].id;
+    const res = (await q(`insert into re_reservations (organization_id, unit_id, customer_id, status) values ($1,$2,$3,'confirmed') returning id`, [org, unit, cust]))[0].id;
+    const plan = (await q(`insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date) values ($1,$2,9000000,3,'2026-01-01') returning id`, [org, res]))[0].id;
+    const sched = [];
+    for (let i = 1; i <= 3; i++) {
+      sched.push((await q(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due) values ($1,$2,$3,'2026-0${i}-01',3000000) returning id`, [org, plan, i]))[0].id);
+    }
+    const today = (await q(`select (now() at time zone 'Africa/Lagos')::date::text as d`))[0].d;
+    const daysAgo = async (n) => (await q(`select ((now() at time zone 'Africa/Lagos')::date - $1::int)::text as d`, [n]))[0].d;
+    const record = (amount, receivedOn, reason, may, s = sched[0]) => asService(() => q(
+      `select * from re_record_manual_payment($1,$2,$3,'bank_transfer',null,null,null,null,null,null,$4::date,$5,$6)`,
+      [org, s, amount, receivedOn, reason, may]));
+    const lagosDate = async (id, col) => (await q(`select (${col} at time zone 'Africa/Lagos')::date::text as d from re_payments where id = $1`, [id]))[0].d;
+    const lagosTime = async (id) => (await q(`select to_char(paid_at at time zone 'Africa/Lagos', 'HH24:MI') as t from re_payments where id = $1`, [id]))[0].t;
+
+    const p0 = (await record(1000, null, null, false))[0];
+    check('126: no date given — received today (Lagos), paid_at is now, recorded now',
+      p0.received_on && (await lagosDate(p0.id, 'paid_at')) === today && (await lagosDate(p0.id, 'created_at')) === today
+        && Math.abs(Date.parse(p0.paid_at) - Date.parse(p0.created_at)) < 5000 && p0.received_reason === null,
+      JSON.stringify({ received_on: p0.received_on, paid_at: p0.paid_at }));
+    const five = await daysAgo(5);
+    const p5 = (await record(2000, five, null, false))[0];
+    check('126: received five days ago — paid_at is that day at 12:00 Lagos; created_at is today',
+      (await lagosDate(p5.id, 'paid_at')) === five && (await lagosTime(p5.id)) === '12:00' && (await lagosDate(p5.id, 'created_at')) === today
+        && (await q(`select received_on::text as d from re_payments where id = $1`, [p5.id]))[0].d === five);
+    const thirty = await daysAgo(30);
+    const p30 = (await record(3000, thirty, null, false))[0];
+    check('126: exactly 30 days back is anyone\'s, with no reason', Boolean(p30.id));
+
+    const tomorrowDate = await daysAgo(-1);
+    const future = await errOf(() => record(1000, tomorrowDate, null, true));
+    check('126: tomorrow is refused, even for a director (RECEIVED_IN_FUTURE, today in the detail)',
+      future && /RECEIVED_IN_FUTURE/.test(future.message) && future.detail === today, future && `${future.message} ${future.detail}`);
+    const old = await daysAgo(31);
+    const tooOld = await errOf(() => record(1000, old, 'Found on the old statement', false));
+    check('126: 31 days back without payments.backdate is refused (RECEIVED_TOO_OLD, the earliest allowed date in the detail)',
+      tooOld && /RECEIVED_TOO_OLD/.test(tooOld.message) && tooOld.detail === thirty, tooOld && `${tooOld.message} ${tooOld.detail}`);
+    for (const [label, reason] of [['no reason', null], ['a blank reason', '     '], ['a 9-character reason', '123456789'], ['a 501-character reason', 'x'.repeat(501)]]) {
+      const e = await errOf(() => record(1000, old, reason, true));
+      check(`126: 31 days back by a director with ${label} is refused (RECEIVED_REASON_REQUIRED)`, e && /RECEIVED_REASON_REQUIRED/.test(e.message), e && e.message);
+    }
+    const pOld = (await record(4000, old, '  Found on the March bank statement  ', true))[0];
+    check('126: 31 days back by a director with a reason is recorded, the reason trimmed, paid_at on that day',
+      pOld.received_reason === 'Found on the March bank statement' && (await lagosDate(pOld.id, 'paid_at')) === old);
+    const year = await daysAgo(400);
+    check('126: a year back is the same rule (director + reason)',
+      Boolean((await record(5000, year, 'Legacy transfer from the old ledger', true))[0].id));
+    check('126: nothing refused was written', (await q(`select count(*)::int as n from re_payments where schedule_id = $1`, [sched[0]]))[0].n === 5);
+
+    const over = await errOf(() => record(99999999, five, null, false, sched[1]));
+    check('126: the balance check still holds (BALANCE_EXCEEDED, kobo in the detail)', over && /BALANCE_EXCEEDED/.test(over.message) && /^\d+$/.test(over.detail || ''), over && over.message);
+    check('126: the new overload takes the per-reservation lock',
+      (await q(`select prosrc like '%pg_advisory_xact_lock(hashtext(''payment:''%' as ok from pg_proc where oid = to_regprocedure('public.re_record_manual_payment(uuid, uuid, numeric, text, text, text, numeric, numeric, boolean, text, date, text, boolean)')`))[0].ok === true);
+
+    // The 094 signature still works for the code deployed before 126: today's date, no received_on.
+    const legacy = (await asService(() => q(`select * from re_record_manual_payment($1,$2,1000,'bank_transfer',null,null,null,null,null,null)`, [org, sched[2]])))[0];
+    check('126: the 094 signature still records (today, received_on empty) — code deployed before 126 keeps working',
+      legacy.received_on === null && (await lagosDate(legacy.id, 'paid_at')) === today);
+
+    // The table's own rules, whatever writes the row.
+    const raw = (paidAt, receivedOn, reason) => errOf(() => q(
+      `insert into re_payments (organization_id, schedule_id, amount, method, paid_at, received_on, received_reason) values ($1,$2,1,'bank_transfer',$3,$4::date,$5)`,
+      [org, sched[2], paidAt, receivedOn, reason]));
+    const tomorrow = tomorrowDate;
+    const six = await daysAgo(6);
+    check('126: table — a received date after the day it was recorded is refused', ((await raw(`${tomorrow}T12:00:00+01:00`, tomorrow, null)) || {}).code === '23514');
+    check('126: table — more than 30 days before recording needs a reason', ((await raw(`${old}T12:00:00+01:00`, old, null)) || {}).code === '23514');
+    check('126: table — paid_at must fall on the received date (Lagos)', ((await raw(`${five}T23:30:00+00:00`, five, null)) || {}).code === '23514');
+    check('126: table — 23:30 UTC the day before IS the received date in Lagos (00:30), and is accepted',
+      (await raw(`${six}T23:30:00+00:00`, five, null)) === null);
+    check('126: table — a Paystack or imported payment (no received_on) is unaffected', (await raw(new Date().toISOString(), null, null)) === null);
+    check('126: table — a reason over 500 characters is refused', ((await raw(`${old}T12:00:00+01:00`, old, 'y'.repeat(501))) || {}).code === '23514');
+
+    const fnPriv = (await q(`select
+      has_function_privilege('service_role', 'public.re_record_manual_payment(uuid, uuid, numeric, text, text, text, numeric, numeric, boolean, text, date, text, boolean)', 'EXECUTE') as svc,
+      has_function_privilege('anon', 'public.re_record_manual_payment(uuid, uuid, numeric, text, text, text, numeric, numeric, boolean, text, date, text, boolean)', 'EXECUTE') as anon,
+      has_function_privilege('authenticated', 'public.re_record_manual_payment(uuid, uuid, numeric, text, text, text, numeric, numeric, boolean, text, date, text, boolean)', 'EXECUTE') as auth`))[0];
+    check('126: only service_role can execute the new overload', fnPriv.svc && !fnPriv.anon && !fnPriv.auth, JSON.stringify(fnPriv));
+
+    const verify126 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-126-verify.sql'), 'utf8'));
+    check('126: the read-only verification query reports every check true',
+      verify126.length === 10 && verify126.every((r) => r.ok === true), verify126.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('126: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE126]))[0].n === 1);
+    await q(`select admin_wipe_organization($1::uuid)`, [org]);
+  }
+
+  // ── 127 — Paystack refunds and disputes (audit C3-M2) ──────────────────
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const FILE127 = '127_paystack_refunds_disputes.sql';
+    const sql127 = fs.readFileSync(path.join(M, FILE127), 'utf8');
+    const applied127 = await (async () => { try { await db.exec(sql127); await db.exec(sql127); return null; } catch (e) { return e; } })();
+    check('127: applies, and applies again', !applied127, applied127 && applied127.message);
+
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const errOf = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+    const org = crypto.randomUUID();
+    const orgB = crypto.randomUUID();
+    const mk = async (o, no, amount) => {
+      const proj = (await q(`insert into re_projects (organization_id, name) values ($1,'Refund Estate') returning id`, [o]))[0].id;
+      const unit = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,$3,9000000,'reserved') returning id`, [o, proj, no]))[0].id;
+      const cust = (await q(`insert into re_customers (organization_id, full_name) values ($1,'Buyer') returning id`, [o]))[0].id;
+      const res = (await q(`insert into re_reservations (organization_id, unit_id, customer_id, status) values ($1,$2,$3,'confirmed') returning id`, [o, unit, cust]))[0].id;
+      const plan = (await q(`insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date) values ($1,$2,$3,1,'2026-01-01') returning id`, [o, res, amount]))[0].id;
+      const sched = (await q(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due, status) values ($1,$2,1,'2026-01-01',$3,'paid') returning id`, [o, plan, amount]))[0].id;
+      const ref = `REINST-${sched}-1700000000000`;
+      const payment = (await q(`insert into re_payments (organization_id, schedule_id, amount, method, paystack_reference) values ($1,$2,$3,'paystack',$4) returning id`, [o, sched, amount, ref]))[0].id;
+      return { org: o, res, sched, ref, payment };
+    };
+    const rec = (r, type, key, amount, { currency = 'NGN', status = null, resolution = null, payment = r.payment, dueAt = null, o = r.org, res = r.res, ref = r.ref } = {}) =>
+      asService(() => q(`select re_record_provider_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) as out`,
+        [o, res, payment, type, key, ref, amount, currency, status, resolution, dueAt])).then((rows) => rows[0].out);
+    const pay = async (r) => (await q(`select amount::text, provider_status, provider_status_at, voided_at from re_payments where id = $1`, [r.payment]))[0];
+    const events = async (r) => q(`select * from re_payment_provider_events where reservation_id = $1 order by received_at, id`, [r.res]);
+
+    // ── Refunds ──
+    const a = await mk(org, 'P-1', 1000000);
+    const r1 = await rec(a, 'refund.processed', 'refund:R-1', 400000.25);
+    const pa1 = await pay(a);
+    check('127: a part refund is recorded and flags the payment partially_refunded',
+      r1.inserted === true && r1.provider_status === 'partially_refunded' && pa1.provider_status === 'partially_refunded' && pa1.provider_status_at !== null,
+      JSON.stringify(r1));
+    check('127: the payment is NOT voided and its amount is unchanged; the installment still reads paid',
+      pa1.voided_at === null && Number(pa1.amount) === 1000000
+        && (await q(`select status from re_installment_schedule where id = $1`, [a.sched]))[0].status === 'paid');
+    const r1again = await rec(a, 'refund.processed', 'refund:R-1', 400000.25);
+    check('127: the same event delivered again is a no-op that says so (one row)',
+      r1again.inserted === false && r1again.event_id === r1.event_id && (await events(a)).length === 1, JSON.stringify(r1again));
+    const r2 = await rec(a, 'refund.processed', 'refund:R-2', 599999.75);
+    check('127: refunds summing to the payment, to the kobo, read refunded',
+      r2.inserted === true && r2.provider_status === 'refunded' && r2.previous_status === 'partially_refunded' && (await pay(a)).provider_status === 'refunded',
+      JSON.stringify(r2));
+
+    const b = await mk(org, 'P-2', 500000);
+    check('127: one kobo short of the payment is still a part refund',
+      (await rec(b, 'refund.processed', 'refund:B-1', 499999.99)).provider_status === 'partially_refunded');
+    const c = await mk(org, 'P-3', 500000);
+    check('127: a refund in another currency cannot be compared, so it reads as a part refund at least',
+      (await rec(c, 'refund.processed', 'refund:C-1', 9000000, { currency: 'USD' })).provider_status === 'partially_refunded');
+    const c2 = await mk(org, 'P-3b', 500000);
+    check('127: a refund with no amount reads as a part refund at least',
+      (await rec(c2, 'refund.processed', 'refund:C2-1', null)).provider_status === 'partially_refunded');
+
+    // ── Disputes ──
+    const d = await mk(org, 'P-4', 750000);
+    const due = '2027-01-05T10:00:00.000Z';
+    const d1 = await rec(d, 'charge.dispute.create', 'dispute:9:charge.dispute.create:awaiting-merchant-feedback:', 750000, { status: 'awaiting-merchant-feedback', dueAt: due });
+    check('127: a dispute opened flags the payment disputed, and keeps the due time', d1.provider_status === 'disputed'
+      && (await events(d))[0].due_at !== null && (await pay(d)).voided_at === null, JSON.stringify(d1));
+    const d2 = await rec(d, 'charge.dispute.remind', 'dispute:9:charge.dispute.remind:awaiting-merchant-feedback:', 750000, { status: 'awaiting-merchant-feedback' });
+    check('127: a reminder keeps it disputed', d2.inserted === true && d2.provider_status === 'disputed');
+    const d3 = await rec(d, 'charge.dispute.resolve', 'dispute:9:charge.dispute.resolve:resolved:merchant-accepted', 750000, { status: 'resolved', resolution: 'merchant-accepted' });
+    check('127: resolved merchant-accepted is a lost dispute (the money goes back), and still not voided',
+      d3.provider_status === 'dispute_lost' && (await pay(d)).provider_status === 'dispute_lost' && (await pay(d)).voided_at === null, JSON.stringify(d3));
+    const w = await mk(org, 'P-5', 750000);
+    await rec(w, 'charge.dispute.create', 'dispute:10:create', 750000);
+    check('127: resolved declined is a won dispute',
+      (await rec(w, 'charge.dispute.resolve', 'dispute:10:resolve', 750000, { resolution: 'declined' })).provider_status === 'dispute_won');
+    const o = await mk(org, 'P-6', 750000);
+    check('127: resolved some other way reads dispute_resolved',
+      (await rec(o, 'charge.dispute.resolve', 'dispute:11:resolve', 750000, { resolution: 'merchant-partially-accepted' })).provider_status === 'dispute_resolved');
+    const both = await mk(org, 'P-7', 1000000);
+    await rec(both, 'refund.processed', 'refund:BOTH-1', 1000000);
+    check('127: an open dispute outranks a full refund', (await rec(both, 'charge.dispute.create', 'dispute:12:create', 1000000)).provider_status === 'disputed');
+
+    // ── A charge that was never recorded as a payment ──
+    const none = await mk(org, 'P-8', 300000);
+    const n1 = await rec(none, 'refund.processed', 'refund:NONE-1', 300000, { payment: null, ref: 'REINST-00000000-0000-0000-0000-000000000000-1' });
+    const nEv = (await events(none)).find((e) => e.event_key === 'refund:NONE-1');
+    check('127: an event for a charge with no recorded payment is still recorded, with no payment and no flag',
+      n1.inserted === true && n1.payment_id === null && n1.provider_status === null && nEv && nEv.payment_id === null, JSON.stringify(n1));
+
+    // ── Refusals ──
+    const other = await mk(orgB, 'P-9', 100000);
+    check('127: a payment of another workspace is refused (P0002)',
+      ((await errOf(() => rec(a, 'refund.processed', 'refund:X-1', 1, { payment: other.payment }))) || {}).code === 'P0002');
+    check('127: a payment whose reference is not the event\'s is refused (P0002)',
+      ((await errOf(() => rec(a, 'refund.processed', 'refund:X-2', 1, { ref: b.ref }))) || {}).code === 'P0002');
+    check('127: a reservation of another workspace is refused (P0002)',
+      ((await errOf(() => rec(a, 'refund.processed', 'refund:X-3', 1, { res: other.res, payment: null }))) || {}).code === 'P0002');
+    const badType = await errOf(() => rec(a, 'charge.success', 'x', 1));
+    check('127: an event type the table does not hold is refused', badType && /PROVIDER_EVENT_INVALID/.test(badType.message));
+    check('127: an empty event key is refused', /PROVIDER_EVENT_INVALID/.test(((await errOf(() => rec(a, 'refund.processed', '  ', 1))) || {}).message || ''));
+    check('127: the same event key in ANOTHER workspace is its own event',
+      (await rec(other, 'refund.processed', 'refund:R-1', 1)).inserted === true);
+
+    // ── Privileges ──
+    const priv = (await q(`select has_table_privilege('service_role','public.re_payment_provider_events','SELECT') as s,
+      has_table_privilege('service_role','public.re_payment_provider_events','INSERT') as i,
+      has_table_privilege('service_role','public.re_payment_provider_events','UPDATE') as u,
+      has_table_privilege('service_role','public.re_payment_provider_events','DELETE') as d,
+      has_table_privilege('service_role','public.re_payment_provider_events','TRUNCATE') as t,
+      has_table_privilege('anon','public.re_payment_provider_events','SELECT') as anon_s,
+      has_table_privilege('authenticated','public.re_payment_provider_events','SELECT') as auth_s,
+      has_function_privilege('service_role','public.re_record_provider_event(uuid, uuid, uuid, text, text, text, numeric, text, text, text, timestamptz)','EXECUTE') as fx,
+      has_function_privilege('anon','public.re_record_provider_event(uuid, uuid, uuid, text, text, text, numeric, text, text, text, timestamptz)','EXECUTE') as fx_anon,
+      has_function_privilege('authenticated','public.re_record_provider_event(uuid, uuid, uuid, text, text, text, numeric, text, text, text, timestamptz)','EXECUTE') as fx_auth`))[0];
+    check('127: service_role may select and insert events and nothing else; the browser roles hold nothing; only service_role runs the function',
+      priv.s && priv.i && !priv.u && !priv.d && !priv.t && !priv.anon_s && !priv.auth_s && priv.fx && !priv.fx_anon && !priv.fx_auth, JSON.stringify(priv));
+    const firstEv = (await events(a))[0];
+    check('127: an event cannot be rewritten by the API role (42501)',
+      ((await errOf(() => asService(() => q(`update re_payment_provider_events set amount = 0 where id = $1`, [firstEv.id])))) || {}).code === '42501');
+    check('127: row level security is on with no policies',
+      (await q(`select relrowsecurity as r from pg_class where oid = 'public.re_payment_provider_events'::regclass`))[0].r === true
+      && (await q(`select count(*)::int as n from pg_policies where tablename = 're_payment_provider_events'`))[0].n === 0);
+    check('127: provider_status refuses a value outside the six',
+      ((await errOf(() => q(`update re_payments set provider_status = 'chargeback' where id = $1`, [a.payment]))) || {}).code === '23514');
+    check('127: no event row carries customer data (no name, email, card columns)',
+      (await colsOf('re_payment_provider_events')).every((col) => !/email|name|phone|card|bin|last4|customer/.test(col)));
+
+    // Deleting a payment (only the wipe and erasure ever do) keeps the event and clears payment_id.
+    await q(`delete from re_payments where id = $1`, [c.payment]);
+    check('127: deleting a payment keeps its event and clears payment_id',
+      (await events(c)).length === 1 && (await events(c))[0].payment_id === null);
+
+    const verify127 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-127-verify.sql'), 'utf8'));
+    check('127: the read-only verification query reports every check true',
+      verify127.length === 11 && verify127.every((r) => r.ok === true), verify127.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('127: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE127]))[0].n === 1);
+
+    await q(`select admin_wipe_organization($1::uuid)`, [org]);
+    await q(`select admin_wipe_organization($1::uuid)`, [orgB]);
+    check('127: the workspace wipe leaves no event behind (through the reservation cascade)',
+      (await q(`select count(*)::int as n from re_payment_provider_events where organization_id = any($1::uuid[])`, [[org, orgB]]))[0].n === 0);
+  }
+
+  // ── 128 — an overpayment counts once ────────────────────────────────────
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const FILE128 = '128_overpayment_counts_once.sql';
+    const sql128 = fs.readFileSync(path.join(M, FILE128), 'utf8');
+    const applied128 = await (async () => { try { await db.exec(sql128); await db.exec(sql128); return null; } catch (e) { return e; } })();
+    check('128: applies, and applies again', !applied128, applied128 && applied128.message);
+
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const org = crypto.randomUUID();
+    const proj = (await q(`insert into re_projects (organization_id, name) values ($1,'Overpay Estate') returning id`, [org]))[0].id;
+    let unitNo = 0;
+    // One installment of ₦500,000 on its own reservation, plus a second so the plan has balance left.
+    const installment = async () => {
+      unitNo += 1;
+      const unit = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,$3,5000000,'reserved') returning id`, [org, proj, 'O-' + unitNo]))[0].id;
+      const cust = (await q(`insert into re_customers (organization_id, full_name) values ($1,'Buyer') returning id`, [org]))[0].id;
+      const res = (await q(`insert into re_reservations (organization_id, unit_id, customer_id, status) values ($1,$2,$3,'confirmed') returning id`, [org, unit, cust]))[0].id;
+      const plan = (await q(`insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date) values ($1,$2,5000000,2,'2026-01-01') returning id`, [org, res]))[0].id;
+      const s1 = (await q(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due) values ($1,$2,1,'2026-01-01',500000) returning id`, [org, plan]))[0].id;
+      await q(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due) values ($1,$2,2,'2026-02-01',4500000)`, [org, plan]);
+      return s1;
+    };
+    const today = (await q(`select (now() at time zone 'Africa/Lagos')::date::text as d`))[0].d;
+    const manual10 = (s, amount) => asService(() => q(`select overpayment::text as o from re_record_manual_payment($1,$2,$3,'bank_transfer',null,null,null,null,null,null)`, [org, s, amount])).then((r) => Number(r[0].o));
+    const manual13 = (s, amount) => asService(() => q(`select overpayment::text as o from re_record_manual_payment($1,$2,$3,'bank_transfer',null,null,null,null,null,null,$4::date,null,false)`, [org, s, amount, today])).then((r) => Number(r[0].o));
+    let refNo = 0;
+    const card = (s, amount) => asService(() => q(`select re_record_paystack_payment($1,$2,$3,$4,now(),null,null,null,'NGN',null) as out`, [org, s, amount, 'REINST-overpay-' + (refNo += 1)])).then((r) => Number(r[0].out.overpayment));
+
+    for (const [label, pay] of [['manual, 094 signature', manual10], ['manual, 126 overload', manual13], ['Paystack, 104', card]]) {
+      const s = await installment();
+      const first = await pay(s, 600000);
+      const second = await pay(s, 100000);
+      const third = await pay(s, 50000.5);
+      check(`128: ${label} — ₦600,000 on ₦500,000 is ₦100,000 over; a further ₦100,000 is ₦100,000 over, not ₦200,000; ₦50,000.50 more is ₦50,000.50`,
+        first === 100000 && second === 100000 && third === 50000.5, JSON.stringify([first, second, third]));
+      const sum = (await q(`select sum(overpayment)::text as o, sum(amount)::text as a from re_payments where schedule_id = $1`, [s]))[0];
+      check(`128: ${label} — the overpayments add up to exactly what was paid above the amount due`,
+        Number(sum.o) === Number(sum.a) - 500000, JSON.stringify(sum));
+      const t = await installment();
+      const a = await pay(t, 300000);
+      const b = await pay(t, 300000);
+      check(`128: ${label} — while the installment is being covered the figure is as before (₦300,000 then ₦300,000: none, then ₦100,000)`,
+        a === 0 && b === 100000, JSON.stringify([a, b]));
+    }
+
+    // The read-only check finds a row written the old way, and only that one.
+    const s = await installment();
+    await manual10(s, 600000);
+    const bad = (await q(`insert into re_payments (organization_id, schedule_id, amount, method, overpayment, created_at) values ($1,$2,100000,'bank_transfer',200000, now() + interval '1 second') returning id`, [org, s]))[0].id;
+    const found = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-128-overpayment-check.sql'), 'utf8'));
+    const ours = found.filter((r) => r.organization_id === org);
+    check('128: the read-only overpayment check lists the inflated row (₦100,000 too much) and nothing else of this workspace',
+      ours.length === 1 && ours[0].payment_id === bad && Number(ours[0].inflated_by) === 100000 && ours[0].credit_already_moved === false,
+      JSON.stringify(ours));
+
+    // Item 9 (C1-M7): the read-only count of past reallocation rows that earned no
+    // commission. One rep at 2.5%; two reallocation rows, one already with a commission.
+    {
+      const user = (await q(`insert into users (email, full_name) values ($1,'Realloc Rep') returning id`, [`realloc-${org}@example.com`]))[0].id;
+      const rep = (await q(`insert into re_sales_reps (organization_id, user_id, commission_rate) values ($1,$2,2.5) returning id`, [org, user]))[0].id;
+      const s2 = await installment();
+      const plan = (await q(`select plan_id from re_installment_schedule where id = $1`, [s2]))[0].plan_id;
+      const res = (await q(`select reservation_id from re_installment_plans where id = $1`, [plan]))[0].reservation_id;
+      await q(`update re_reservations set sales_rep_id = $2 where id = $1`, [res, rep]);
+      const second = (await q(`select id from re_installment_schedule where plan_id = $1 and installment_number = 2`, [plan]))[0].id;
+      const src = (await q(`insert into re_payments (organization_id, schedule_id, amount, method, overpayment) values ($1,$2,900000,'bank_transfer',400000) returning id`, [org, s2]))[0].id;
+      const src2 = (await q(`insert into re_payments (organization_id, schedule_id, amount, method, overpayment) values ($1,$2,700000,'bank_transfer',200000) returning id`, [org, s2]))[0].id;
+      await q(`insert into re_payments (organization_id, schedule_id, amount, method, overpayment, reallocated_from_payment_id) values ($1,$2,400000,'bank_transfer',0,$3)`, [org, second, src]);
+      const paid = (await q(`insert into re_payments (organization_id, schedule_id, amount, method, overpayment, reallocated_from_payment_id) values ($1,$2,200000,'bank_transfer',0,$3) returning id`, [org, second, src2]))[0].id;
+      await q(`insert into re_commissions (organization_id, sales_rep_id, reservation_id, payment_id, rate, base_amount, amount) values ($1,$2,$3,$4,2.5,200000,5000)`, [org, rep, res, paid]);
+      const rows = (await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-reallocation-commission-check.sql'), 'utf8'))).filter((r) => r.workspace === org);
+      check('item 9: the read-only reallocation-commission check counts the one past reallocation with no commission (₦400,000 base, ₦10,000 at 2.5%) and not the one already paid',
+        rows.length === 1 && Number(rows[0].reallocations_without_commission) === 1 && Number(rows[0].base_naira) === 400000 && Number(rows[0].estimated_commission_naira) === 10000,
+        JSON.stringify(rows));
+    }
+
+    const verify128 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-128-verify.sql'), 'utf8'));
+    check('128: the read-only verification query reports every check true',
+      verify128.length === 6 && verify128.every((r) => r.ok === true), verify128.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('128: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE128]))[0].n === 1);
+    await q(`select admin_wipe_organization($1::uuid)`, [org]);
+  }
+
+  // ── 129 — erasure reaches everything that names the buyer (C1-M6) ───────────
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const FILE129 = '129_erasure_completeness.sql';
+    const sql129 = fs.readFileSync(path.join(M, FILE129), 'utf8');
+    const applied129 = await (async () => { try { await db.exec(sql129); await db.exec(sql129); return null; } catch (e) { return e; } })();
+    check('129: applies, and applies again', !applied129, applied129 && applied129.message);
+
+    const asService = async (fn) => {
+      await db.exec('set role service_role');
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const failure = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+    const org = crypto.randomUUID();
+    const RR = "Removed at the buyer's request.";
+    const proj = (await q(`insert into re_projects (organization_id, name) values ($1,'Erasure Estate') returning id`, [org]))[0].id;
+    let unitNo = 0;
+    const buyer = async (name, email, phone) => {
+      unitNo += 1;
+      const unit = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price, status) values ($1,$2,$3,5000000,'reserved') returning id`, [org, proj, 'E-' + unitNo]))[0].id;
+      const cust = (await q(`insert into re_customers (organization_id, full_name, email, phone) values ($1,$2,$3,$4) returning id`, [org, name, email, phone]))[0].id;
+      const res = (await q(`insert into re_reservations (organization_id, unit_id, customer_id, status) values ($1,$2,$3,'confirmed') returning id`, [org, unit, cust]))[0].id;
+      const plan = (await q(`insert into re_installment_plans (organization_id, reservation_id, total_amount, number_of_installments, start_date) values ($1,$2,5000000,1,'2026-01-01') returning id`, [org, res]))[0].id;
+      const sched = (await q(`insert into re_installment_schedule (organization_id, plan_id, installment_number, due_date, amount_due) values ($1,$2,1,'2026-01-01',5000000) returning id`, [org, plan]))[0].id;
+      return { unit, cust, res, sched };
+    };
+    const event = (type, data) => q(`insert into re_project_events (organization_id, project_id, event_type, event_data) values ($1,$2,$3,$4::jsonb) returning id`, [org, proj, type, JSON.stringify(data)]).then((r) => r[0].id);
+    const eventData = async (id) => (await q(`select event_data from re_project_events where id = $1`, [id]))[0].event_data;
+
+    // A buyer with money (partial erasure), with every kind of text 129 now reaches.
+    const N = await buyer('Ngozi Adaeze', 'ngozi.adaeze@example.com', '+2348031112233');
+    const pay = (await q(
+      `insert into re_payments (organization_id, schedule_id, amount, method, received_on, received_reason, paid_at)
+       values ($1,$2,100000,'bank_transfer', current_date - 40, 'Ngozi Adaeze paid at the branch; statement came late',
+               ((current_date - 40) + time '12:00') at time zone 'Africa/Lagos') returning id`, [org, N.sched]))[0].id;
+    await q(`insert into re_reservation_closures (organization_id, reservation_id, from_status, to_status, outcome, reason, money_recorded)
+             values ($1,$2,'confirmed','cancelled','refunded','Ngozi Adaeze asked to withdraw, refund agreed',100000)`, [org, N.res]);
+    await q(`insert into re_outright_discounts (organization_id, reservation_id, unit_id, list_price, agreed_price, discount_amount, discount_percent, reason_code, reason_text)
+             values ($1,$2,$3,5000000,4500000,500000,10,'loyalty','Discount for Ngozi Adaeze as a returning buyer')`, [org, N.res, N.unit]);
+    const evById = await event('payment_received', { reservation_id: N.res, customer_id: N.cust, customer_name: 'Ngozi Adaeze', amount: 100000, method: 'bank_transfer' });
+    const evByRes = await event('restructure', { reservation_id: N.res, customer_name: 'Ngozi Adaeze', rescheduled_amount: 4900000 });
+    const evByText = await event('buyer_communications', { note: 'Called 08031112233 about the balance' });
+    const doc = (await q(`insert into re_documents (organization_id, reservation_id, doc_type, status, storage_path) values ($1,$2,'allocation_letter','generated','x/letter.pdf') returning id`, [org, N.res]))[0].id;
+    // A voided payment's receipt: its path was blanked, its row (and id) stay.
+    const voidedDoc = (await q(`insert into re_documents (organization_id, reservation_id, doc_type, status, storage_path, payment_id) values ($1,$2,'receipt','pending',null,$3) returning id`, [org, N.res, pay]))[0].id;
+    const softDoc = (await q(`insert into re_documents (organization_id, reservation_id, doc_type, status, deleted_at) values ($1,$2,'deed_of_assignment','pending',now()) returning id`, [org, N.res]))[0].id;
+    const holding = (await q(`insert into re_escrow_holdings (organization_id, reservation_id, custodian_name, amount_held, received_on) values ($1,$2,'Lawyer & Co',1000,current_date) returning id`, [org, N.res]))[0].id;
+    const checklist = (await q(`insert into re_handover_checklists (organization_id, reservation_id) values ($1,$2) returning id`, [org, N.res]))[0].id;
+    // Another buyer, untouched by Ngozi's erasure.
+    const B = await buyer('Bisi Control', 'bisi@example.com', '+2348039998877');
+    const evOther = await event('payment_received', { reservation_id: B.res, customer_id: B.cust, customer_name: 'Bisi Control', amount: 2000 });
+    await q(`insert into re_reservation_closures (organization_id, reservation_id, from_status, to_status, outcome, reason, money_recorded)
+             values ($1,$2,'confirmed','cancelled','forfeited','Bisi Control stopped paying for a year',1)`, [org, B.res]);
+
+    // The preview counts the new kinds and changes nothing.
+    const [{ r: preview }] = await asService(() => q(`select re_buyer_scrub_preview($1,$2) as r`, [org, N.cust]));
+    check('129: the preview counts timeline events, closure, received-date and discount reasons',
+      preview.project_events === 3 && preview.closure_reasons === 1 && preview.received_reasons === 1 && preview.discount_reasons === 1,
+      JSON.stringify(preview));
+    check('129: …and the preview is still a dry run', (await eventData(evById)).customer_name === 'Ngozi Adaeze');
+
+    // The folders, read before anything goes (the hard-delete order) or after (anonymisation).
+    const [{ p: prefixes }] = await asService(() => q(`select re_buyer_storage_prefixes($1,$2) as p`, [org, N.cust]));
+    const expected = [
+      `${org}/${N.res}/`, `${org}/${doc}/`, `${org}/receipts/${doc}/`, `${org}/${voidedDoc}/`, `${org}/receipts/${voidedDoc}/`,
+      `${org}/${softDoc}/`, `${org}/receipts/${softDoc}/`, `${org}/escrow/${holding}/`, `${org}/snags/${checklist}/`,
+    ].sort();
+    check('129: re_buyer_storage_prefixes names every folder of the buyer — each document (a voided receipt and a soft-deleted one too), the reservation, the escrow holding, the handover checklist',
+      Array.isArray(prefixes) && prefixes.slice().sort().join() === expected.join(), JSON.stringify(prefixes));
+    check('129: …and nothing of another buyer', !prefixes.some((p) => p.includes(B.res)));
+
+    // Partial erasure.
+    await asService(() => q(`select re_erase_buyer_partial($1,$2,'2031-06-30')`, [org, N.cust]));
+    const nm = 'buyer #' + N.cust.slice(0, 8);
+    const [byId, byRes, byText, other] = await Promise.all([eventData(evById), eventData(evByRes), eventData(evByText), eventData(evOther)]);
+    check('129: an event about the buyer (by their id) names them as "buyer #<id>"; the amount stays',
+      byId.customer_name === nm && Number(byId.amount) === 100000 && byId.reservation_id === N.res, JSON.stringify(byId));
+    check('129: an event tied to them only by their reservation loses the name too', byRes.customer_name === nm && Number(byRes.rescheduled_amount) === 4900000, JSON.stringify(byRes));
+    check('129: an event that only mentions their phone in its text is redacted', !JSON.stringify(byText).includes('08031112233') && JSON.stringify(byText).includes(nm), JSON.stringify(byText));
+    check('129: another buyer\'s event is untouched', other.customer_name === 'Bisi Control', JSON.stringify(other));
+    const [txt] = await q(
+      `select (select reason from re_reservation_closures where reservation_id = $1) as closure,
+              (select outcome from re_reservation_closures where reservation_id = $1) as outcome,
+              (select received_reason from re_payments where id = $2) as received,
+              (select received_on::text from re_payments where id = $2) as received_on,
+              (select amount::numeric from re_payments where id = $2) as amount,
+              (select reason_text from re_outright_discounts where reservation_id = $1) as discount,
+              (select discount_amount::numeric from re_outright_discounts where reservation_id = $1) as discount_amount,
+              (select reason from re_reservation_closures where reservation_id = $3) as other_closure`, [N.res, pay, B.res]);
+    check('129: the closure, received-date and discount reasons become "Removed at the buyer\'s request."; outcome, date and figures stay',
+      txt.closure === RR && txt.received === RR && txt.discount === RR && txt.outcome === 'refunded'
+        && Number(txt.amount) === 100000 && Number(txt.discount_amount) === 500000 && txt.received_on, JSON.stringify(txt));
+    check('129: another buyer\'s closure reason is untouched', txt.other_closure === 'Bisi Control stopped paying for a year');
+
+    // Hard delete: a buyer with no money; the reservation goes, the timeline event stays without the name.
+    const H = await buyer('Hauwa Nomoney', 'hauwa@example.com', '+2348035554433');
+    const evHard = await event('reservation_created', { reservation_id: H.res, customer_id: H.cust, customer_name: 'Hauwa Nomoney', plan_total_amount: 5000000 });
+    const [{ p: hardPrefixes }] = await asService(() => q(`select re_buyer_storage_prefixes($1,$2) as p`, [org, H.cust]));
+    check('129: a buyer with no documents still has their reservation folder named (read before the hard delete)',
+      hardPrefixes.length === 1 && hardPrefixes[0] === `${org}/${H.res}/`, JSON.stringify(hardPrefixes));
+    await asService(() => q(`select re_hard_delete_buyer($1,$2)`, [org, H.cust]));
+    const hardEvent = await eventData(evHard);
+    check('129: after a hard delete the timeline event remains, naming nobody', hardEvent.customer_name === 'buyer #' + H.cust.slice(0, 8) && Number(hardEvent.plan_total_amount) === 5000000, JSON.stringify(hardEvent));
+
+    // Anonymisation runs the scrub again: an event written since the partial erasure loses the name too.
+    const evLate = await event('document_generated', { reservation_id: N.res, customer_id: N.cust, customer_name: 'Ngozi Adaeze', doc_type: 'receipt' });
+    await q(`update re_customers set erasure_anonymise_after = current_date - 1 where id = $1`, [N.cust]);
+    await asService(() => q(`select re_anonymise_buyer($1,$2)`, [org, N.cust]));
+    check('129: at anonymisation an event written during retention is caught too', (await eventData(evLate)).customer_name === nm);
+
+    // Buyers erased before 129: re-applying it finishes the job.
+    const E = await buyer('Emeka Earlier', 'emeka@example.com', '+2348036667788');
+    await q(`update re_customers set erasure_partial_at = now(), erasure_anonymise_after = '2031-06-30' where id = $1`, [E.cust]);
+    const evEarlier = await event('buyer_defaulted', { reservation_id: E.res, customer_id: E.cust, customer_name: 'Emeka Earlier', overdue_count: 3 });
+    await q(`insert into re_reservation_closures (organization_id, reservation_id, from_status, to_status, outcome, reason, money_recorded)
+             values ($1,$2,'confirmed','cancelled','transferred','Emeka Earlier moved to another estate',5)`, [org, E.res]);
+    const ghost = crypto.randomUUID();
+    const evGhost = await event('payment_received', { customer_id: ghost, customer_name: 'Gone Person', amount: 5 });
+    const evNoId = await event('payment_received', { customer_name: 'Nameonly Person', amount: 5 });
+    await db.exec(sql129);
+    const [earlier, ghostEv, noId] = await Promise.all([eventData(evEarlier), eventData(evGhost), eventData(evNoId)]);
+    check('129: re-applying it scrubs a buyer erased before it existed (their timeline event and closure reason)',
+      earlier.customer_name === 'buyer #' + E.cust.slice(0, 8)
+        && (await q(`select reason from re_reservation_closures where reservation_id = $1`, [E.res]))[0].reason === RR, JSON.stringify(earlier));
+    check('129: …and an event naming a buyer no longer on record loses the name', ghostEv.customer_name === 'buyer #' + ghost.slice(0, 8), JSON.stringify(ghostEv));
+    check('129: an event with a name but no customer id cannot be tied to anyone and is left alone (reported, not guessed)', noId.customer_name === 'Nameonly Person');
+    check('129: a buyer who was never erased keeps their name', (await eventData(evOther)).customer_name === 'Bisi Control');
+
+    // Privileges.
+    const direct = await failure(() => asService(() => q(`select re_buyer_scrub($1,$2)`, [org, B.cust])));
+    check('129: service_role still cannot call the scrub directly', !!direct && /permission denied/i.test(direct.message), direct && direct.message);
+    const verify129 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-129-verify.sql'), 'utf8'));
+    check('129: the read-only verification query reports every check true',
+      verify129.length === 11 && verify129.every((r) => r.ok === true), verify129.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('129: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE129]))[0].n === 1);
+    await q(`select admin_wipe_organization($1::uuid)`, [org]);
+
+    // What adminService.hardDeleteUser relies on when it deletes the groups a
+    // deleted user owned (batch D): the branches stay, detached, and the group's
+    // access grants go with it.
+    const gOwner = (await q(`insert into users (email, full_name) values ('group-owner-129@example.com','G') returning id`))[0].id;
+    const viewer = (await q(`insert into users (email, full_name) values ('group-viewer-129@example.com','V') returning id`))[0].id;
+    const group = (await q(`insert into parent_organizations (name, owner_id) values ('Group 129', $1) returning id`, [gOwner]))[0].id;
+    const branch = (await q(`insert into teams (name, owner_id, parent_organization_id) values ('Branch 129', $1, $2) returning id`, [viewer, group]))[0].id;
+    await q(`insert into re_branch_access_grants (group_id, team_id, user_id, granted_by) values ($1,$2,$3,$4)`, [group, branch, viewer, gOwner]);
+    await q(`delete from users where id = $1`, [gOwner]);
+    await asService(() => q(`delete from parent_organizations where id = $1`, [group]));
+    const [after] = await q(
+      `select (select count(*)::int from teams where id = $1) as branches,
+              (select parent_organization_id from teams where id = $1) as parent,
+              (select count(*)::int from re_branch_access_grants where group_id = $2) as grants`, [branch, group]);
+    check('129 (groups): deleting a group as service_role keeps its branch, detached, and removes its access grants',
+      after.branches === 1 && after.parent === null && after.grants === 0, JSON.stringify(after));
+
+    // The read-only production query for files left behind before batch D
+    // (scripts/one-off/2026-12-erasure-storage-leftovers.sql), against a stand-in for
+    // Supabase's storage.objects (created here, at the end, so nothing earlier sees it).
+    await db.exec(`create schema if not exists storage;
+      create table if not exists storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text, created_at timestamptz not null default now());`);
+    // A solo workspace: its id is its owner's user id, as every workspace id is a team's or a user's.
+    const lo = (await q(`insert into users (email, full_name) values ('leftovers-129@example.com','L') returning id`))[0].id;
+    const loProj = (await q(`insert into re_projects (organization_id, name) values ($1,'Leftovers') returning id`, [lo]))[0].id;
+    const loUnit = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price) values ($1,$2,'L-1',1000) returning id`, [lo, loProj]))[0].id;
+    const loUnit2 = (await q(`insert into re_units (organization_id, project_id, unit_number, list_price) values ($1,$2,'L-2',1000) returning id`, [lo, loProj]))[0].id;
+    const gone = (await q(`insert into re_customers (organization_id, full_name, anonymised_at) values ($1,'Erased buyer', now()) returning id`, [lo]))[0].id;
+    const kept = (await q(`insert into re_customers (organization_id, full_name) values ($1,'Still Here') returning id`, [lo]))[0].id;
+    const goneRes = (await q(`insert into re_reservations (organization_id, unit_id, customer_id, status) values ($1,$2,$3,'confirmed') returning id`, [lo, loUnit, gone]))[0].id;
+    const keptRes = (await q(`insert into re_reservations (organization_id, unit_id, customer_id, status) values ($1,$2,$3,'confirmed') returning id`, [lo, loUnit2, kept]))[0].id;
+    const goneDoc = (await q(`insert into re_documents (organization_id, reservation_id, doc_type) values ($1,$2,'allocation_letter') returning id`, [lo, goneRes]))[0].id;
+    const keptDoc = (await q(`insert into re_documents (organization_id, reservation_id, doc_type) values ($1,$2,'allocation_letter') returning id`, [lo, keptRes]))[0].id;
+    const liveTeam = (await q(`insert into teams (name) values ('Leftovers live team') returning id`))[0].id;
+    const ghostOrg = crypto.randomUUID();
+    const objects = [
+      ['re-documents', `${lo}/${goneDoc}/1.pdf`], ['re-documents', `${lo}/${goneDoc}/2.pdf`], ['re-documents', `${lo}/receipts/${goneDoc}/3.pdf`],
+      ['re-documents', `${lo}/${keptDoc}/1.pdf`],
+      ['re-documents', `${ghostOrg}/x/1.pdf`], ['re-documents', `${ghostOrg}/x/2.pdf`], ['re-documents', `${liveTeam}/y.pdf`],
+      ['re-backups', `${ghostOrg}/backup-2026-12-01-1764547200000.zip`],
+      ['public-assets', `logos/${ghostOrg}/logo.png`], ['public-assets', `logos/${liveTeam}/logo.png`],
+      ['public-assets', `avatars/${crypto.randomUUID()}/a.png`],
+      ['re-media', `construction/${crypto.randomUUID()}/m/1`], ['re-media', `construction/${loProj}/m/1`],
+    ];
+    for (const [bucket, name] of objects) await q(`insert into storage.objects (bucket_id, name, created_at) values ($1,$2, now() - interval '2 days')`, [bucket, name]);
+    const leftoverRows = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-erasure-storage-leftovers.sql'), 'utf8'));
+    const lk = Object.fromEntries(leftoverRows.map((r) => [`${r.kind}:${r.bucket}`, Number(r.files)]));
+    check('129 (leftovers query): counts an anonymised buyer\'s remaining files, orphan workspaces per bucket, logos, avatars, construction photos and old backups — and nothing live',
+      lk['anonymised_buyer_files:re-documents'] === 3 && lk['orphan_workspace_files:re-documents'] === 2 && lk['orphan_workspace_files:re-backups'] === 1
+        && lk['orphan_logos:public-assets'] === 1 && lk['orphan_avatars:public-assets'] === 1 && lk['orphan_construction:re-media'] === 1
+        && lk['backups_older_than_1_day:re-backups'] === 1, JSON.stringify(lk));
+    await q(`select admin_wipe_organization($1::uuid)`, [lo]);
+    await q(`delete from users where id = $1`, [lo]);
+    await q(`delete from teams where id = $1`, [liveTeam]);
+    await q(`delete from teams where id = $1`, [branch]);
+    await q(`delete from users where id = $1`, [viewer]);
+  }
+
+  // ── 130 — security and hygiene (Phase 3, Batch E) ───────────────────────────
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const FILE130 = '130_security_hygiene.sql';
+    const sql130 = fs.readFileSync(path.join(M, FILE130), 'utf8');
+    const applied130 = await (async () => { try { await db.exec(sql130); await db.exec(sql130); return null; } catch (e) { return e; } })();
+    check('130: applies, and applies again', !applied130, applied130 && applied130.message);
+
+    const asRole = async (role, fn) => {
+      await db.exec(`set role ${role}`);
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const failure = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+
+    // 1. Wipe coverage (C1-M16): the same answer as the offline wipe guard above.
+    const coverage = await asRole('service_role', () => q(`select * from re_wipe_coverage()`));
+    const orgTables130 = (await q(
+      `select c.table_name from information_schema.columns c
+         join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name
+        where c.table_schema = 'public' and c.column_name = 'organization_id' and t.table_type = 'BASE TABLE'`)).map((r) => r.table_name);
+    check('130: re_wipe_coverage lists exactly the tables with an organization_id column, and every one is covered',
+      coverage.length === orgTables130.length && coverage.length > 60 && coverage.every((r) => r.covered === true),
+      `${coverage.length} vs ${orgTables130.length}; uncovered: ${coverage.filter((r) => !r.covered).map((r) => r.table_name).join(', ')}`);
+    check('130: the wipe names the tables of 113, 117, 120 and 124 itself',
+      ['re_inquiries', 're_inquiry_stage_events', 're_velocity_snapshots', 're_subscription_changes', 're_ai_usage']
+        .every((t) => coverage.some((r) => r.table_name === t && r.named === true)));
+    for (const role of ['anon', 'authenticated']) {
+      const refused = await failure(() => asRole(role, () => q(`select * from re_wipe_coverage()`)));
+      check(`130: ${role} cannot call re_wipe_coverage`, refused && /permission denied/i.test(refused.message), refused && refused.message);
+    }
+    // A table the wipe does not name is reported; a NOT NULL cascade child of a covered table
+    // is covered; a nullable cascade child is not (it would be orphaned, not deleted).
+    await q(`create table t130_forgotten (id uuid primary key default gen_random_uuid(), organization_id uuid not null)`);
+    await q(`create table t130_child_strict (id uuid primary key default gen_random_uuid(), organization_id uuid not null,
+               project_id uuid not null references re_projects(id) on delete cascade)`);
+    await q(`create table t130_child_loose (id uuid primary key default gen_random_uuid(), organization_id uuid not null,
+               project_id uuid references re_projects(id) on delete cascade)`);
+    const probe = Object.fromEntries((await asRole('service_role', () => q(`select * from re_wipe_coverage()`)))
+      .filter((r) => r.table_name.startsWith('t130_')).map((r) => [r.table_name, r]));
+    check('130: a new workspace table the wipe does not name is reported as not covered',
+      probe.t130_forgotten && probe.t130_forgotten.covered === false && probe.t130_forgotten.named === false, JSON.stringify(probe.t130_forgotten));
+    check('130: a NOT NULL ON DELETE CASCADE child of a covered table counts as covered; a nullable one does not',
+      probe.t130_child_strict && probe.t130_child_strict.covered === true && probe.t130_child_loose && probe.t130_child_loose.covered === false,
+      JSON.stringify([probe.t130_child_strict, probe.t130_child_loose]));
+    // The SQL-editor form of the same check (`append-only-verify.js wipe-sql`, for production,
+    // which has no 130 yet): it must find exactly the two uncovered tables, then nothing.
+    const wipeSqlText = require('child_process').execFileSync(process.execPath,
+      [path.join(M, '../scripts/append-only-verify.js'), 'wipe-sql'], { encoding: 'utf8' });
+    check('130: wipe-sql reads the workspace tables of migrations 113+ from the files (13 or more)',
+      (wipeSqlText.match(/\('re_[a-z0-9_]+', '1\d\d_[a-z0-9_]+\.sql'\)/g) || []).length >= 13);
+    const problems = (await q(wipeSqlText)).map((r) => r.table_name).sort();
+    check('130: wipe-sql reports the two tables the wipe would leave behind, and nothing else',
+      problems.join(',') === 't130_child_loose,t130_forgotten', problems.join(','));
+    await q(`drop table t130_forgotten, t130_child_strict, t130_child_loose`);
+    check('130: wipe-sql returns no row once every workspace table is cleared',
+      (await q(wipeSqlText)).length === 0);
+
+    // 2. Invitation links, hashed (C2-L8): the backfill computes what Node computes.
+    const sha = (t) => crypto.createHash('sha256').update(t, 'utf8').digest('hex');
+    const owner130 = (await q(`insert into users (email, full_name) values ($1,'Owner 130') returning id`, [`owner-130-${crypto.randomUUID()}@example.com`]))[0].id;
+    const team130 = (await q(`insert into teams (name, owner_id) values ('Team 130', $1) returning id`, [owner130]))[0].id;
+    await q(`insert into team_members (team_id, user_id, role, status) values ($1,$2,'owner','active')`, [team130, owner130]);
+    const plain = crypto.randomBytes(32).toString('hex');
+    const waiting = (await q(`insert into team_members (team_id, invited_email, role, status, invite_token, invite_expires_at)
+       values ($1,'waiting-130@example.com','sales_rep','invited',$2, now() + interval '7 days') returning id`, [team130, plain]))[0].id;
+    const group130 = (await q(`insert into parent_organizations (name, owner_id) values ('Group 130', $1) returning id`, [owner130]))[0].id;
+    await q(`update teams set parent_organization_id = $2 where id = $1`, [team130, group130]);
+    const grantPlain = crypto.randomBytes(32).toString('hex');
+    const grant130 = (await q(`insert into re_branch_access_grants (group_id, team_id, invited_email, status, invite_token, invite_expires_at, granted_by)
+       values ($1,$2,'viewer-130@example.com','invited',$3, now() + interval '7 days',$4) returning id`, [group130, team130, grantPlain, owner130]))[0].id;
+    await db.exec(sql130);
+    const [m] = await q(`select invite_token, invite_token_hash from team_members where id = $1`, [waiting]);
+    const [g] = await q(`select invite_token, invite_token_hash from re_branch_access_grants where id = $1`, [grant130]);
+    check('130: an invitation made before 130 gets the sha256 of its token, and keeps the plain token until it expires',
+      m.invite_token_hash === sha(plain) && m.invite_token === plain && g.invite_token_hash === sha(grantPlain) && g.invite_token === grantPlain,
+      JSON.stringify({ m: m.invite_token_hash === sha(plain), g: g.invite_token_hash === sha(grantPlain) }));
+    const dupHash = await failure(() => q(`insert into team_members (team_id, invited_email, role, status, invite_token_hash)
+       values ($1,'other-130@example.com','sales_rep','invited',$2)`, [team130, sha(plain)]));
+    check('130: two invitations can never share a hash (unique)', dupHash && dupHash.code === '23505', dupHash && dupHash.message);
+
+    // 3. Owner transfer in one transaction (C1-L14).
+    const mkUser = async (label) => (await q(`insert into users (email, full_name) values ($1,$2) returning id`, [`${label}-${crypto.randomUUID()}@example.com`, label]))[0].id;
+    const rep130 = await mkUser('Rep 130');
+    const repMember = (await q(`insert into team_members (team_id, user_id, role, status) values ($1,$2,'sales_rep','active') returning id`, [team130, rep130]))[0].id;
+    const ownerMember = (await q(`select id from team_members where team_id = $1 and user_id = $2`, [team130, owner130]))[0].id;
+    const otherTeam = (await q(`insert into teams (name, owner_id) values ('Other 130', $1) returning id`, [rep130]))[0].id;
+    const outsider = (await q(`insert into team_members (team_id, user_id, role, status) values ($1,$2,'owner','active') returning id`, [otherTeam, rep130]))[0].id;
+    const transfer = (teamId, fromUser, toMember) => asRole('service_role', () =>
+      q(`select re_transfer_workspace_owner($1,$2,$3) as out`, [teamId, fromUser, toMember])).then((r) => r[0].out);
+    const refusals = {
+      team_not_found: await transfer(crypto.randomUUID(), owner130, repMember),
+      member_not_found: await transfer(team130, owner130, outsider),
+      member_not_active: await transfer(team130, owner130, waiting),
+      already_owner: await transfer(team130, owner130, ownerMember),
+      caller_not_owner: await transfer(team130, rep130, repMember),
+    };
+    check('130: each refusal answers ok:false with its own code, and changes nothing',
+      Object.entries(refusals).every(([code, out]) => out.ok === false && out.code === code), JSON.stringify(refusals));
+    const unchanged = await q(`select role from team_members where id = any($1::uuid[]) order by role`, [[ownerMember, repMember]]);
+    check('130: after the refusals the owner is still the owner and the rep still a rep',
+      unchanged.map((r) => r.role).join(',') === 'owner,sales_rep', JSON.stringify(unchanged));
+
+    // A failure part-way rolls the whole transfer back (the old route could leave two owners).
+    await q(`create function t130_refuse() returns trigger language plpgsql as $f$ begin raise exception 't130 refused'; end $f$`);
+    await q(`create trigger t130_refuse before update on teams for each row when (new.id = '${team130}') execute function t130_refuse()`);
+    const midway = await failure(() => transfer(team130, owner130, repMember));
+    const afterFailure = await q(`select id, role from team_members where id = any($1::uuid[])`, [[ownerMember, repMember]]);
+    check('130: a failure on the last write rolls back the promotion and the demotion too (no second owner)',
+      midway && /t130 refused/.test(midway.message)
+        && afterFailure.find((r) => r.id === ownerMember).role === 'owner' && afterFailure.find((r) => r.id === repMember).role === 'sales_rep',
+      JSON.stringify(afterFailure));
+    await q(`drop trigger t130_refuse on teams`);
+    await q(`drop function t130_refuse()`);
+
+    const done = await transfer(team130, owner130, repMember);
+    const roles = Object.fromEntries((await q(`select id, role from team_members where id = any($1::uuid[])`, [[ownerMember, repMember]])).map((r) => [r.id, r.role]));
+    const [{ owner_id: newOwner }] = await q(`select owner_id from teams where id = $1`, [team130]);
+    check('130: a transfer makes the member the owner, the old owner Head of Sales, and moves teams.owner_id',
+      done.ok === true && done.to_user_id === rep130 && done.previous_owner_id === owner130
+        && roles[repMember] === 'owner' && roles[ownerMember] === 'sales_director' && newOwner === rep130,
+      JSON.stringify({ done, roles, newOwner }));
+    for (const role of ['anon', 'authenticated']) {
+      const refused = await failure(() => asRole(role, () => q(`select re_transfer_workspace_owner($1,$2,$3)`, [team130, rep130, ownerMember])));
+      check(`130: ${role} cannot call re_transfer_workspace_owner`, refused && /permission denied/i.test(refused.message), refused && refused.message);
+    }
+
+    // 4. Impersonated sessions are marked (C1-M13).
+    check('130: re_sessions has impersonated_by',
+      (await q(`select count(*)::int as n from information_schema.columns where table_name = 're_sessions' and column_name = 'impersonated_by'`))[0].n === 1);
+
+    const verify130 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-130-verify.sql'), 'utf8'));
+    check('130: the read-only verification query reports every check true',
+      verify130.length === 10 && verify130.every((r) => r.ok === true), verify130.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('130: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE130]))[0].n === 1);
+
+    await q(`delete from re_branch_access_grants where id = $1`, [grant130]);
+    await q(`delete from team_members where team_id = any($1::uuid[])`, [[team130, otherTeam]]);
+    await q(`delete from teams where id = any($1::uuid[])`, [[team130, otherTeam]]);
+    await q(`delete from parent_organizations where id = $1`, [group130]);
+    await q(`delete from users where id = any($1::uuid[])`, [[owner130, rep130]]);
+  }
+
+  // ── 131 — plan limits enforced atomically (Phase 3, Batch F, audit C1-L4) ────
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const FILE131 = '131_plan_limits_atomic.sql';
+    const sql131 = fs.readFileSync(path.join(M, FILE131), 'utf8');
+    const applied131 = await (async () => { try { await db.exec(sql131); await db.exec(sql131); return null; } catch (e) { return e; } })();
+    check('131: applies, and applies again', !applied131, applied131 && applied131.message);
+
+    const asRole = async (role, fn) => {
+      await db.exec(`set role ${role}`);
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const failure = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+    const usage = (org, key) => asRole('service_role', async () => (await q(`select re_plan_usage($1, $2) as n`, [org, key]))[0].n);
+    const write = (org, key, max, adding, rows, updateId = null) => asRole('service_role', async () =>
+      (await q(`select re_plan_write($1, $2, $3, $4, $5::jsonb, $6) as rows`, [org, key, max, adding, JSON.stringify(rows), updateId]))[0].rows);
+
+    // A workspace of its own: a team, an owner, a second member.
+    const [{ id: own131 }] = await q(`insert into users (email, full_name) values ('owner-131@example.com','Owner 131') returning id`);
+    const [{ id: rep131 }] = await q(`insert into users (email, full_name) values ('rep-131@example.com','Rep 131') returning id`);
+    const [{ id: org131 }] = await q(`insert into teams (name, owner_id) values ('Plan Co', $1) returning id`, [own131]);
+    const [{ id: other131 }] = await q(`insert into teams (name, owner_id) values ('Other Co', $1) returning id`, [rep131]);
+
+    // ── Buyers: live, not prospects ──
+    const cust = async (name, extra = '') => (await q(`insert into re_customers (organization_id, full_name${extra ? ', deleted_at' : ''}) values ($1,$2${extra ? ', now()' : ''}) returning id`, [org131, name]))[0].id;
+    await cust('Buyer A'); await cust('Buyer B');
+    await cust('Deleted buyer', 'deleted');
+    const prospect = await cust('Prospect');
+    await q(`insert into re_inquiries (organization_id, customer_id, notice_given_at) values ($1,$2, now())`, [org131, prospect]);
+    // A prospect who reserved (even if that reservation was later deleted) is a buyer.
+    const convert = await cust('Converted');
+    await q(`insert into re_inquiries (organization_id, customer_id, notice_given_at) values ($1,$2, now())`, [org131, convert]);
+    const [{ id: p131 }] = await q(`insert into re_projects (organization_id, name) values ($1,'Estate 131') returning id`, [org131]);
+    const [{ id: u131 }] = await q(`insert into re_units (organization_id, project_id, unit_number, list_price) values ($1,$2,'C1',1000000) returning id`, [org131, p131]);
+    await q(`insert into re_reservations (organization_id, unit_id, customer_id, deleted_at) values ($1,$2,$3, now())`, [org131, u131, convert]);
+    check('131: buyers = live customers minus prospects (a deleted reservation still makes a buyer): 3', await usage(org131, 'buyers') === 3, await usage(org131, 'buyers'));
+
+    // ── Projects: live ──
+    await q(`insert into re_projects (organization_id, name, deleted_at) values ($1,'Old', now())`, [org131]);
+    check('131: projects = live projects: 1', await usage(org131, 'projects') === 1);
+
+    // ── Staff: active + live invitations, at least 1 ──
+    check('131: a workspace with no members has 1 staff seat (its owner)', await usage(org131, 'staff') === 1);
+    await q(`insert into team_members (team_id, user_id, role, status) values ($1,$2,'owner','active')`, [org131, own131]);
+    await q(`insert into team_members (team_id, user_id, role, status) values ($1,$2,'sales_rep','removed')`, [org131, rep131]);
+    await q(`insert into team_members (team_id, invited_email, role, status, invite_expires_at) values ($1,'live@example.com','sales_rep','invited', now() + interval '3 days')`, [org131]);
+    await q(`insert into team_members (team_id, invited_email, role, status, invite_expires_at) values ($1,'gone@example.com','sales_rep','invited', now() - interval '1 day')`, [org131]);
+    await q(`insert into team_members (team_id, invited_email, role, status, joined_at) values ($1,'undated-new@example.com','collections','invited', now() - interval '2 days')`, [org131]);
+    await q(`insert into team_members (team_id, invited_email, role, status, joined_at) values ($1,'undated-old@example.com','collections','invited', now() - interval '9 days')`, [org131]);
+    check('131: staff = active + live invitations (dated, or undated within 7 days); removed and expired ones do not count: 3',
+      await usage(org131, 'staff') === 3, await usage(org131, 'staff'));
+
+    // ── The locked write ──
+    const before = await usage(org131, 'buyers');
+    const refused = await failure(() => write(org131, 'buyers', 3, 1, [{ organization_id: org131, full_name: 'One too many' }]));
+    let detail = null; try { detail = JSON.parse(refused && refused.detail); } catch (_) { /* checked below */ }
+    check('131: at the limit, a write is refused with PLAN_LIMIT_REACHED (P0001) and {used, max, limit}',
+      refused && refused.code === 'P0001' && refused.message === 'PLAN_LIMIT_REACHED' && detail && detail.used === 3 && detail.max === 3 && detail.limit === 'buyers',
+      refused && `${refused.code} ${refused.message} ${refused.detail}`);
+    check('131: …and nothing was written', await usage(org131, 'buyers') === before
+      && (await q(`select count(*)::int as n from re_customers where full_name = 'One too many'`))[0].n === 0);
+
+    const batchRefused = await failure(() => write(org131, 'buyers', 4, 2, [
+      { organization_id: org131, full_name: 'Batch 1' }, { organization_id: org131, full_name: 'Batch 2' }]));
+    check('131: a batch that does not fit is refused whole (room for 1, 2 asked): nothing written',
+      batchRefused && batchRefused.message === 'PLAN_LIMIT_REACHED'
+      && (await q(`select count(*)::int as n from re_customers where full_name like 'Batch %'`))[0].n === 0);
+
+    const made = await write(org131, 'buyers', 5, 2, [
+      { organization_id: org131, full_name: 'Fits 1', phone: '08031234567' }, { organization_id: org131, full_name: 'Fits 2' }]);
+    check('131: a batch that fits is written and returned whole, with defaults filled (id, created_at, referral_code, phone_e164 by trigger)',
+      Array.isArray(made) && made.length === 2 && made.every((r) => r.id && r.created_at && r.organization_id === org131 && r.deleted_at === null)
+      && made.find((r) => r.full_name === 'Fits 1').phone_e164 === '+2348031234567',
+      JSON.stringify(made && made.map((r) => [r.full_name, Boolean(r.id), r.phone_e164])));
+    check('131: the count moved by exactly the rows written', await usage(org131, 'buyers') === before + 2);
+
+    const unlimited = await write(org131, 'projects', null, 1, [{ organization_id: org131, name: 'No ceiling' }]);
+    check('131: a null max (pilot, unlimited) writes without counting', unlimited.length === 1 && unlimited[0].status === 'active');
+
+    // Scope and shape refusals.
+    const cross = await failure(() => write(org131, 'buyers', null, 1, [{ organization_id: other131, full_name: 'Elsewhere' }]));
+    check('131: a row naming another workspace is refused (22023), nothing written',
+      cross && cross.code === '22023' && (await q(`select count(*)::int as n from re_customers where full_name = 'Elsewhere'`))[0].n === 0);
+    const noOrg = await failure(() => write(org131, 'buyers', null, 1, [{ full_name: 'No workspace' }]));
+    check('131: a row that names no workspace is refused', noOrg && noOrg.code === '22023');
+    const badCol = await failure(() => write(org131, 'buyers', null, 1, [{ organization_id: org131, full_name: 'Bad', not_a_column: 1 }]));
+    check('131: an unknown column is an error, nothing written', badCol && (await q(`select count(*)::int as n from re_customers where full_name = 'Bad'`))[0].n === 0);
+    const badKey = await failure(() => write(org131, 'units', null, 1, [{ organization_id: org131 }]));
+    check('131: only the three limited tables (an unknown limit is refused)', badKey && badKey.code === '22023');
+    const badUsageKey = await failure(() => usage(org131, 'units'));
+    check('131: re_plan_usage refuses an unknown limit', badUsageKey && badUsageKey.code === '22023');
+
+    // ── An update that takes a seat: bringing the removed member back ──
+    const [{ id: removedRow }] = await q(`select id from team_members where team_id = $1 and user_id = $2`, [org131, rep131]);
+    const seatRefused = await failure(() => write(org131, 'staff', 3, 1, [{ status: 'active' }], removedRow));
+    check('131: re-activating a member at the staff limit is refused; the row stays removed',
+      seatRefused && seatRefused.message === 'PLAN_LIMIT_REACHED'
+      && (await q(`select status from team_members where id = $1`, [removedRow]))[0].status === 'removed');
+    const back = await write(org131, 'staff', 4, 1, [{ status: 'active' }], removedRow);
+    check('131: with room, the update is made and the row returned',
+      back.length === 1 && back[0].id === removedRow && back[0].status === 'active' && await usage(org131, 'staff') === 4);
+    const elsewhere = await write(other131, 'staff', null, 1, [{ status: 'removed' }], removedRow);
+    check('131: an update names its workspace: another workspace\'s id changes nothing and returns no row',
+      Array.isArray(elsewhere) && elsewhere.length === 0 && (await q(`select status from team_members where id = $1`, [removedRow]))[0].status === 'active');
+    const move = await failure(() => write(org131, 'staff', null, 1, [{ team_id: other131 }], removedRow));
+    check('131: an update cannot move a row to another workspace', move && move.code === '22023');
+    const two = await failure(() => write(org131, 'staff', null, 1, [{ status: 'active' }, { status: 'active' }], removedRow));
+    check('131: an update takes exactly one row', two && two.code === '22023');
+
+    // The lock comes before the count, in the function's own text (a second connection is not
+    // available in PGlite; the concurrent case is exercised on staging).
+    const src131 = (await q(`select prosrc from pg_proc where proname = 're_plan_write'`))[0].prosrc;
+    check('131: re_plan_write takes pg_advisory_xact_lock before it counts',
+      src131.indexOf('pg_advisory_xact_lock') > 0 && src131.indexOf('pg_advisory_xact_lock') < src131.indexOf('re_plan_usage('));
+
+    for (const role of ['anon', 'authenticated']) {
+      const r1 = await failure(() => asRole(role, () => q(`select re_plan_usage($1,'buyers')`, [org131])));
+      const r2 = await failure(() => asRole(role, () => q(`select re_plan_write($1,'buyers',null,1,'[]'::jsonb,null)`, [org131])));
+      check(`131: ${role} cannot call re_plan_usage or re_plan_write`,
+        r1 && /permission denied/i.test(r1.message) && r2 && /permission denied/i.test(r2.message), `${r1 && r1.message} / ${r2 && r2.message}`);
+    }
+
+    const verify131 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-131-verify.sql'), 'utf8'));
+    check('131: the read-only verification query reports every check true',
+      verify131.length === 5 && verify131.every((r) => r.ok === true), verify131.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('131: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE131]))[0].n === 1);
+
+    await q(`delete from re_reservations where organization_id = $1`, [org131]);
+    await q(`delete from re_inquiries where organization_id = $1`, [org131]);
+    await q(`delete from re_customers where organization_id = $1`, [org131]);
+    await q(`delete from re_units where organization_id = $1`, [org131]);
+    await q(`delete from re_projects where organization_id = $1`, [org131]);
+    await q(`delete from team_members where team_id = any($1::uuid[])`, [[org131, other131]]);
+    await q(`delete from teams where id = any($1::uuid[])`, [[org131, other131]]);
+    await q(`delete from users where id = any($1::uuid[])`, [[own131, rep131]]);
+  }
+
+  // ── 132 — a workspace can require two-factor sign-in (Phase 3, Batch F, audit C2-L4) ─
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const FILE132 = '132_require_two_factor.sql';
+    const sql132 = fs.readFileSync(path.join(M, FILE132), 'utf8');
+    const applied132 = await (async () => { try { await db.exec(sql132); await db.exec(sql132); return null; } catch (e) { return e; } })();
+    check('132: applies, and applies again', !applied132, applied132 && applied132.message);
+    const [{ id: own132 }] = await q(`insert into users (email, full_name) values ('owner-132@example.com','Owner 132') returning id`);
+    await q(`insert into re_org_settings (organization_id) values ($1)`, [own132]);
+    check('132: a workspace does not require it until its owner says so',
+      (await q(`select require_2fa from re_org_settings where organization_id = $1`, [own132]))[0].require_2fa === false);
+    const verify132 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-132-verify.sql'), 'utf8'));
+    check('132: the read-only verification query reports every check true',
+      verify132.length === 3 && verify132.every((r) => r.ok === true), verify132.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('132: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE132]))[0].n === 1);
+    await q(`delete from re_org_settings where organization_id = $1`, [own132]);
+    await q(`delete from users where id = $1`, [own132]);
+  }
+
+  // ── 133 — quiet hours and the per-buyer daily cap (Phase 3, Batch F, audit C2-L1) ──
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const FILE133 = '133_quiet_hours.sql';
+    const sql133 = fs.readFileSync(path.join(M, FILE133), 'utf8');
+    const applied133 = await (async () => { try { await db.exec(sql133); await db.exec(sql133); return null; } catch (e) { return e; } })();
+    check('133: applies, and applies again', !applied133, applied133 && applied133.message);
+
+    const asRole = async (role, fn) => {
+      await db.exec(`set role ${role}`);
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const failure = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+
+    const [{ id: own133 }] = await q(`insert into users (email, full_name) values ('owner-133@example.com','Owner 133') returning id`);
+    const org133 = own133;   // a solo workspace: organization_id is the user's id
+    await q(`insert into re_org_settings (organization_id) values ($1)`, [org133]);
+    const [s133] = await q(`select quiet_hours_enabled, quiet_hours_start, quiet_hours_end from re_org_settings where organization_id = $1`, [org133]);
+    check('133: every workspace gets the ruling\'s window: on, 20:00 to 08:00',
+      s133.quiet_hours_enabled === true && s133.quiet_hours_start === 20 && s133.quiet_hours_end === 8, JSON.stringify(s133));
+    const badHour = await failure(() => q(`update re_org_settings set quiet_hours_start = 24 where organization_id = $1`, [org133]));
+    check('133: an hour outside 0–23 is refused', badHour && badHour.code === '23514', badHour && badHour.message);
+
+    const [{ id: buyer133 }] = await q(`insert into re_customers (organization_id, full_name, phone, email) values ($1,'Adaeze Okafor-Bello','08031234567','adaeze133@example.com') returning id`, [org133]);
+    const [{ id: staffMsg }] = await q(`insert into re_scheduled_messages (organization_id, customer_id, message, scheduled_for) values ($1,$2,'See you at the site',now() + interval '1 day') returning id`, [org133, buyer133]);
+    const [staffRow] = await q(`select channel, source, capped from re_scheduled_messages where id = $1`, [staffMsg]);
+    check('133: a rep\'s own scheduled message reads exactly as before (whatsapp, staff, not capped)',
+      staffRow.channel === 'whatsapp' && staffRow.source === 'staff' && staffRow.capped === false, JSON.stringify(staffRow));
+    const badChannel = await failure(() => q(`insert into re_scheduled_messages (organization_id, customer_id, message, scheduled_for, channel) values ($1,$2,'x',now(),'fax')`, [org133, buyer133]));
+    check('133: an unknown channel is refused', badChannel && badChannel.code === '23514');
+    const badSource = await failure(() => q(`insert into re_scheduled_messages (organization_id, customer_id, message, scheduled_for, source) values ($1,$2,'x',now(),'agent')`, [org133, buyer133]));
+    check('133: an unknown source is refused', badSource && badSource.code === '23514');
+
+    // A held email (subject of its own, no name in it) and a sent notification that names its
+    // buyer only by customer_id — the two things 133 added to the scrub.
+    const [{ id: heldMsg }] = await q(
+      `insert into re_scheduled_messages (organization_id, customer_id, message, scheduled_for, channel, subject, source, capped)
+       values ($1,$2,'Your milestone is complete',now() + interval '8 hours','email','Block C is roofed','quiet_hours',false) returning id`, [org133, buyer133]);
+    const [{ id: note133 }] = await q(
+      `insert into re_notifications (organization_id, channel, recipient, subject, body, status, customer_id, automated)
+       values ($1,'sms','+2348000000000',null,'Your next payment is on the 30th','sent',$2,true) returning id`, [org133, buyer133]);
+    const [{ id: otherNote }] = await q(
+      `insert into re_notifications (organization_id, channel, recipient, body, status) values ($1,'sms','+2348000000001','Unrelated','sent') returning id`, [org133]);
+
+    const [{ r: preview133 }] = await asRole('service_role', () => q(`select re_buyer_scrub_preview($1,$2) as r`, [org133, buyer133]));
+    check('133: the preview counts the held message and the notification found by customer_id',
+      Number(preview133.scheduled_messages) >= 2 && Number(preview133.notifications) >= 1, JSON.stringify(preview133));
+    const [heldBefore] = await q(`select status, subject from re_scheduled_messages where id = $1`, [heldMsg]);
+    check('133: the preview changes nothing', heldBefore.status === 'pending' && heldBefore.subject === 'Block C is roofed');
+
+    const erased = await failure(() => asRole('service_role', () => q(`select re_erase_buyer_partial($1,$2,'2031-06-30')`, [org133, buyer133])));
+    check('133: partial erasure runs with the replaced scrub', !erased, erased && erased.message);
+    const [held] = await q(`select status, subject, message from re_scheduled_messages where id = $1`, [heldMsg]);
+    check('133: a held email is cancelled and loses its subject and text',
+      held.status === 'cancelled' && held.subject === null && held.message !== 'Your milestone is complete', JSON.stringify(held));
+    const [note] = await q(`select recipient, body from re_notifications where id = $1`, [note133]);
+    check('133: a notification that names its buyer only by customer_id is scrubbed',
+      note.recipient !== '+2348000000000' && note.body !== 'Your next payment is on the 30th', JSON.stringify(note));
+    const [other] = await q(`select recipient, body from re_notifications where id = $1`, [otherNote]);
+    check('133: another buyer\'s notification is untouched', other.recipient === '+2348000000001' && other.body === 'Unrelated');
+
+    for (const role of ['service_role', 'anon', 'authenticated']) {
+      const direct = await failure(() => asRole(role, () => q(`select re_buyer_scrub($1,$2)`, [org133, buyer133])));
+      check(`133: ${role} cannot call re_buyer_scrub directly`, direct && /permission denied/i.test(direct.message), direct && direct.message);
+    }
+
+    const verify133 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-133-verify.sql'), 'utf8'));
+    check('133: the read-only verification query reports every check true',
+      verify133.length === 9 && verify133.every((r) => r.ok === true), verify133.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('133: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE133]))[0].n === 1);
+
+    await q(`delete from re_scheduled_messages where organization_id = $1`, [org133]);
+    await q(`delete from re_customers where organization_id = $1`, [org133]);
+    await q(`delete from re_org_settings where organization_id = $1`, [org133]);
+    await q(`delete from users where id = $1`, [own133]);
+    // re_notifications is append-only evidence: its rows for this workspace stay, as they would.
+  }
+
+  // ── 134 — sign-up approval (Phase 3, Batch H) ───────────────────────────────────
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const crypto = require('crypto');
+    const FILE134 = '134_signup_approval.sql';
+    const sql134 = fs.readFileSync(path.join(M, FILE134), 'utf8');
+    const applied134 = await (async () => { try { await db.exec(sql134); await db.exec(sql134); return null; } catch (e) { return e; } })();
+    check('134: applies, and applies again', !applied134, applied134 && applied134.message);
+
+    const asRole = async (role, fn) => {
+      await db.exec(`set role ${role}`);
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const failure = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+    const hash = (e) => crypto.createHash('sha256').update(e).digest('hex');
+
+    // The production path: accounts exist, then 134 runs. (The file lists above applied it before
+    // any section made an account, so every account since reads as a new, pending sign-up.) Take
+    // the column away and apply 134 again over the accounts that are here now.
+    const existing = (await q(`select count(*)::int as n from users`))[0].n;
+    await db.exec(`alter table users drop column if exists signup_status`);
+    const reapplied = await failure(() => db.exec(sql134));
+    const before = await q(`select count(*)::int as n from users where signup_status <> 'approved'`);
+    check('134: applied over existing accounts, every one of them is approved', !reapplied && existing > 0 && before[0].n === 0,
+      reapplied ? reapplied.message : `${existing} accounts, ${before[0].n} not approved`);
+    const [{ id: applicant }] = await q(`insert into users (email, full_name) values ('applicant-134@example.com','Applicant 134') returning id`);
+    const [{ id: rejectee }] = await q(`insert into users (email, full_name) values ('rejectee-134@example.com','Rejectee 134') returning id`);
+    const [{ id: invitee }] = await q(`insert into users (email, full_name, signup_status) values ('invitee-134@example.com','Invitee 134','invited') returning id`);
+    const statuses = await q(`select id, signup_status from users where id in ($1,$2,$3)`, [applicant, rejectee, invitee]);
+    check('134: a new account that does not name its status is pending; an invited one says so',
+      statuses.find((r) => r.id === applicant).signup_status === 'pending' && statuses.find((r) => r.id === invitee).signup_status === 'invited');
+    const badStatus = await failure(() => q(`update users set signup_status = 'maybe' where id = $1`, [applicant]));
+    check('134: an unknown status is refused', badStatus && badStatus.code === '23514', badStatus && badStatus.message);
+    await q(`insert into re_signup_requests (user_id, email, full_name, ip) values ($1,'applicant-134@example.com','Applicant 134','203.0.113.7')`, [applicant]);
+    const dupRequest = await failure(() => q(`insert into re_signup_requests (user_id, email) values ($1,'applicant-134@example.com')`, [applicant]));
+    check('134: one request per account', dupRequest && dupRequest.code === '23505');
+    const noReason = await failure(() => q(`update re_signup_requests set decision = 'rejected', reason = '  ' where user_id = $1`, [applicant]));
+    check('134: a rejected request without a reason is refused by the table itself', noReason && noReason.code === '23514');
+
+    // The decision, as service_role (the only role that may call it).
+    const decide = (u, d, r, h, hint) => asRole('service_role', () => q(`select re_decide_signup($1,$2,$3,$4,$5,'admin:test') as r`, [u, d, r, h, hint]));
+    const [{ r: approved }] = await decide(applicant, 'approved', null, null, null);
+    check('134: approving a pending applicant answers approved and assigns the pilot plan', approved.decision === 'approved' && approved.plan_assigned === true, JSON.stringify(approved));
+    const [after] = await q(`select signup_status, signup_decided_at from users where id = $1`, [applicant]);
+    check('134: the account is approved, with the time', after.signup_status === 'approved' && after.signup_decided_at !== null);
+    const [req] = await q(`select decision, decided_at from re_signup_requests where user_id = $1`, [applicant]);
+    check('134: the request records the decision', req.decision === 'approved' && req.decided_at !== null);
+    const subs = await q(`select plan, status, period_amount::numeric as amt from re_subscriptions where organization_id = $1 and ended_at is null`, [applicant]);
+    check('134: one current plan row, pilot, active, free', subs.length === 1 && subs[0].plan === 'pilot' && subs[0].status === 'active' && Number(subs[0].amt) === 0, JSON.stringify(subs));
+    const ledger = await q(`select change_type, reason from re_subscription_changes where organization_id = $1`, [applicant]);
+    check('134: the plan ledger records the assignment', ledger.length === 1 && /pilot plan assigned/.test(ledger[0].reason), JSON.stringify(ledger));
+    const actions = await q(`select action, summary from re_admin_actions where target_org_id = $1`, [applicant]);
+    check('134: the decision is in re_admin_actions', actions.length === 1 && actions[0].action === 'signup.approved', JSON.stringify(actions));
+    const twice = await failure(() => decide(applicant, 'rejected', 'changed my mind', hash('applicant-134@example.com'), 'a•••@example.com'));
+    check('134: a second decision is refused (signup_not_pending) and changes nothing',
+      twice && /signup_not_pending/.test(twice.message)
+      && (await q(`select signup_status from users where id = $1`, [applicant]))[0].signup_status === 'approved');
+    const invitedDecision = await failure(() => decide(invitee, 'approved', null, null, null));
+    check('134: an invited account is never in the queue (signup_not_pending)', invitedDecision && /signup_not_pending/.test(invitedDecision.message));
+
+    const noWhy = await failure(() => decide(rejectee, 'rejected', '   ', hash('rejectee-134@example.com'), 'r•••@example.com'));
+    check('134: a rejection without a reason is refused', noWhy && /signup_reason_required/.test(noWhy.message));
+    const badHash = await failure(() => decide(rejectee, 'rejected', 'Not a developer', 'rejectee-134@example.com', 'r•••@example.com'));
+    check('134: a rejection must carry the address hash, never the address', badHash && /signup_bad_hash/.test(badHash.message));
+    const [{ r: rejected }] = await decide(rejectee, 'rejected', 'Not a developer', hash('rejectee-134@example.com'), 'r•••@example.com');
+    check('134: a rejection is recorded', rejected.decision === 'rejected' && rejected.plan_assigned === false);
+    const blocks = await q(`select email_hash, email_hint, reason from re_signup_blocks where email_hash = $1 and lifted_at is null`, [hash('rejectee-134@example.com')]);
+    check('134: the address is blocked, by hash, with the reason', blocks.length === 1 && blocks[0].reason === 'Not a developer' && !/rejectee-134/.test(JSON.stringify(blocks)));
+    check('134: a rejection assigns no plan',
+      (await q(`select count(*)::int as n from re_subscriptions where organization_id = $1`, [rejectee]))[0].n === 0);
+    const dupBlock = await failure(() => q(`insert into re_signup_blocks (email_hash, reason) values ($1,'again')`, [hash('rejectee-134@example.com')]));
+    check('134: one live block per address', dupBlock && dupBlock.code === '23505');
+    await q(`update re_signup_blocks set lifted_at = now(), lift_reason = 'appeal' where email_hash = $1 and lifted_at is null`, [hash('rejectee-134@example.com')]);
+    const reblock = await failure(() => q(`insert into re_signup_blocks (email_hash, reason) values ($1,'again')`, [hash('rejectee-134@example.com')]));
+    check('134: a lifted block stays as history and the address can be blocked again', !reblock, reblock && reblock.message);
+
+    for (const role of ['anon', 'authenticated']) {
+      const call = await failure(() => asRole(role, () => q(`select re_decide_signup($1,'approved',null,null,null,'x')`, [rejectee])));
+      check(`134: ${role} cannot call re_decide_signup`, call && /permission denied/i.test(call.message), call && call.message);
+      for (const t of ['re_signup_requests', 're_signup_blocks']) {
+        const read = await failure(() => asRole(role, () => q(`select * from ${t}`)));
+        check(`134: ${role} cannot read ${t}`, read && /permission denied/i.test(read.message));
+      }
+    }
+    for (const t of ['re_signup_requests', 're_signup_blocks']) {
+      const del = await failure(() => asRole('service_role', () => q(`delete from ${t} where false`)));
+      check(`134: service_role cannot delete from ${t} (append-only)`, del && /permission denied/i.test(del.message));
+    }
+    // A request still goes with its account: the cascade runs as the table owner.
+    const gone = await failure(() => asRole('service_role', () => q(`delete from users where id = $1`, [rejectee])));
+    check('134: deleting an account (as service_role) removes its request by cascade', !gone
+      && (await q(`select count(*)::int as n from re_signup_requests where user_id = $1`, [rejectee]))[0].n === 0, gone && gone.message);
+    check('134: …and the block outlives the account',
+      (await q(`select count(*)::int as n from re_signup_blocks where email_hash = $1`, [hash('rejectee-134@example.com')]))[0].n === 2);
+
+    const verify134 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-134-verify.sql'), 'utf8'));
+    check('134: the read-only verification query reports every check true',
+      verify134.length === 10 && verify134.every((r) => r.ok === true), verify134.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('134: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE134]))[0].n === 1);
+
+    // Leave the shared database as later sections expect: no pending account of ours.
+    await q(`update users set signup_status = 'approved' where id in ($1,$2)`, [applicant, invitee]);
+  }
+
+  // ── 135 — platform alerts (Phase 3, Batch I) ────────────────────────────────────
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const FILE135 = '135_platform_alerts.sql';
+    const sql135 = fs.readFileSync(path.join(M, FILE135), 'utf8');
+    const applied135 = await (async () => { try { await db.exec(sql135); await db.exec(sql135); return null; } catch (e) { return e; } })();
+    check('135: applies, and applies again', !applied135, applied135 && applied135.message);
+    const asRole = async (role, fn) => {
+      await db.exec(`set role ${role}`);
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const failure = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+    const raise = (key, sev = 'warning', title = 'A title') => asRole('service_role', () =>
+      q(`select re_raise_alert($1, $2, $3, 'database', $4, 'detail') as r`, [key, key.split(':')[0], sev, title]));
+
+    const [{ r: first }] = await raise('job_failed:daily_brief');
+    check('135: a new key opens an alert (opened: true)', first.opened === true && first.status === 'open', JSON.stringify(first));
+    const [{ r: second }] = await raise('job_failed:daily_brief', 'critical', 'Worse');
+    check('135: the same key while open bumps the one alert (opened: false, same id)', second.opened === false && second.id === first.id, JSON.stringify(second));
+    const [row] = await q(`select occurrences, severity, title, status from re_platform_alerts where id = $1`, [first.id]);
+    check('135: …counted, with the current severity and title', row.occurrences === 2 && row.severity === 'critical' && row.title === 'Worse', JSON.stringify(row));
+    const twoLive = await failure(() => q(`insert into re_platform_alerts (alert_key, kind, severity, title) values ('job_failed:daily_brief','job_failed','warning','x')`));
+    check('135: one live alert per key (unique partial index)', twoLive && twoLive.code === '23505');
+    await q(`update re_platform_alerts set status = 'acknowledged', acknowledged_at = now() where id = $1`, [first.id]);
+    const [{ r: acked }] = await raise('job_failed:daily_brief');
+    check('135: an acknowledged alert is still the live one (bumped, not reopened)', acked.opened === false && acked.id === first.id && acked.status === 'acknowledged', JSON.stringify(acked));
+    const badResolve = await failure(() => q(`update re_platform_alerts set status = 'resolved' where id = $1`, [first.id]));
+    check('135: resolved needs its time (and only resolved has one)', badResolve && badResolve.code === '23514');
+    await q(`update re_platform_alerts set status = 'resolved', resolved_at = now() where id = $1`, [first.id]);
+    const [{ r: again }] = await raise('job_failed:daily_brief');
+    check('135: after it resolves, the same problem opens a new alert', again.opened === true && again.id !== first.id, JSON.stringify(again));
+
+    // The email claim and the hourly cap.
+    const claim = (id, cap) => asRole('service_role', () => q(`select re_claim_alert_email($1, $2) as c`, [id, cap]));
+    const ids = [];
+    for (const k of ['db_size', 'storage_size', 'migrations_pending']) ids.push((await raise(k))[0].r.id);
+    const c1 = (await claim(ids[0], 2))[0].c;
+    const c1b = (await claim(ids[0], 2))[0].c;
+    const c2 = (await claim(ids[1], 2))[0].c;
+    const c3 = (await claim(ids[2], 2))[0].c;
+    check('135: the first claim is granted, a second claim of the same alert is "already"', c1 === 'claimed' && c1b === 'already', `${c1} ${c1b}`);
+    check('135: the cap holds: two emails an hour, the third is "capped" and marked so', c2 === 'claimed' && c3 === 'capped'
+      && (await q(`select email_status from re_platform_alerts where id = $1`, [ids[2]]))[0].email_status === 'capped', `${c2} ${c3}`);
+    check('135: each granted claim is a delivery row',
+      (await q(`select count(*)::int as n from re_alert_deliveries where kind = 'alert' and alert_id = any($1::uuid[])`, [ids]))[0].n === 2);
+
+    // One digest per day.
+    await q(`insert into re_alert_deliveries (kind, digest_day) values ('digest', date '2026-12-20')`);
+    const dupDigest = await failure(() => q(`insert into re_alert_deliveries (kind, digest_day) values ('digest', date '2026-12-20')`));
+    check('135: one digest per Lagos day', dupDigest && dupDigest.code === '23505');
+    const digestNoDay = await failure(() => q(`insert into re_alert_deliveries (kind) values ('digest')`));
+    check('135: a digest names its day (and an alert email does not)', digestNoDay && digestNoDay.code === '23514');
+
+    const [{ u }] = await asRole('service_role', () => q(`select re_platform_usage() as u`));
+    check('135: re_platform_usage reports the database size (Storage is null here: the test\'s storage stub has no metadata column)',
+      Number(u.db_bytes) > 0 && u.storage_bytes === null && 'storage_bytes' in u, JSON.stringify(u));
+
+    await asRole('service_role', () => q(`insert into re_process_starts (instance_id, version) values ('test-instance', '1.0.0')`));
+    check('135: a process start is recorded', (await q(`select count(*)::int as n from re_process_starts where instance_id = 'test-instance'`))[0].n === 1);
+
+    for (const role of ['anon', 'authenticated']) {
+      for (const fn of [`re_raise_alert('k','k','warning','database','t','d')`, `re_claim_alert_email('${ids[0]}', 1)`, 're_platform_usage()']) {
+        const call = await failure(() => asRole(role, () => q(`select ${fn}`)));
+        check(`135: ${role} cannot call ${fn.split('(')[0]}`, call && /permission denied/i.test(call.message), call && call.message);
+      }
+      for (const t of ['re_platform_alerts', 're_alert_deliveries', 're_process_starts']) {
+        const read = await failure(() => asRole(role, () => q(`select * from ${t}`)));
+        check(`135: ${role} cannot read ${t}`, read && /permission denied/i.test(read.message));
+      }
+    }
+    for (const t of ['re_platform_alerts', 're_alert_deliveries', 're_process_starts']) {
+      const del = await failure(() => asRole('service_role', () => q(`delete from ${t} where false`)));
+      check(`135: service_role cannot delete from ${t} (append-only)`, del && /permission denied/i.test(del.message));
+      const upd = await failure(() => asRole('service_role', () => q(`update ${t} set id = id where false`)));
+      check(`135: service_role can still update ${t}`, !upd, upd && upd.message);
+    }
+
+    const verify135 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-135-verify.sql'), 'utf8'));
+    check('135: the read-only verification query reports every check true',
+      verify135.length === 8 && verify135.every((r) => r.ok === true), verify135.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
+    check('135: registered in the migrations ledger exactly once',
+      (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE135]))[0].n === 1);
   }
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

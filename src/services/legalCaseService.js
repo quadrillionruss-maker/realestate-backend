@@ -13,10 +13,15 @@ const { escapeHtml } = require('../utils/escapeHtml');
 const { resolveBranding } = require('./brandingService');
 const { fillPlaceholders } = require('./documentService');
 const { uploadPdf } = require('./documentStorage');
-const { contractValue } = require('./restructureService');
+const { contractValue, waivedKobo } = require('./restructureService');
+const { isOpenPastDue, overdueThroughDate } = require('./overdueService');
+const { isInstallmentPlan } = require('./saleKind');
+const { lagosTodayDate, monthStartOfDate } = require('../utils/lagosTime');
+const { toKobo, toNaira } = require('../utils/money');
+const { parseNaira } = require('../utils/amount');
 const { audit, auditSystem } = require('./auditService');
 const projectTimeline = require('./projectTimelineService');
-const notify = require('./notificationService');
+const { lagosToday } = require('./overdueService');
 
 const TEMPLATE_PATH = path.join(__dirname, '../templates/demand_letter.html');
 const STATUSES = ['active', 'settled', 'judgment_obtained', 'withdrawn', 'closed'];
@@ -40,12 +45,12 @@ async function paymentHistory(orgId, reservationId) {
   const { data: reservation, error } = await supabaseAdmin
     .from('re_reservations')
     .select(`
-      id, reserved_at,
+      id, reserved_at, property_type,
       re_customers(full_name, email, phone),
       re_units(unit_number, re_projects(name, location)),
       re_installment_plans(
-        id, status, total_amount, original_total_amount,
-        re_installment_schedule(id, status, amount_due)
+        id, status, total_amount, original_total_amount, carried_amount_paid,
+        re_installment_schedule(id, status, amount_due, due_date)
       )`)
     .eq('id', reservationId)
     .eq('organization_id', orgId)
@@ -60,28 +65,43 @@ async function paymentHistory(orgId, reservationId) {
 
   for (const plan of asArray(reservation.re_installment_plans)) {
     if (plan.status !== 'superseded') totalContracted += contractValue(plan);
-    for (const row of plan.re_installment_schedule || []) {
-      scheduleIds.push(row.id);
-      if (row.status === 'overdue') missedInstallments += 1;
-    }
+    for (const row of plan.re_installment_schedule || []) scheduleIds.push(row.id);
   }
 
-  const { data: payments } = scheduleIds.length
+  const { data: payments, error: payError } = scheduleIds.length
     ? await supabaseAdmin
         .from('re_payments')
-        .select('amount, reallocated_from_payment_id')
+        .select('schedule_id, amount, reallocated_from_payment_id')
         .in('schedule_id', scheduleIds)
         .is('voided_at', null)
     : { data: [] };
+  // A letter demanding money must never be written from a failed read.
+  if (payError) throw payError;
   totalPaid = (payments || [])
     .filter((p) => !p.reallocated_from_payment_id)
     .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+
+  const paidByRow = new Map();
+  for (const p of payments || []) paidByRow.set(p.schedule_id, (paidByRow.get(p.schedule_id) || 0) + Math.round(Number(p.amount || 0) * 100));
+  const waived = waivedKobo(asArray(reservation.re_installment_plans), paidByRow) / 100;
+
+  // Missed = past its cutoff and still owing, on the live plan (overdueService's one definition,
+  // so the letter counts what the screens count). An outright sale has none (saleKind.js).
+  const throughDate = overdueThroughDate();
+  for (const plan of asArray(reservation.re_installment_plans)) {
+    if (plan.status === 'superseded' || !isInstallmentPlan(reservation)) continue;
+    for (const row of plan.re_installment_schedule || []) {
+      if (isOpenPastDue(row, throughDate)
+        && Math.round(Number(row.amount_due || 0) * 100) > (paidByRow.get(row.id) || 0)) missedInstallments += 1;
+    }
+  }
 
   return {
     reservation,
     totalContracted: Math.round(totalContracted * 100) / 100,
     totalPaid: Math.round(totalPaid * 100) / 100,
-    outstanding: Math.max(0, Math.round((totalContracted - totalPaid) * 100) / 100),
+    waived,
+    outstanding: Math.max(0, Math.round((totalContracted - totalPaid - waived) * 100) / 100),
     missedInstallments,
   };
 }
@@ -97,8 +117,10 @@ async function generateDemandLetter(orgId, reservationId) {
   const project = unit.re_projects || {};
 
   const companyName = branding.brand_company_name || branding.company_name || branding.full_name || 'Our Company';
-  const logoUrl = branding.brand_logo_url || branding.logo_url;
-  const logoBlock = (logoUrl && String(logoUrl).startsWith('https://'))
+  // Audit C2-L9: only a file in our own public-assets bucket (brandingService.safeLogoUrl).
+  const { safeLogoUrl } = require('./brandingService');
+  const logoUrl = safeLogoUrl(branding.brand_logo_url) || safeLogoUrl(branding.logo_url);
+  const logoBlock = logoUrl
     ? `<img src="${escapeHtml(logoUrl)}" alt="${escapeHtml(companyName)}">`
     : '';
   const companyAddress = branding.brand_address || branding.address || '';
@@ -124,13 +146,15 @@ async function generateDemandLetter(orgId, reservationId) {
       UNIT_NUMBER: unit.unit_number || '—',
       TOTAL_CONTRACTED: naira(history.totalContracted),
       TOTAL_PAID: naira(history.totalPaid),
+      // Without this line contracted less paid does not equal outstanding.
+      WAIVED_ROW: history.waived > 0 ? `<tr><td>Amount Waived</td><td>${escapeHtml(naira(history.waived))}</td></tr>` : '',
       AMOUNT_OUTSTANDING: naira(history.outstanding),
       MISSED_INSTALLMENTS: String(history.missedInstallments),
     },
-    ['LOGO_BLOCK']
+    ['LOGO_BLOCK', 'WAIVED_ROW']
   );
 
-  return { html, history };
+  return { html, history, branding };
 }
 
 // Renders, stores as an ordinary re_documents row (doc_type 'demand_letter',
@@ -138,8 +162,8 @@ async function generateDemandLetter(orgId, reservationId) {
 // signed-URL path documentService.js already established, rather than a
 // second storage convention for one more PDF type.
 async function storeDemandLetter(orgId, reservationId) {
-  const { html } = await generateDemandLetter(orgId, reservationId);
-  const pdf = await renderHtmlToPdf(html);
+  const { html, branding } = await generateDemandLetter(orgId, reservationId);
+  const pdf = await renderHtmlToPdf(html, { orgId, branding });
   const storagePath = `${orgId}/${reservationId}/demand_letter-${Date.now()}.pdf`;
   await uploadPdf(storagePath, pdf);
 
@@ -157,6 +181,75 @@ async function storeDemandLetter(orgId, reservationId) {
     .single();
   if (error) throw error;
   return data;
+}
+
+// ── The demand letter, prepared after the response (audit C1-L12) ───────────
+// Rendering took over a minute on staging, inside the request that opened the case.
+// It now runs after the response: the case is recorded and answered at once, and
+// the letter appears on the case when it is ready. A failure is audited (so the
+// owner can see it on the case's history) and the case offers "Generate demand
+// letter" again. Returns the background job's promise, for tests; callers do not
+// wait on it. Calls through module.exports so a test can stand in for the render.
+function queueDemandLetter(orgId, reservationId, caseId) {
+  return new Promise((resolve) => setImmediate(resolve)).then(async () => {
+    try {
+      const doc = await module.exports.storeDemandLetter(orgId, reservationId);
+      await auditSystem({
+        orgId, action: 'legal.demand_letter_generated', entityType: 're_legal_cases', entityId: caseId,
+        summary: 'Demand letter generated for the legal case', metadata: { reservation_id: reservationId, document_id: doc?.id || null },
+      });
+      return doc;
+    } catch (err) {
+      console.warn('[legal] could not generate demand letter:', err.message);
+      await auditSystem({
+        orgId, action: 'legal.demand_letter_failed', entityType: 're_legal_cases', entityId: caseId,
+        summary: 'The demand letter could not be generated — use "Generate demand letter" on the case to try again',
+        metadata: { reservation_id: reservationId },
+      });
+      return null;
+    }
+  });
+}
+
+// What the owner may send the buyer once a case is open. A DRAFT: Archta sends
+// nothing (audit C1-L12, ruled — it used to WhatsApp the buyer automatically).
+function draftLegalNotice(customerName) {
+  return `Dear ${customerName || 'Sir/Madam'}, your account has been escalated to legal recovery due to `
+    + 'outstanding arrears. A formal demand letter has been issued. Please contact our office urgently '
+    + 'to resolve this matter.';
+}
+
+// The task that carries the draft, for the person who opened the case. Titled with
+// the case (so two cases for one buyer are two tasks); filed once (the open AI-task
+// title index). Never fails the case: the case is the record that matters.
+async function fileLegalNoticeTask(req, legalCase, customer) {
+  const name = customer?.full_name || 'the buyer';
+  const title = `Legal case opened — decide whether to send ${name} the drafted notice (case ${String(legalCase.id).slice(0, 8)})`;
+  const notes = [
+    'Nothing has been sent to the buyer. Below is a drafted message; review it, and send it yourself by WhatsApp, SMS or letter if and when you decide to — or close this task.',
+    'Drafted message:',
+    draftLegalNotice(customer?.full_name),
+    'The demand letter is being prepared and appears on the legal case (Legal → the case) when it is ready. If it is not there, use "Generate demand letter" on the case.',
+  ].join('\n\n');
+  try {
+    const { data, error } = await supabaseAdmin.from('re_tasks').insert({
+      organization_id: req.orgId,
+      assigned_to: req.userId || null,
+      related_reservation_id: legalCase.reservation_id,
+      title,
+      notes,
+      due_date: lagosToday(),
+      source: 'ai',
+    }).select('id').single();
+    if (error) {
+      if (error.code !== '23505') console.warn('[legal] could not file the drafted-notice task:', error.message);
+      return null;
+    }
+    return data;
+  } catch (err) {
+    console.warn('[legal] could not file the drafted-notice task:', err.message);
+    return null;
+  }
 }
 
 // ── Cases ──────────────────────────────────────────────────────────────
@@ -196,39 +289,21 @@ async function openCase(req, { customerId, reservationId, lawyerName, lawyerPhon
     throw error;
   }
 
-  // Never let a demand letter that fails to render undo the case that was
-  // just opened — the case itself is the record that matters most, the
-  // same "the record is already true" rule paymentEvents.js follows.
-  let demandLetter = null;
-  try {
-    demandLetter = await storeDemandLetter(req.orgId, reservationId);
-  } catch (err) {
-    console.warn('[legal] could not generate demand letter:', err.message);
-  }
-
   audit(req, {
     action: 'legal.case_opened',
     entityType: 're_legal_cases',
     entityId: legalCase.id,
     summary: `Legal case opened for reservation ${reservationId}`,
-    metadata: { customer_id: customerId, reservation_id: reservationId, demand_letter_id: demandLetter?.id || null },
+    metadata: { customer_id: customerId, reservation_id: reservationId, demand_letter: 'queued', buyer_messaged: false },
   });
 
+  // Audit C1-L12 (ruled): no automatic WhatsApp, and no rendering in this request.
+  // The buyer is sent NOTHING; the person who opened the case gets a task with a
+  // drafted message, and the demand letter is prepared after the response.
   const { data: customer } = await supabaseAdmin
-    .from('re_customers').select('full_name, phone').eq('id', customerId).maybeSingle();
-  if (customer?.phone) {
-    await notify.sendWhatsApp({
-      orgId: req.orgId,
-      to: customer.phone,
-      body: `Dear ${customer.full_name}, your account has been escalated to legal recovery due to `
-        + 'outstanding arrears. A formal demand letter has been issued. Please contact our office urgently '
-        + 'to resolve this matter.',
-      template: 'legal_case_opened',
-      relatedType: 're_customers',
-      relatedId: customerId,
-      initiator: 'automated', customerId,
-    });
-  }
+    .from('re_customers').select('full_name').eq('id', customerId).maybeSingle();
+  const task = await fileLegalNoticeTask(req, legalCase, customer);
+  module.exports.queueDemandLetter(req.orgId, reservationId, legalCase.id);
 
   // SECTION 7 (feature expansion) — longitudinal project timeline.
   if (reservation.re_units?.project_id) {
@@ -238,7 +313,18 @@ async function openCase(req, { customerId, reservationId, lawyerName, lawyerPhon
     });
   }
 
-  return { ...legalCase, demand_letter: demandLetter };
+  return { ...legalCase, demand_letter: null, demand_letter_status: 'queued', task_id: task?.id || null };
+}
+
+// "Generate demand letter" on a case (one that failed, or a fresh one after the
+// figures moved). Queued the same way; answers at once.
+async function requestDemandLetter(orgId, caseId) {
+  const { data: legalCase, error } = await supabaseAdmin
+    .from('re_legal_cases').select('id, reservation_id').eq('id', caseId).eq('organization_id', orgId).maybeSingle();
+  if (error) throw error;
+  if (!legalCase) return { notFound: true };
+  module.exports.queueDemandLetter(orgId, legalCase.reservation_id, legalCase.id);
+  return { queued: true, case_id: legalCase.id };
 }
 
 async function listCases(orgId, status = null) {
@@ -294,7 +380,11 @@ async function updateCase(req, id, updates) {
     if (updates[field] !== undefined) patch[field] = updates[field] || null;
   }
   if (updates.demand_letter_sent_at !== undefined) patch.demand_letter_sent_at = updates.demand_letter_sent_at || null;
-  if (updates.settlement_amount !== undefined) patch.settlement_amount = updates.settlement_amount ?? null;
+  // Blank or null clears it; anything given follows the one amount rule (zero is a real settlement:
+  // "withdrawn, nothing paid").
+  if (updates.settlement_amount !== undefined) {
+    patch.settlement_amount = parseNaira(updates.settlement_amount, { field: 'settlement_amount', allowZero: true, required: false });
+  }
   if (updates.settlement_date !== undefined) patch.settlement_date = updates.settlement_date || null;
   if (updates.court_dates !== undefined) {
     if (!Array.isArray(updates.court_dates)) {
@@ -360,22 +450,20 @@ async function summary(orgId) {
     }
   }
 
-  const monthStart = new Date();
-  monthStart.setUTCDate(1);
-  const monthStartIso = monthStart.toISOString().slice(0, 10);
+  // The first of the current LAGOS month (lagosTime.js), not the UTC one.
+  const monthStartIso = monthStartOfDate(lagosTodayDate());
   const settledThisMonth = rows.filter((c) => c.status === 'settled'
     && c.settlement_date && c.settlement_date >= monthStartIso);
 
   return {
     active_count: active.length,
-    total_in_dispute: Math.round(totalInDispute * 100) / 100,
+    total_in_dispute: toNaira(toKobo(totalInDispute)),
     settled_this_month_count: settledThisMonth.length,
-    settled_this_month_amount: Math.round(
-      settledThisMonth.reduce((sum, c) => sum + Number(c.settlement_amount || 0), 0) * 100
-    ) / 100,
+    settled_this_month_amount: toNaira(settledThisMonth.reduce((sum, c) => sum + toKobo(c.settlement_amount || 0), 0)),
   };
 }
 
 module.exports = {
   STATUSES, openCase, listCases, getCase, updateCase, summary, generateDemandLetter, storeDemandLetter, paymentHistory,
+  queueDemandLetter, requestDemandLetter, draftLegalNotice,
 };

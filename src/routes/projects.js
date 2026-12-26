@@ -1,7 +1,10 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { requirePermission } = require('../middleware/rbac');
+const { can, requirePermission, ownIdsAmong } = require('../middleware/rbac');
+const { redactMoney } = require('../utils/moneyRedaction');
+const { requireRoom } = require('../middleware/entitlements');
+const entitlements = require('../services/entitlements');
 const { audit } = require('../services/auditService');
 const construction = require('../services/constructionService');
 const contractors = require('../services/contractorService');
@@ -58,7 +61,7 @@ router.get('/', requirePermission('inventory.read'), async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-router.post('/', requirePermission('inventory.write'), async (req, res, next) => {
+router.post('/', requirePermission('inventory.write'), requireRoom('projects'), async (req, res, next) => {
   try {
     const { name, location, total_units, status } = req.body || {};
     if (!name) return res.status(400).json({ error: 'name is required' });
@@ -69,18 +72,24 @@ router.post('/', requirePermission('inventory.write'), async (req, res, next) =>
       return res.status(400).json({ error: 'total_units must be a non-negative number' });
     }
 
-    const { data, error } = await supabaseAdmin
-      .from('re_projects')
-      .insert({
-        organization_id: req.orgId,
-        name,
-        location: location || null,
-        total_units: total_units ?? null,
-        status: status || 'active',
-      })
-      .select()
-      .single();
-    if (error) throw error;
+    const row = {
+      organization_id: req.orgId,
+      name,
+      location: location || null,
+      total_units: total_units ?? null,
+      status: status || 'active',
+    };
+    // requireRoom answers the usual refusal early; the write itself is counted and made under
+    // one lock (audit C1-L4, migrations/131), so two adds at the limit cannot both get in.
+    const written = await entitlements.writeWithinLimit(req.orgId, 'projects', {
+      rows: [row],
+      fallback: async () => {
+        const r = await supabaseAdmin.from('re_projects').insert(row).select();
+        return { data: r.data, error: r.error };
+      },
+    });
+    if (written.error) throw written.error;
+    const data = written.data[0];
 
     // A project is the root of the deepest soft-delete cascade in the schema
     // (units → reservations → plans → schedule → payments/documents all hang
@@ -186,14 +195,20 @@ router.get('/:id/milestones', requirePermission('inventory.read'), async (req, r
 });
 
 // SECTION 7 (feature expansion) — longitudinal project timeline. Same
-// inventory.read tier as milestones just above: a full operational history
-// (reservations, payments, defaults/recoveries, restructures, documents,
-// legal action, handovers, completion) is descriptive, not a financial
-// amount gated behind financial.view the way a naira figure would be.
+// inventory.read tier as milestones just above. Its events name buyers and
+// carry amounts (a payment's amount, a plan total, a restructured balance), so
+// what it returns is screened per caller (audit C1-M4, C1-M5): a Sales
+// Executive sees the events of their own book plus the project's own events,
+// and a role without financial.view sees no figure.
 router.get('/:id/timeline', requirePermission('inventory.read'), async (req, res, next) => {
   try {
     if (!(await assertProjectInOrg(req, res))) return;
-    res.json(await projectTimeline.getTimeline(req.orgId, req.params.id));
+    const events = await projectTimeline.getTimeline(req.orgId, req.params.id);
+    const own = await ownIdsAmong(req, {
+      reservationIds: events.map((e) => e.event_data?.reservation_id),
+      customerIds: events.map((e) => e.event_data?.customer_id),
+    });
+    res.json(projectTimeline.screenTimeline(events, { own, canSeeMoney: can(req, 'financial.view') }));
   } catch (e) { next(e); }
 });
 
@@ -204,7 +219,9 @@ router.get('/:id/timeline', requirePermission('inventory.read'), async (req, res
 router.get('/:id/summary', requirePermission('inventory.read'), async (req, res, next) => {
   try {
     if (!(await assertProjectInOrg(req, res))) return;
-    res.json(await getProjectSummary(req.orgId, req.params.id));
+    const summary = await getProjectSummary(req.orgId, req.params.id);
+    // The narrative and key_metrics quote what the project collected, in naira.
+    res.json(summary && !can(req, 'financial.view') ? redactMoney(summary) : summary);
   } catch (e) { next(e); }
 });
 

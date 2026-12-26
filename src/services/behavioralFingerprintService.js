@@ -9,6 +9,7 @@
 // migrations/057) already are that exact concept. See migrations/074's own
 // header for the full reasoning. recompute() below reads those two columns
 // straight through rather than re-deriving them.
+const { isUndated } = require('../utils/paidDate');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosParts } = require('./overdueService');
 const creditScore = require('./creditScoreService');
@@ -154,7 +155,7 @@ async function loadFingerprintInputs(orgId, customerId) {
   if (outErr) throw outErr;
 
   return {
-    payments: (payments || []).filter((p) => p.paid_at),
+    payments: (payments || []).filter((p) => p.paid_at && !isUndated(p)),
     promiseBreakdown,
     paidOutcomes: outcomes || [],
   };

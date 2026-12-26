@@ -2,8 +2,9 @@
 //
 // Two channels, both optional:
 //   email → Resend  (RESEND_API_KEY + RESEND_FROM)
-//   sms   → Termii  (TERMII_API_KEY) — Nigerian provider, local support,
-//                    materially cheaper than Twilio for +234 traffic
+//   sms   → Termii  — the WORKSPACE'S OWN key and sender ID only (#19, audit C2-H2).
+//                    There is no platform SMS account: without its own key a
+//                    workspace sends no SMS, and each attempt is logged 'skipped'.
 //
 // THREE RULES, all of them about not making things worse:
 //
@@ -27,6 +28,39 @@ const { decrypt } = require('../utils/credentials');
 const featureUsage = require('./featureUsageService');
 const policy = require('./whatsappPolicy');
 const automation = require('./whatsappAutomationService');
+
+// Audit C2-L1 — quiet hours and the per-buyer daily cap. Asked only for a send whose
+// caller passed `automation` (and a customerId): see quietHoursService for which those
+// are. Lazily required: quietHoursService reads overdueService, which is not needed by
+// every caller of this file.
+// Returns { stop: result } when the message must not go now (held or over the cap, and
+// logged), or { log } — fields for the re_notifications row of the send that follows.
+async function automationGuard({ base, customerId, automation: auto, subject = null, body, channel }) {
+  if (!auto || !customerId) return { log: {} };
+  const quiet = require('./quietHoursService');
+  let decision;
+  try {
+    decision = await quiet.guard({
+      orgId: base.organization_id, customerId, channel, subject, body,
+      template: base.template, relatedType: base.related_type, relatedId: base.related_id, automation: auto,
+    });
+  } catch (err) {
+    // Could not hold it for the morning (the queue write failed) or count the buyer's day:
+    // it must not go out unchecked. Logged as failed, with the reason.
+    const reason = `quiet hours or the daily limit could not be checked: ${err.message}`;
+    await record({ ...base, status: 'failed', error: reason, customer_id: customerId, automated: true });
+    return { stop: { status: 'failed', reason } };
+  }
+  if (decision.action === 'held') {
+    return { stop: { status: 'held', reason: 'quiet hours', held_id: decision.id, send_at: decision.send_at } };
+  }
+  if (decision.action === 'capped') {
+    const reason = `daily limit of ${quiet.DAILY_CAP} automated messages to this buyer reached`;
+    await record({ ...base, status: 'skipped', error: reason, ...decision.log });
+    return { stop: { status: 'skipped', reason, code: 'daily_cap' } };
+  }
+  return { log: decision.log || {} };
+}
 
 const RESEND_URL = 'https://api.resend.com/emails';
 const TERMII_URL = 'https://api.ng.termii.com/api/sms/send';
@@ -62,31 +96,52 @@ async function resolveResendCredentials(orgId) {
   return { apiKey: env.resend.apiKey || null, from: env.resend.from || null, error: null };
 }
 
-// Same shape again for Termii: a workspace's own account and sender ID send
-// payment reminders and overdue texts as itself; absent, it keeps using the
-// platform's, exactly as before this feature existed. Same non-throwing
-// decrypt-failure handling as Resend above, for the same reason — sendSms
-// below must never fail the request that triggered it.
+// Termii: the workspace's OWN account and sender ID, or no SMS at all (#19, audit C2-H2).
+// There used to be a fallback to the platform's TERMII_API_KEY, which let any new
+// account send bulk SMS at the platform's expense and under its name; it is gone, and
+// env.js no longer reads the key. A workspace's key without its own sender ID is not
+// enough either: the platform's sender ID is not registered on the workspace's account.
+//
+//   { apiKey, senderId }            send
+//   { missing: <sentence> }         not set up: the attempt is 'skipped' with that sentence
+//   { error: <sentence> }           set up but unreadable: the attempt is 'failed'
+//
+// Never throws (sendSms must never fail the request that triggered it).
+const SMS_NEEDS_KEY = 'Add your Termii key in Settings to send SMS';
+const SMS_NEEDS_SENDER = 'Add your Termii sender ID in Settings to send SMS';
+
 async function resolveTermiiCredentials(orgId) {
-  const { data } = await supabaseAdmin
+  const none = { apiKey: null, senderId: null };
+  const { data, error: readError } = await supabaseAdmin
     .from('re_org_settings')
     .select('termii_api_key_encrypted, termii_sender_id')
     .eq('organization_id', orgId)
     .maybeSingle();
-
-  if (data?.termii_api_key_encrypted) {
-    try {
-      return {
-        apiKey: decrypt(data.termii_api_key_encrypted),
-        senderId: data.termii_sender_id || env.termii.senderId,
-        error: null,
-      };
-    } catch (err) {
-      console.error('[notify] could not decrypt org Termii key:', err.message);
-      return { apiKey: null, senderId: null, error: "This workspace's SMS key could not be read." };
-    }
+  if (readError) {
+    console.error('[notify] could not read the workspace SMS settings:', readError.message);
+    return { ...none, error: 'The SMS settings could not be read.', missing: null };
   }
-  return { apiKey: env.termii.apiKey || null, senderId: env.termii.senderId || null, error: null };
+
+  if (!data?.termii_api_key_encrypted) return { ...none, error: null, missing: SMS_NEEDS_KEY };
+  let apiKey;
+  try {
+    apiKey = decrypt(data.termii_api_key_encrypted);
+  } catch (err) {
+    console.error('[notify] could not decrypt org Termii key:', err.message);
+    return { ...none, error: "This workspace's SMS key could not be read.", missing: null };
+  }
+  const senderId = String(data.termii_sender_id || '').trim();
+  if (!apiKey) return { ...none, error: null, missing: SMS_NEEDS_KEY };
+  if (!senderId) return { ...none, error: null, missing: SMS_NEEDS_SENDER };
+  return { apiKey, senderId, error: null, missing: null };
+}
+
+// Can this workspace send SMS at all? For the screens and for refusing a campaign before
+// it is claimed. { available, reason } — reason is the sentence to show.
+async function smsAvailability(orgId) {
+  const { apiKey, error, missing } = await resolveTermiiCredentials(orgId);
+  if (apiKey) return { available: true, reason: null };
+  return { available: false, reason: missing || error };
 }
 
 // WhatsApp (Meta Cloud API) — the third provider, and the one with NO
@@ -123,63 +178,54 @@ async function resolveWhatsAppCredentials(orgId) {
   }
 }
 
-// AUDIT FIX (Security #1) — every App Secret this deployment knows about:
-// the platform's own (env.whatsapp.appSecret), plus every workspace's own
-// (migrations/063). Same "try every known key" shape as
-// paystackService.allConfiguredSecretKeys, for the same reason: one shared
-// webhook URL, verified against whichever App actually signed the delivery,
-// not a single key assumed in advance.
-async function allConfiguredWhatsAppAppSecrets() {
-  const entries = [];
-  if (env.whatsapp.appSecret) entries.push({ secret: env.whatsapp.appSecret, orgId: null });
-
-  const { data } = await supabaseAdmin
+// Audit C2-H1 (Phase 2 #17) — which App Secrets may sign a delivery for ONE
+// workspace's number. This used to be "every App Secret any workspace ever
+// saved", and an owner can save any string as their "App Secret": workspace A
+// signed a forged message with its own and named workspace B's number, and B's
+// buyer was opted out (or back in). And when no secret was saved anywhere,
+// unsigned messages were let through.
+//
+// Now, for the workspace the message's own phone_number_id belongs to:
+//   * its own App Secret, if it saved one — its number is on its own Meta App,
+//     and nothing else signs for it (not even the platform's);
+//   * otherwise the platform's (WHATSAPP_APP_SECRET), which only the operator
+//     holds and no workspace can set;
+//   * otherwise nothing: the delivery is refused.
+// A saved secret that cannot be decrypted is refused too, never replaced by the
+// platform's. A query error throws (the caller answers 503, so Meta retries).
+async function whatsAppSecretsForOrg(orgId) {
+  const { data, error } = await supabaseAdmin
     .from('re_org_settings')
-    .select('organization_id, whatsapp_app_secret_encrypted')
-    .not('whatsapp_app_secret_encrypted', 'is', null);
-
-  for (const row of data || []) {
+    .select('whatsapp_app_secret_encrypted')
+    .eq('organization_id', orgId)
+    .maybeSingle();
+  if (error) throw error;
+  if (data?.whatsapp_app_secret_encrypted) {
     try {
-      const secret = decrypt(row.whatsapp_app_secret_encrypted);
-      if (secret) entries.push({ secret, orgId: row.organization_id });
+      const secret = decrypt(data.whatsapp_app_secret_encrypted);
+      return secret ? [secret] : [];
     } catch (err) {
-      // One workspace's corrupted secret must not take down webhook
-      // processing for every other workspace — skip it, log it, move on.
-      console.warn('[notify] skipping an org WhatsApp app secret that failed to decrypt:', err.message);
+      console.warn('[notify] a workspace WhatsApp App Secret could not be decrypted; its deliveries are refused:', err.message);
+      return [];
     }
   }
-  return entries;
+  return env.whatsapp.appSecret ? [env.whatsapp.appSecret] : [];
+}
+
+// Can replies to this workspace's number be verified at all? (Automatic sending
+// is not switched on without it: a buyer's STOP would be refused.)
+function whatsAppInboundVerifiable(row) {
+  return Boolean(row?.whatsapp_app_secret_encrypted) || Boolean(env.whatsapp.appSecret);
 }
 
 // Meta signs the raw body as HMAC-SHA256, sent as X-Hub-Signature-256 in the
-// literal form "sha256=<hex>" — unlike Paystack's bare hex, the prefix has
-// to be stripped before the timing-safe comparison, not treated as part of
-// the digest.
-//
-// Returns { verified, hasAnySecretConfigured } rather than a bare boolean:
-// a deployment (or a single workspace) that has not yet entered an App
-// Secret has nothing to verify against, and rejecting every inbound message
-// the moment this code ships — before anyone has had a chance to configure
-// the new credential — would silently break the whole WhatsApp bot for
-// every existing integration. The caller reads hasAnySecretConfigured to
-// tell "nothing to check against yet" apart from "checked, and it failed."
-async function verifyWhatsAppWebhookSignature(rawBody, signatureHeader) {
-  const secrets = await allConfiguredWhatsAppAppSecrets();
-  if (!secrets.length) return { verified: false, hasAnySecretConfigured: false };
-  if (!signatureHeader || !signatureHeader.startsWith('sha256=')) {
-    return { verified: false, hasAnySecretConfigured: true };
-  }
-
+// literal form "sha256=<hex>" — unlike Paystack's bare hex, the prefix has to
+// be stripped before the timing-safe comparison. Pure.
+function whatsAppSignatureMatches(rawBody, signatureHeader, secret) {
+  if (!secret || typeof signatureHeader !== 'string' || !signatureHeader.startsWith('sha256=')) return false;
   const provided = Buffer.from(signatureHeader.slice('sha256='.length), 'utf8');
-  for (const { secret } of secrets) {
-    const expected = Buffer.from(
-      crypto.createHmac('sha256', secret).update(rawBody).digest('hex'), 'utf8'
-    );
-    if (expected.length === provided.length && crypto.timingSafeEqual(expected, provided)) {
-      return { verified: true, hasAnySecretConfigured: true };
-    }
-  }
-  return { verified: false, hasAnySecretConfigured: true };
+  const expected = Buffer.from(crypto.createHmac('sha256', secret).update(rawBody).digest('hex'), 'utf8');
+  return expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
 }
 
 // ── Phone numbers ──────────────────────────────────────────────────────────
@@ -193,6 +239,7 @@ async function verifyWhatsAppWebhookSignature(rawBody, signatureHeader) {
 // number from another country, written with a + or 00, goes out as its country
 // code and number. Everything else is refused.
 const phoneRules = require('../utils/phone');
+const { redactLinkTokens } = require('../utils/linkTokens');
 
 // Digits a message may go to: 234 + 10 for a Nigerian number, country code +
 // number for a plausible international one, null for anything else.
@@ -212,7 +259,8 @@ function resolveRecipient(to) {
 
 async function record(entry) {
   try {
-    await supabaseAdmin.from('re_notifications').insert(entry);
+    // Every channel's log goes through here: a sign-in link is sent, never kept.
+    await supabaseAdmin.from('re_notifications').insert({ ...entry, body: redactLinkTokens(entry.body) });
   } catch (err) {
     // The log failing must not take the caller down with it.
     console.warn('[notify] could not write notification log:', err.message);
@@ -249,13 +297,20 @@ async function sendEmail({
   attachments = null,
   relatedType = null,
   relatedId = null,
+  // What the email log keeps, when the sent body carries something it must not (a link that
+  // is itself a credential). Defaults to the body sent.
+  logText = null,
+  // Audit C2-L1: an automated message to a buyer — held in quiet hours, and counted (and,
+  // with capped, limited) per buyer per day. See quietHoursService.
+  automation = null,
+  customerId = null,
 }) {
   const base = {
     organization_id: orgId,
     channel: 'email',
     recipient: String(to || ''),
     subject: subject || null,
-    body: text || stripTags(html || ''),
+    body: logText || text || stripTags(html || ''),
     template,
     related_type: relatedType,
     related_id: relatedId,
@@ -275,6 +330,10 @@ async function sendEmail({
     await record({ ...base, status: 'skipped', error: 'RESEND_API_KEY or RESEND_FROM not configured' });
     return { status: 'skipped', reason: 'email not configured' };
   }
+
+  const gate = await automationGuard({ base, customerId, automation, subject, body: html || text, channel: 'email' });
+  if (gate.stop) return gate.stop;
+  Object.assign(base, gate.log);
 
   try {
     const payload = {
@@ -319,6 +378,35 @@ async function sendEmail({
     return { status: 'sent', id: body.id || null };
   } catch (err) {
     await record({ ...base, status: 'failed', error: err.message });
+    return { status: 'failed', reason: err.message };
+  }
+}
+
+// A message from the platform to its own operator (sign-up approval, migrations/134): the
+// platform's RESEND_API_KEY / RESEND_FROM only — never a workspace's key — and never written
+// to re_notifications, which is a workspace's own activity log (an applicant would otherwise
+// see the operator's address in their Settings → Activity). The caller stores the outcome.
+// Never throws: { status: 'sent' | 'failed' | 'skipped', reason?, id? }.
+async function sendPlatformEmail({ to, subject, text, html }) {
+  if (!to) return { status: 'skipped', reason: 'no recipient' };
+  const apiKey = env.resend.apiKey || null;
+  const from = env.resend.from || null;
+  if (!apiKey || !from) return { status: 'skipped', reason: 'RESEND_API_KEY or RESEND_FROM not configured' };
+  try {
+    const response = await fetchWithTimeout(
+      RESEND_URL,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from, to: [String(to)], subject: subject || '(no subject)', text: text || undefined, html: html || undefined }),
+      },
+      SEND_TIMEOUT_MS,
+      'Resend'
+    );
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) return { status: 'failed', reason: body.message || `Resend returned ${response.status}` };
+    return { status: 'sent', id: body.id || null };
+  } catch (err) {
     return { status: 'failed', reason: err.message };
   }
 }
@@ -368,7 +456,7 @@ async function sendTestEmail({ apiKey, from, to }) {
 }
 
 // ── SMS ────────────────────────────────────────────────────────────────────
-async function sendSms({ orgId, to, body, template = null, relatedType = null, relatedId = null }) {
+async function sendSms({ orgId, to, body, template = null, relatedType = null, relatedId = null, automation = null, customerId = null }) {
   const { recipient, reason: skipReason, log: logSkip } = resolveRecipient(to);
   const base = {
     organization_id: orgId,
@@ -386,17 +474,23 @@ async function sendSms({ orgId, to, body, template = null, relatedType = null, r
     return { status: 'skipped', reason: skipReason };
   }
 
-  const { apiKey, senderId, error } = await resolveTermiiCredentials(orgId);
+  const { apiKey, senderId, error, missing } = await resolveTermiiCredentials(orgId);
 
   if (error) {
     await record({ ...base, status: 'failed', error });
     return { status: 'failed', reason: error };
   }
 
-  if (!apiKey || !senderId) {
-    await record({ ...base, status: 'skipped', error: 'TERMII_API_KEY not configured' });
-    return { status: 'skipped', reason: 'sms not configured' };
+  // No key of the workspace's own: nothing is sent, and the log says what to do.
+  if (missing || !apiKey || !senderId) {
+    const reason = missing || SMS_NEEDS_KEY;
+    await record({ ...base, status: 'skipped', error: reason });
+    return { status: 'skipped', reason };
   }
+
+  const gate = await automationGuard({ base, customerId, automation, body, channel: 'sms' });
+  if (gate.stop) return gate.stop;
+  Object.assign(base, gate.log);
 
   try {
     const response = await fetchWithTimeout(
@@ -516,6 +610,15 @@ async function prepareWhatsAppSend({ orgId, to, initiator, customerId, base }) {
   }
 
   const kind = policy.normaliseInitiator(initiator);
+  // Plans: WhatsApp is a Growth feature. A workspace whose plan does not include it (or whose
+  // subscription has lapsed) sends nothing here — not automatic, not staff-initiated. The one
+  // exception is the confirmation of a buyer's own STOP / START, which is a legal courtesy and
+  // goes out on any plan.
+  if (kind !== 'compliance' && !(await require('./entitlements').backgroundAllows(orgId, 'whatsapp'))) {
+    const reason = "WhatsApp is not included in this workspace's current plan.";
+    await record({ ...entry, status: 'skipped', error: reason });
+    return { result: { status: 'skipped', reason, code: 'plan_feature_locked' } };
+  }
   const connected = Boolean(creds.token && creds.phoneNumberId);
   const workspace = { connected, automationEnabled: false };
   let customer = null;
@@ -570,7 +673,7 @@ async function deliverWhatsApp({ orgId, recipient, creds, entry, message }) {
   }
 }
 
-async function sendWhatsApp({ orgId, to, body, template = null, relatedType = null, relatedId = null, initiator = 'automated', customerId = null }) {
+async function sendWhatsApp({ orgId, to, body, template = null, relatedType = null, relatedId = null, initiator = 'automated', customerId = null, automation = null }) {
   const base = {
     organization_id: orgId,
     channel: 'whatsapp',
@@ -582,8 +685,14 @@ async function sendWhatsApp({ orgId, to, body, template = null, relatedType = nu
   };
   const prepared = await prepareWhatsAppSend({ orgId, to, initiator, customerId, base });
   if (prepared.result) return prepared.result;
+  // Only a send the caller marked as automated (C2-L1); a buyer_reply, compliance or staff
+  // send is never held or capped.
+  const gate = policy.normaliseInitiator(initiator) === 'automated'
+    ? await automationGuard({ base, customerId, automation, body, channel: 'whatsapp' })
+    : { log: {} };
+  if (gate.stop) return gate.stop;
   return deliverWhatsApp({
-    orgId, recipient: prepared.recipient, creds: prepared.creds, entry: prepared.entry,
+    orgId, recipient: prepared.recipient, creds: prepared.creds, entry: { ...prepared.entry, ...gate.log },
     message: { type: 'text', text: { body: String(body || '') } },
   });
 }
@@ -749,6 +858,7 @@ async function resolveEmailContent(orgId, templateType, variables, fallback) {
 
 module.exports = {
   sendEmail,
+  sendPlatformEmail,
   sendSms,
   sendWhatsApp,
   sendWhatsAppDocument,
@@ -757,8 +867,13 @@ module.exports = {
   sendTestSms,
   resolveResendCredentials,
   resolveTermiiCredentials,
+  smsAvailability,
+  SMS_NEEDS_KEY,
+  SMS_NEEDS_SENDER,
   resolveWhatsAppCredentials,
-  verifyWhatsAppWebhookSignature,
+  whatsAppSecretsForOrg,
+  whatsAppSignatureMatches,
+  whatsAppInboundVerifiable,
   emailShell,
   normalizeNigerianPhone,
   naira,

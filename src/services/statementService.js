@@ -38,12 +38,14 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const { renderHtmlToPdf } = require('./pdfAdapter');
 const { resolveBranding, safeLogoUrl, contactLine } = require('./brandingService');
 const { fillPlaceholders } = require('./documentService');
-const { contractValue } = require('./restructureService');
+const { contractValue, waivedKobo } = require('./restructureService');
 const {
   lagosToday, describeDue, summarizeOverdue, isLiveReceivable, isOpenPastDue, overdueThroughDate,
 } = require('./overdueService');
+const { isInstallmentPlan } = require('./saleKind');
 const { escapeHtml } = require('../utils/escapeHtml');
 const { toKobo, toNaira } = require('../utils/money');
+const { isUndated } = require('../utils/paidDate');
 
 const TEMPLATE_PATH = path.join(__dirname, '../templates/statement_of_account.html');
 
@@ -67,9 +69,9 @@ function formatKobo(kobo) {
 
 // Lagos, not the server's timezone — a payment at 23:30 UTC is already
 // tomorrow in Lagos (same fix the receipt carries).
-const formatDate = (value) => new Date(value).toLocaleDateString('en-GB', {
+const formatDate = (value) => (isUndated(value) ? 'Date unknown' : new Date(value).toLocaleDateString('en-GB', {
   day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Africa/Lagos',
-});
+}));
 
 // ── Loading ───────────────────────────────────────────────────────────────
 // One reservation plus every plan and payment under it. `customerId` pins the
@@ -85,7 +87,7 @@ async function loadStatementData(orgId, reservationId, { customerId = null, sale
       re_customers(full_name),
       re_units(unit_number, unit_type, re_projects(name, location)),
       re_installment_plans(
-        id, status, total_amount, original_total_amount, number_of_installments, frequency, start_date,
+        id, status, total_amount, original_total_amount, carried_amount_paid, number_of_installments, frequency, start_date,
         re_installment_schedule(id, installment_number, due_date, amount_due, status, paid_at)
       )`)
     .eq('id', reservationId)
@@ -142,7 +144,6 @@ function computeStatement({ reservation, payments }, { now = new Date() } = {}) 
   const paidKobo = payments
     .filter((p) => isLive(p) && !isMoved(p))
     .reduce((sum, p) => sum + toKobo(p.amount), 0);
-  const balanceKobo = Math.max(0, contractKobo - paidKobo);
 
   // What each installment has received. This one DOES include moved credit —
   // it is what makes the destination row covered (applyPaymentsToSchedule).
@@ -152,6 +153,10 @@ function computeStatement({ reservation, payments }, { now = new Date() } = {}) 
     receivedByRow.set(p.schedule_id, (receivedByRow.get(p.schedule_id) || 0) + toKobo(p.amount));
   }
 
+  // Waived money is not owed (restructureService.waivedKobo).
+  const waived = waivedKobo(plans, receivedByRow);
+  const balanceKobo = Math.max(0, contractKobo - paidKobo - waived);
+
   // Past due: the same function the dashboard tile and the forecast use, over
   // the rows of live receivables only.
   const receivableRows = [];
@@ -159,8 +164,10 @@ function computeStatement({ reservation, payments }, { now = new Date() } = {}) 
     if (!isLiveReceivable(plan.status, reservation.status)) continue;
     for (const row of plan.re_installment_schedule || []) receivableRows.push(row);
   }
+  // An outright sale is never overdue (saleKind.js): the statement shows its pay-by date and what is
+  // still to pay, not "Past due".
   const overdue = summarizeOverdue(
-    receivableRows,
+    isInstallmentPlan(reservation) ? receivableRows : [],
     payments.filter(isLive).map((p) => ({ schedule_id: p.schedule_id, amount: p.amount })),
     { now },
   );
@@ -179,7 +186,7 @@ function computeStatement({ reservation, payments }, { now = new Date() } = {}) 
         // A row still 'pending' past its cutoff (the sweep has not run yet) is
         // overdue money and is counted as such in the Past due box; the status
         // column must not say otherwise.
-        status: isOpenPastDue(row, throughDate) ? 'overdue' : row.status,
+        status: isInstallmentPlan(reservation) && isOpenPastDue(row, throughDate) ? 'overdue' : (row.status === 'overdue' && !isInstallmentPlan(reservation) ? 'pending' : row.status),
         due_kobo: dueKobo,
         paid_kobo: got,
         outstanding_kobo: row.status === 'waived' || row.status === 'paid' ? 0 : Math.max(0, dueKobo - got),
@@ -212,6 +219,7 @@ function computeStatement({ reservation, payments }, { now = new Date() } = {}) 
     contract_kobo: contractKobo,
     paid_kobo: paidKobo,
     balance_kobo: balanceKobo,
+    waived_kobo: waived,
     overdue_kobo: overdue.kobo,
     overdue_count: overdue.count,
     next_due: next,
@@ -237,6 +245,9 @@ function scheduleBlock(figures) {
   return `<table class="ledger"><thead><tr>
       <th>#</th><th>Due</th><th class="num">Amount due</th><th class="num">Received</th><th class="num">Outstanding</th><th>Status</th>
     </tr></thead><tbody>${rows}</tbody></table>`
+    + (figures.waived_kobo > 0
+      ? `<p class="note">${formatKobo(figures.waived_kobo)} of this contract was waived and is not owed.</p>`
+      : '')
     + (figures.has_restructure
       ? '<p class="note">This plan was renegotiated. Payments made under the earlier plan are included in the history below and in the total paid.</p>'
       : '');
@@ -272,7 +283,7 @@ function buildStatementHtml({ reservation, figures, branding = {}, today = lagos
   const rental = reservation.property_type === 'rental';
 
   const companyName = branding.company_name || branding.brand_company_name || branding.full_name || 'Our Company';
-  const logo = safeLogoUrl(branding.logo_url || branding.brand_logo_url);
+  const logo = safeLogoUrl(branding.logo_url) || safeLogoUrl(branding.brand_logo_url);
   const headerBlock = `<div class="company">${escapeHtml(companyName)}</div>`
     + (logo ? `<img src="${escapeHtml(logo)}" alt="${escapeHtml(companyName)}">` : '');
   const footerBlock = [
@@ -281,8 +292,12 @@ function buildStatementHtml({ reservation, figures, branding = {}, today = lagos
       + 'Installments fall due by the cutoff stated against each date.',
   ].filter(Boolean).join(' · ');
 
+  // An outright buyer is told the amount to pay and the date to pay it by — never a "next
+  // payment" and never "due", which belong to installments (saleKind.js).
   const nextDueBlock = figures.next_due
-    ? `<p class="note">Next ${rental ? 'rent' : 'payment'}: ${formatKobo(figures.next_due.outstanding_kobo)}, due ${escapeHtml(figures.next_due.due_label)}.</p>`
+    ? (!isInstallmentPlan(reservation)
+      ? `<p class="note">Amount to pay: ${formatKobo(figures.next_due.outstanding_kobo)}, to be paid by ${escapeHtml(figures.next_due.due_label)}.</p>`
+      : `<p class="note">Next ${rental ? 'rent' : 'payment'}: ${formatKobo(figures.next_due.outstanding_kobo)}, due ${escapeHtml(figures.next_due.due_label)}.</p>`)
     : '';
 
   const html = fillPlaceholders(
@@ -331,7 +346,7 @@ async function generateStatement(orgId, reservationId, scope = {}) {
 
   let pdf;
   try {
-    pdf = await renderHtmlToPdf(html);
+    pdf = await renderHtmlToPdf(html, { orgId, branding });
   } catch (err) {
     console.warn('[statement] PDF render failed:', err.message);
     throw Object.assign(

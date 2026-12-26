@@ -30,13 +30,21 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { quiesce } = require('./support/quiesce'); // wait for background work before deleting (support/quiesce.js)
+const { approveIfPending } = require('./support/signupApproval');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
+// A plan that starts 30 days after today in Lagos, so its first installment is always in the
+// future. A fixed date here turned this suite red once that date passed.
+const { lagosDateOf, addDays } = require('../../src/utils/lagosTime');
+const FUTURE_START = addDays(lagosDateOf(new Date()), 30);
 const { chromium } = require(path.join(REPO, 'node_modules', 'playwright'));
 const OUT = path.join(REPO, 'test-results', 'e2e'); // git-ignored
 fs.mkdirSync(OUT, { recursive: true });
-const PROD_REF = 'zerxjalgbsftiwhtiaim';
+const projectRefs = require('../../src/config/projectRefs'); // the ONE place the project refs are written (src/config/projectRefs.js)
+const { stagingChildEnv } = require('../../src/config/stagingGuard'); // a staging server must not inherit production's keys (item 6)
+const PROD_REF = projectRefs.PRODUCTION_REF;
 const PORT = 4001;
 const BASE = `http://localhost:${PORT}`;
 const API = `${BASE}/api`;
@@ -102,12 +110,12 @@ function expectOk(r, what) {
     }
     server = spawn(process.execPath, ['-r', 'dotenv/config', 'server.js'], {
       cwd: REPO,
-      env: {
-        ...process.env, PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging',
-        RE_DISABLE_CRON: 'true', ADMIN_SECRET, NODE_ENV: 'development',
+      env: stagingChildEnv(process.env, {
+         PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging',
+        RE_DISABLE_CRON: 'true', SIGNUP_LIMIT_PER_IP_PER_HOUR: '1000', ADMIN_SECRET, NODE_ENV: 'development',
         // localhost:4001 is not in server.js's DEV_ORIGINS; allow it for this process only.
         ALLOWED_ORIGINS: BASE,
-      },
+      }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     server.stdout.on('data', (d) => { serverLog += d; });
@@ -128,6 +136,7 @@ function expectOk(r, what) {
     const reg = expectOk(await api('POST', '/auth/register', {
       body: { email, password, full_name: 'E2E Tester', company_name: 'E2E Co', accepted_terms: true },
     }), 'register');
+    await approveIfPending(api, ADMIN_SECRET, reg);   // migrations/134: a new workspace waits for approval
     ctx.token = reg.token;
     userId = reg.user?.id || JSON.parse(Buffer.from(reg.token.split('.')[1], 'base64url').toString()).sub;
     if (!ctx.token || !userId) fail('register returned no token/user id', { response: reg });
@@ -154,7 +163,7 @@ function expectOk(r, what) {
       token: ctx.token,
       body: {
         unit_id: ctx.unitId, customer_id: ctx.customerId,
-        plan: { total_amount: 2000000, number_of_installments: 2, frequency: 'monthly', start_date: '2027-01-15' },
+        plan: { total_amount: 2000000, number_of_installments: 2, frequency: 'monthly', start_date: FUTURE_START },
       },
     }), 'create reservation');
     ctx.reservationId = reservation.id || reservation.reservation?.id;
@@ -179,7 +188,7 @@ function expectOk(r, what) {
     // config.js points localhost:<not 4000> at localhost:4000 — the server
     // backed by PRODUCTION. Use the app's own same-origin switch instead.
     await context.addInitScript(() => { window.__SAME_ORIGIN_API__ = true; });
-    await context.route(/localhost:4000|onrender\.com|zerxjalgbsftiwhtiaim/, (route) => {
+    await context.route(projectRefs.productionEscapePattern(), (route) => {
       blocked.push(route.request().method() + ' ' + route.request().url());
       return route.abort();
     });
@@ -236,16 +245,61 @@ function expectOk(r, what) {
       if (expectPrefill != null && Number(prefill) !== expectPrefill) {
         fail(`amount field pre-filled with ${prefill}, expected outstanding ${expectPrefill}`);
       }
+      // Cleanup item 1 — the keyboard cannot put an exponent, a sign, a comma or a space into a money
+      // field, and what gets in some other way (autofill, an extension) is refused on submit with the
+      // one sentence and never reaches the server. Only the first time through: it is the same form.
+      if (!recordPayment.guardsChecked) {
+        recordPayment.guardsChecked = true;
+        const field = modal.locator('#pay-amount');
+        await field.fill('');
+        await field.pressSequentially('5e+2,6-7 8');
+        const survived = await field.inputValue();
+        if (survived !== '52678') fail(`the money field let non-digits through: typed "5e+2,6-7 8", field holds "${survived}"`);
+        // The message clears as soon as a valid character follows a blocked one, so look after a blocked one.
+        await field.pressSequentially('e');
+        if ((await field.inputValue()) !== '52678') fail('a blocked "e" typed last changed the field');
+        if (!(await modal.locator('.money-error').isVisible().catch(() => false))) fail('typing a blocked character showed no message');
+        pass('the amount field blocks e, +, comma, minus and space as they are typed');
+
+        await field.evaluate((el) => { el.value = '5e26'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+        let sent = false;
+        const watch = (r) => { if (r.url().includes('/record')) sent = true; };
+        page.on('request', watch);
+        await modal.getByRole('button', { name: 'Record payment' }).click();
+        await page.waitForTimeout(600);
+        page.off('request', watch);
+        const refusal = await modal.locator('.modal-error').textContent().catch(() => '');
+        if (sent) fail('"5e26" in the amount field was sent to the server');
+        if (!/Enter an amount like 250000 or 250000\.50/.test(refusal || '')) fail('"5e26" was not refused with the amount message', { refusal });
+        pass('"5e26" forced into the field is refused on submit with the amount message, and nothing is sent');
+      }
       await modal.locator('#pay-amount').fill(String(amount));
+      // Diagnostics for the 5e26 investigation (cleanup item 1): what the field holds the moment
+      // before submit, next to what the harness meant to type. Kept: it is cheap and it is what
+      // turns "the form sent a strange amount" from a mystery into a line in the log.
+      const typed = await modal.locator('#pay-amount').evaluate((el) => ({ value: el.value, valueAsNumber: el.valueAsNumber, type: el.type }));
+      console.log(`    · amount field: prefill ${JSON.stringify(prefill)}, harness typed ${JSON.stringify(String(amount))} (installment ${ctx.installmentAmount}), field now ${JSON.stringify(typed.value)} (type ${typed.type}, number ${typed.valueAsNumber})`);
       await modal.locator('#pay-ref').fill(reference);
       const before = apiFailures.length;
+      // The response can be slow on the first payment of a run: the server renders the receipt PDF
+      // (a cold Chromium start on this machine) BEFORE it answers, on purpose, so the operator is told
+      // whether the buyer was emailed. 30 s was too short — three of ten runs of the ORIGINAL code
+      // failed here with "sent no request" while the request log showed the request WAS sent, with the
+      // right amount. So: wait up to 120 s, say how long it took, and say which of the two it was.
+      let requestSeen = false;
+      const noteRequest = (r) => { if (r.url().includes(`/payments/${ctx.inst1.id}/record`)) requestSeen = true; };
+      page.on('request', noteRequest);
+      const startedAt = Date.now();
       const [resp] = await Promise.all([
-        page.waitForResponse((r) => r.url().includes(`/payments/${ctx.inst1.id}/record`), { timeout: 30000 }).catch(() => null),
+        page.waitForResponse((r) => r.url().includes(`/payments/${ctx.inst1.id}/record`), { timeout: 120000 }).catch(() => null),
         modal.getByRole('button', { name: 'Record payment' }).click(),
       ]);
+      page.off('request', noteRequest);
+      console.log(`    · record answered in ${Date.now() - startedAt} ms`);
       if (!resp) {
         const toasts = await page.locator('.toast').allTextContents();
-        fail('submitting Record payment sent no request', { prefill, toasts, modalError: await modal.locator('.modal-error').textContent().catch(() => null) });
+        fail(requestSeen ? 'the Record payment request was sent but no response came within 120 s' : 'submitting Record payment sent no request',
+          { prefill, requestSeen, waitedMs: Date.now() - startedAt, toasts, modalError: await modal.locator('.modal-error').textContent().catch(() => null) });
       }
       if (resp.status() >= 400) {
         fail(`POST record returned ${resp.status()}`, { request: { url: resp.url(), body: resp.request().postData() }, response: await resp.text(), newApiFailures: apiFailures.slice(before) });
@@ -260,6 +314,24 @@ function expectOk(r, what) {
       const rows = [...s].sort((a, b) => a.installment_number - b.installment_number);
       return { first: rows[0], balance: rows.reduce((sum, r) => sum + Number(r.amount_outstanding), 0) };
     }
+    // The drawer reloads itself after a payment (R.reload() + its own load()). While the server is still
+    // rendering the receipt PDF that reload can take several seconds, so a fixed 1.2 s wait read a stale
+    // page once in five runs (payment-flow-5, 20 Dec 2026 23:03 Lagos: API already "paid", page still
+    // "pending"). Poll the page until it shows what the API already holds, and say how long it took.
+    async function uiSettles(label, read, isOk, maxMs = 30000) {
+      const t0 = Date.now();
+      let last;
+      for (;;) {
+        last = await read().catch((e) => '(unreadable: ' + e.message + ')');
+        if (isOk(last)) {
+          const took = Date.now() - t0;
+          if (took > 1500) console.log('    · UI took ' + took + ' ms to show ' + label);
+          return last;
+        }
+        if (Date.now() - t0 > maxMs) return last;
+        await sleep(250);
+      }
+    }
     const remainingText = async () => (await drawer.locator('.stat', { hasText: 'Remaining' }).first().textContent()).replace(/\s+/g, ' ');
 
     step(`5. Record a partial payment (50% = ${naira(half)}) on installment 1`);
@@ -271,7 +343,7 @@ function expectOk(r, what) {
     const s1 = await apiState();
     if (Number(s1.first.amount_paid) !== half) fail(`API amount_paid ${s1.first.amount_paid}, expected ${half}`, { row: s1.first });
     if (s1.first.status !== 'pending') fail(`API status "${s1.first.status}", expected pending`, { row: s1.first });
-    const badge1 = (await inst1().locator('.badge').textContent()).trim();
+    const badge1 = (await uiSettles('the part-paid state', async () => ((await inst1().locator('.badge').textContent()).trim() + '|' + await inst1().getByRole('button', { name: 'Record' }).getAttribute('data-outstanding')), (v) => v === 'pending|' + half)).split('|')[0];
     if (badge1 !== 'pending') fail(`UI badge "${badge1}", expected pending`);
     const uiOutstanding1 = Number(await inst1().getByRole('button', { name: 'Record' }).getAttribute('data-outstanding'));
     if (uiOutstanding1 !== half) fail(`UI outstanding ${uiOutstanding1}, expected ${half}`);
@@ -291,8 +363,8 @@ function expectOk(r, what) {
     }
     if (s2.first.status !== 'paid') fail(`API status "${s2.first.status}", expected paid`, { row: s2.first });
     if (Number(s2.first.amount_paid) !== ctx.installmentAmount) fail(`API amount_paid ${s2.first.amount_paid}, expected ${ctx.installmentAmount}`);
-    const badge2 = (await inst1().locator('.badge').textContent()).trim();
-    if (badge2 !== 'paid') fail(`UI badge "${badge2}", expected paid`);
+    const badge2 = await uiSettles('paid', async () => (await inst1().locator('.badge').textContent()).trim(), (v) => v === 'paid');
+    if (badge2 !== 'paid') fail(`UI badge "${badge2}" still not paid 30 s after the API said paid`, { api: s2.first });
     // PAYMENT-CLARITY: the Record button stays, visibly disabled, with a tooltip.
     const paidWrap = inst1().locator('.record-paid');
     if (await paidWrap.count() !== 1) fail('no disabled Record button on the paid installment', { html: await inst1().innerHTML() });
@@ -314,8 +386,8 @@ function expectOk(r, what) {
     if (Math.round(drop * 100) !== Math.round(ctx.installmentAmount * 100)) {
       fail(`balance fell by ${naira(drop)}, expected ${naira(ctx.installmentAmount)}`, { before: ctx.balanceBefore, after: s2.balance });
     }
-    const uiRemaining = await remainingText();
     const expectedUi = (ctx.balanceBefore - ctx.installmentAmount).toLocaleString('en-NG');
+    const uiRemaining = await uiSettles('the new Remaining figure', remainingText, (v) => v.replace(/[^\d,]/g, '').includes(expectedUi), 15000);
     if (!uiRemaining.replace(/[^\d,]/g, '').includes(expectedUi)) fail(`UI Remaining "${uiRemaining}", expected ₦${expectedUi}`);
     pass(`${naira(ctx.balanceBefore)} → ${naira(s2.balance)} (−${naira(drop)}); UI "${uiRemaining}"`);
 
@@ -332,6 +404,7 @@ function expectOk(r, what) {
     currentStep = '10. Teardown';
     console.log(`\n▶ ${currentStep}`);
     if (browser) await browser.close().catch(() => {});
+    await quiesce({ base: BASE, adminSecret: ADMIN_SECRET });
     if (userId) {
       const del = await api('DELETE', `/admin/users/${userId}`, { admin: ADMIN_SECRET }).catch((e) => ({ status: 0, body: e.message }));
       const ok = del.status >= 200 && del.status < 300;

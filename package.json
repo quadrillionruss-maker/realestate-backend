@@ -12,7 +12,14 @@
     "test:logic": "node src/test/logic.test.js",
     "test:funnel": "node src/test/funnel.test.js",
     "test:velocity": "node src/test/velocity.test.js",
+    "test:brand": "node src/test/brand.test.js",
+    "test:plans": "node src/test/plans.test.js",
+    "test:cron": "node src/test/cron.test.js",
+    "test:guards": "node src/test/guards.test.js",
+    "test:amounts": "node src/test/amounts.test.js",
+    "test:finance": "node src/test/finance.test.js",
     "test:schema": "node src/test/schema.test.js",
+    "test:schema-guard": "node src/test/schemaGuard.test.js",
     "smoke": "node src/test/smoke.js",
     "test:e2e": "playwright test",
     "token": "node scripts/make-token.js",
@@ -20,15 +27,17 @@
     "regenerate:payment-stress": "node scripts/regenerate-payment-stress.js",
     "e2e": "node tests/e2e/payment-flow.js",
     "e2e:race": "node tests/e2e/payment-race.js",
-    "e2e:burst": "node tests/e2e/receipt-burst.js"
+    "e2e:burst": "node tests/e2e/receipt-burst.js",
+    "e2e:pdf": "node tests/e2e/pdf-lockdown.js"
   },
   "dependencies": {
     "@sparticuz/chromium": "^133.0.0",
     "@supabase/supabase-js": "^2.39.0",
     "archiver": "^8.0.0",
+    "compression": "^1.8.2",
     "cors": "^2.8.5",
     "dotenv": "^16.3.1",
-    "express": "^4.18.2",
+    "express": "^4.22.3",
     "express-rate-limit": "^7.1.5",
     "helmet": "^7.1.0",
     "jsonwebtoken": "^9.0.2",
@@ -38,10 +47,10 @@
     "web-push": "^3.6.7"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": "24.11.0"
   },
   "overrides": {
-    "qs": "6.16.0"
+    "qs": "6.17.2"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.4",

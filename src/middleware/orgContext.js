@@ -10,6 +10,7 @@
 const { createClient } = require('@supabase/supabase-js');
 const env = require('../config/env'); // also loads .env for everything downstream
 const { normalizeRole } = require('../services/permissions');
+const { pagedFetch } = require('../utils/pagedFetch');
 
 // Service-role client: bypasses RLS, so EVERY query in this service filters
 // organization_id explicitly. RLS stays enabled as the second lock (see
@@ -34,7 +35,8 @@ const supabaseRaw = createClient(
   env.supabase.serviceRoleKey,
   {
     auth: { persistSession: false, autoRefreshToken: false },
-    global: { fetch: fetchWithTimeout },
+    // Every read is complete: past "Max rows" the client pages, it does not truncate.
+    global: { fetch: pagedFetch(fetchWithTimeout) },
   }
 );
 
@@ -150,6 +152,21 @@ function orgContext(req, res, next) {
   // A branch manager's per-person toggles (migrations/097). Ignored by
   // permissions.canAccess for every other role.
   req.orgBranchPermissions = req.user.branch_permissions || null;
+
+  // A write replayed from a device's offline queue (frontend/offline-queue.js)
+  // names the workspace it was made in. auth.js falls back to the caller's
+  // oldest workspace when X-Workspace-Id names one they have since left — right
+  // for loading a page, wrong for a replay, which would then create a buyer in a
+  // workspace nobody chose (audit C3-H1). With this header such a request is
+  // refused instead of landing somewhere else.
+  const expected = String(req.headers['x-expect-workspace'] || '').trim();
+  if (expected && expected !== orgId) {
+    return res.status(409).json({
+      success: false,
+      code: 'workspace_mismatch',
+      error: 'This was saved in a different workspace. Switch to that workspace to send it.',
+    });
+  }
   next();
 }
 

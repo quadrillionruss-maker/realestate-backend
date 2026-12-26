@@ -14,6 +14,8 @@
 // as CSV, which otherwise turns the first header into "﻿full_name" and
 // makes column matching fail for reasons nobody can see.
 
+const { lagosDateOf } = require('./lagosTime');
+
 function parseCsv(text) {
   const input = String(text || '').replace(/^﻿/, '');
   const rows = [];
@@ -111,10 +113,16 @@ function parseDate(value) {
     return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   }
 
+  // "1 March 2026" parses as LOCAL midnight; toISOString() would turn that
+  // into the previous day on any server east of UTC (Lagos is UTC+1). A value
+  // with no time in it is a calendar date: read its own year/month/day back.
+  // A value that does carry a time (an exported timestamp) is an instant, and
+  // its day is the Lagos day it fell on.
   const parsed = new Date(raw);
-  if (!Number.isNaN(parsed.getTime())) return parsed.toISOString().slice(0, 10);
-
-  return null;
+  if (Number.isNaN(parsed.getTime())) return null;
+  if (/\d:\d/.test(raw)) return lagosDateOf(parsed);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}`;
 }
 
 // ── Writing ────────────────────────────────────────────────────────────────

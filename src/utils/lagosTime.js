@@ -80,6 +80,22 @@ function addDays(dateStr, days) {
   return when.toISOString().slice(0, 10);
 }
 
+// 'YYYY-MM-DD' shifted by whole calendar months, clamped to the target month's
+// last day (31 Mar - 1 month = 28 Feb), the same rule installment schedules use.
+function addMonths(dateStr, months) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(dateStr));
+  if (!m) throw new Error(`addMonths: expected YYYY-MM-DD, got "${dateStr}"`);
+  const year = Number(m[1]); const month = Number(m[2]) - 1; const day = Number(m[3]);
+  const last = new Date(Date.UTC(year, month + months + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month + months, Math.min(day, last))).toISOString().slice(0, 10);
+}
+
+// Today's Lagos calendar date. Reads the clock at call time, so a test that
+// fakes Date sees its own day.
+function lagosTodayDate() {
+  return lagosDateOf(new Date());
+}
+
 // A real calendar date written as YYYY-MM-DD (so 2026-13-45 is not one).
 function isBareDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -107,4 +123,4 @@ function dateRangeBounds(from, to) {
   return out;
 }
 
-module.exports = { LAGOS, lagosDateOf, lagosMonthOf, monthStartOfDate, lagosDayStartInstant, addDays, isBareDate, dateRangeBounds };
+module.exports = { LAGOS, lagosDateOf, lagosMonthOf, monthStartOfDate, lagosDayStartInstant, addDays, addMonths, lagosTodayDate, isBareDate, dateRangeBounds };

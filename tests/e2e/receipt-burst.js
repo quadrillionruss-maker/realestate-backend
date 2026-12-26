@@ -26,11 +26,19 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { quiesce } = require('./support/quiesce'); // wait for background work before deleting (support/quiesce.js)
+const { approveIfPending } = require('./support/signupApproval');
 const { spawn } = require('child_process');
 const { samplePeak, treeSnapshot } = require('./procTree');
 
 const REPO = path.resolve(__dirname, '..', '..');
-const PROD_REF = 'zerxjalgbsftiwhtiaim';
+// A plan that starts 30 days after today in Lagos, so its first installment is always in the
+// future. A fixed date here turned this suite red once that date passed.
+const { lagosDateOf, addDays } = require('../../src/utils/lagosTime');
+const FUTURE_START = addDays(lagosDateOf(new Date()), 30);
+const projectRefs = require('../../src/config/projectRefs'); // the ONE place the project refs are written (src/config/projectRefs.js)
+const { stagingChildEnv } = require('../../src/config/stagingGuard'); // a staging server must not inherit production's keys (item 6)
+const PROD_REF = projectRefs.PRODUCTION_REF;
 const PORT = 4001;
 const BASE = `http://localhost:${PORT}`;
 const API = `${BASE}/api`;
@@ -101,11 +109,11 @@ async function assertGone({ userId, orgId, email }) {
     if (await fetch(BASE + '/health').then(() => true, () => false)) throw new Error(`something is already listening on ${BASE}`);
     server = spawn(process.execPath, ['-r', 'dotenv/config', 'server.js'], {
       cwd: REPO,
-      env: {
-        ...process.env, PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging', RE_DISABLE_CRON: 'true',
+      env: stagingChildEnv(process.env, {
+         PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging', RE_DISABLE_CRON: 'true', SIGNUP_LIMIT_PER_IP_PER_HOUR: '1000',
         ADMIN_SECRET, NODE_ENV: 'development', RE_AUTO_RECEIPTS: 'true',
         // No notification may leave staging: the buyers below have no email or phone.
-      },
+      }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     server.stdout.on('data', (d) => { serverLog += d; });
@@ -119,6 +127,7 @@ async function assertGone({ userId, orgId, email }) {
     const reg = ok(await api('POST', '/auth/register', {
       body: { email, password: 'Test1234!', full_name: 'Burst Tester', company_name: 'Burst Co', accepted_terms: true },
     }), 'register');
+    await approveIfPending(api, ADMIN_SECRET, reg);   // migrations/134: a new workspace waits for approval
     token = reg.token;
     userId = reg.user?.id || JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).sub;
     const team = ok(await api('POST', '/re/settings/team', { token, body: { name: 'Burst Workspace' } }), 'create workspace');
@@ -142,7 +151,7 @@ async function assertGone({ userId, orgId, email }) {
     });
     const reservations = await inChunks(units, 5, async (unitId) => {
       const r = ok(await api('POST', '/re/reservations', {
-        token, body: { unit_id: unitId, customer_id: customerId, plan: { total_amount: 1000000, number_of_installments: 2, frequency: 'monthly', start_date: '2027-01-15' } },
+        token, body: { unit_id: unitId, customer_id: customerId, plan: { total_amount: 1000000, number_of_installments: 2, frequency: 'monthly', start_date: FUTURE_START } },
       }), 'create reservation');
       return r.id || r.reservation?.id;
     });
@@ -191,6 +200,20 @@ async function assertGone({ userId, orgId, email }) {
       },
     };
     console.log('\nRESULT ' + JSON.stringify(result, null, 1));
+
+    // A receipt the request stopped waiting for is finished in the background (and asked for
+    // again if the pool dropped it), so EVERY payment must end with its receipt stored. Waiting
+    // for that is also what keeps the teardown from racing a late upload.
+    const waitStart = Date.now();
+    let eventually = stored;
+    while (eventually < created.length && Date.now() - waitStart < 300_000) {
+      await sleep(5000);
+      const list = ok(await api('GET', '/re/documents?doc_type=receipt', { token }), 'list receipts (waiting)');
+      eventually = (Array.isArray(list) ? list : []).filter((d) => d.storage_path).length;
+    }
+    console.log(`receipts stored in the end: ${eventually} of ${created.length} (waited ${Math.round((Date.now() - waitStart) / 1000)}s after the burst)`);
+    if (eventually < created.length) throw new Error(`${created.length - eventually} receipt(s) were never generated`);
+    await sleep(2000); // the last upload's document row settles
   } catch (err) {
     fatal = err;
     console.log(`\nERROR: ${err.message}`);
@@ -200,6 +223,7 @@ async function assertGone({ userId, orgId, email }) {
     let teardownError = null;
     try {
       if (userId) {
+        await quiesce({ base: BASE, adminSecret: ADMIN_SECRET });
         // Storage first (the paths are under the workspace id), then the account.
         let removed = 0;
         if (orgId) {

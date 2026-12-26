@@ -5,10 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="robots" content="noindex, nofollow">
 <title>Archta — Admin</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;500;600;700&family=Archivo+Black&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/tabler-icons/3.46.0/tabler-icons.min.css">
+<link rel="stylesheet" href="fonts/fonts.css">
+<link rel="stylesheet" href="icons/icons.css">
 <!--
   ADMIN DASHBOARD — completely standalone.
 
@@ -53,10 +51,11 @@
     <nav id="nav">
       <button data-section="overview" class="is-active"><i class="ti ti-layout-dashboard"></i>Overview</button>
       <button data-section="workspaces"><i class="ti ti-building"></i>Workspaces</button>
+      <button data-section="signups"><i class="ti ti-user-check"></i>Sign-ups<span class="nav-count" id="nav-signups-count" hidden></span></button>
       <button data-section="users"><i class="ti ti-users"></i>Users</button>
       <button data-section="agents"><i class="ti ti-robot"></i>Agents</button>
       <button data-section="notifications"><i class="ti ti-bell"></i>Notifications</button>
-      <button data-section="health"><i class="ti ti-heart"></i>Health</button>
+      <button data-section="health"><i class="ti ti-heart"></i>Health<span class="nav-count" id="nav-health-count" hidden></span></button>
       <button data-section="revenue"><i class="ti ti-currency-naira"></i>Revenue</button>
       <button data-section="usage"><i class="ti ti-chart-bar"></i>Usage</button>
       <button data-section="errors"><i class="ti ti-bug"></i>Errors</button>
@@ -79,6 +78,7 @@
      Render), so "same origin as this page" is only ever true in local dev,
      never in production. -->
 <script src="./config.js"></script>
+<script src="./amount.js"></script>
 <script src="./admin.js"></script>
 </body>
 </html>

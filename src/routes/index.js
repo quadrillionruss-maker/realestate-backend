@@ -11,10 +11,18 @@
 
 const express = require('express');
 const { orgContext } = require('../middleware/orgContext');
+const { twoFactorGate } = require('../middleware/twoFactor');
+const { signupGate } = require('../middleware/signupGate');
 
 const router = express.Router();
 
 router.use(orgContext);
+// Audit C1-L15: a workspace that requires two-factor sign-in refuses a member without it
+// (403 TWO_FACTOR_REQUIRED). /api/auth/* is outside, so they can still switch it on.
+// A new sign-up's own workspace waits for the platform operator (migrations/134). Before the
+// two-factor gate: somebody waiting for approval has nothing to protect yet.
+router.use(signupGate);
+router.use(twoFactorGate);
 
 router.use('/projects', require('./projects'));
 router.use('/units', require('./units'));
@@ -56,5 +64,6 @@ router.use('/payment-stress', require('./paymentStress'));
 router.use('/inquiries', require('./inquiries'));
 router.use('/sales-velocity', require('./salesVelocity'));
 router.use('/whatsapp', require('./whatsapp'));
+router.use('/plan', require('./plan'));
 
 module.exports = router;

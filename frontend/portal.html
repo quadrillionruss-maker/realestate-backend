@@ -15,9 +15,7 @@
 
   <!-- Same three faces as index.html: Public Sans for the UI, Archivo Black
        for the portal's own greeting headline, IBM Plex Mono for money. -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;500;600;700&family=Archivo+Black&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="fonts/fonts.css">
   <link rel="stylesheet" href="./realestate.css">
 
   <script src="./config.js"></script>
@@ -41,7 +39,7 @@
 <div class="portal-wrap">
 
   <header class="portal-header">
-    <span class="portal-mark">◆</span>
+    <span class="portal-mark" hidden>◆</span>
     <span class="portal-brand" id="developer-name">Your account</span>
     <!-- SECTION 10 — display currency only; every actual payment still
          transacts in NGN regardless of what is selected here. Hidden until
@@ -76,11 +74,16 @@
   </div>
 
   <footer class="portal-footer" id="portal-foot"></footer>
+  <!-- The developer's brand decides whether this line is shown (brand.js applyToPage). Hidden until a
+       brand is known, so a link that fails to open never claims anything about whose page it is. -->
+  <div class="portal-footer-line portal-powered" id="portal-powered" hidden></div>
 </div>
 
 <div class="toasts" id="toasts"></div>
 <div id="overlay"></div>
 
+<script src="./amount.js"></script>
+<script src="./brand.js"></script>
 <script src="./portal.js"></script>
 </body>
 </html>

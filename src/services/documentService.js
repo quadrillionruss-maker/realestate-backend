@@ -17,7 +17,7 @@ const { escapeHtml } = require('../utils/escapeHtml');
 const { resolveBranding } = require('./brandingService');
 const { auditSystem } = require('./auditService');
 const notify = require('./notificationService');
-const { BUCKET, SIGNED_URL_TTL_SECONDS, ensureBucket, uploadPdf, createSignedUrl } = require('./documentStorage');
+const { BUCKET, SIGNED_URL_TTL_SECONDS, ensureBucket, uploadPdf, createSignedUrl, removePrivateObjects } = require('./documentStorage');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const portalNotifications = require('./portalNotificationService');
 const featureUsage = require('./featureUsageService');
@@ -161,10 +161,11 @@ async function loadDocumentContext(orgId, documentId) {
   const { data: doc, error } = await supabaseAdmin
     .from('re_documents')
     .select(`
-      id, doc_type, status, storage_path, payment_id, reservation_id, version, created_at,
+      id, organization_id, doc_type, status, storage_path, payment_id, reservation_id, version, created_at,
+      signed_at, superseded_at,
       re_reservations(
         id, reserved_at,
-        re_customers(id, full_name, email, phone),
+        re_customers(id, full_name, email, phone, portal_token_version),
         re_units(unit_number, unit_type, size_sqm, list_price, project_id, re_projects(name, location)),
         re_installment_plans(status, total_amount, original_total_amount, number_of_installments, frequency, start_date)
       )`)
@@ -201,11 +202,10 @@ function buildAllocationLetterHtml(doc, branding) {
   // still renders the way it always did.
   const companyName = branding.brand_company_name || branding.company_name
     || branding.full_name || 'Our Company';
-  const logoUrl = branding.brand_logo_url || branding.logo_url;
-
-  // Only https logos are embedded — a data: or file: URL in a Puppeteer page
-  // is a way to pull local content into a customer-facing document.
-  const logoBlock = (logoUrl && String(logoUrl).startsWith('https://'))
+  // Audit C2-L9: only a file in our own public-assets bucket (brandingService.safeLogoUrl).
+  const { safeLogoUrl } = require('./brandingService');
+  const logoUrl = safeLogoUrl(branding.brand_logo_url) || safeLogoUrl(branding.logo_url);
+  const logoBlock = logoUrl
     ? `<img src="${escapeHtml(logoUrl)}" alt="${escapeHtml(companyName)}">`
     : '';
 
@@ -357,17 +357,37 @@ async function buildLegalDocumentHtml(orgId, doc, branding, { signed = false } =
 // ── SECTION 8 — e-signature ─────────────────────────────────────────────────
 // The signing link is a JWT, the exact shape portalService.issuePortalToken
 // already uses for a buyer's account link — signed with JWT_SECRET,
-// self-verifying, nothing stored in the database for it. See
-// migrations/027's own comment for why a signed document needs no separate
-// revoke mechanism the way a portal link's token_version does.
-function issueSigningUrl(doc) {
+// self-verifying, nothing stored in the database for it.
+//
+// Audit C2-M1 (Phase 2 #18): a link is good for exactly one document version,
+// once, and only while the buyer's links are. It carries `v`, the buyer's
+// portal_token_version, the same revocation a portal link has: bumping that
+// column (erasure does) stops every signing link at once. A superseded
+// version, a document already signed, and a buyer under erasure are refused
+// whatever the link says (loadSigningContext), and the signature itself is a
+// conditional write, so two submissions at once cannot both sign.
+function issueSigningUrl(doc, customer = null) {
   if (!env.appUrl) return null; // no known frontend host to build a usable link against
   const token = jwt.sign(
-    { did: doc.id, org: doc.organization_id },
+    { did: doc.id, org: doc.organization_id, v: Number(customer?.portal_token_version || 0) },
     env.jwt.secret,
     { algorithm: 'HS256', audience: SIGN_AUDIENCE, expiresIn: `${SIGN_TOKEN_TTL_DAYS}d` }
   );
   return `${env.appUrl}/sign.html#token=${token}`;
+}
+
+const SIGNABLE_STATUSES = ['generated', 'sent'];
+const signingRefusal = (message, statusCode) => Object.assign(new Error(message), { statusCode });
+
+// The buyer's link-revocation facts. The erasure columns come with migration
+// 100; on a database without them only the version is read.
+async function loadSigningCustomer(orgId, customerId) {
+  const pick = (cols) => supabaseAdmin.from('re_customers').select(cols)
+    .eq('id', customerId).eq('organization_id', orgId).maybeSingle();
+  let { data, error } = await pick('id, portal_token_version, erasure_partial_at, anonymised_at');
+  if (error && (error.code === '42703' || error.code === 'PGRST204')) ({ data, error } = await pick('id, portal_token_version'));
+  if (error) throw error;
+  return data || null;
 }
 
 function verifySigningToken(token) {
@@ -387,12 +407,57 @@ function verifySigningToken(token) {
 async function loadSigningContext(token) {
   const claims = verifySigningToken(token);
   const doc = await loadDocumentContext(claims.org, claims.did);
-  if (!doc) throw Object.assign(new Error('This document could not be found.'), { statusCode: 404 });
-  if (doc.signed_at) throw Object.assign(new Error('This document has already been signed.'), { statusCode: 409 });
+  if (!doc) throw signingRefusal('This document could not be found.', 404);
   if (!SIGNABLE_DOC_TYPES.includes(doc.doc_type)) {
-    throw Object.assign(new Error('This document type does not support e-signature.'), { statusCode: 400 });
+    throw signingRefusal('This document type does not support e-signature.', 400);
+  }
+  // Read before anything else about the document: a signed or replaced version
+  // says so plainly rather than "not valid".
+  if (doc.signed_at || doc.status === 'signed') throw signingRefusal('This document has already been signed.', 409);
+  if (doc.superseded_at || doc.status === 'superseded') {
+    throw signingRefusal('This document has been replaced by a newer version. Please use the most recent signing link you were sent.', 410);
+  }
+  if (!SIGNABLE_STATUSES.includes(doc.status)) throw signingRefusal('This document is not ready to be signed.', 409);
+
+  const customerId = doc.re_reservations?.re_customers?.id;
+  const customer = customerId ? await loadSigningCustomer(claims.org, customerId) : null;
+  if (!customer) throw signingRefusal('This document could not be found.', 404);
+  if (customer.erasure_partial_at || customer.anonymised_at) throw signingRefusal('This signing link is no longer valid.', 410);
+  // A link minted before #18 carries no `v`; it is still refused above for an
+  // erased buyer, and expires on its own within SIGN_TOKEN_TTL_DAYS.
+  if (claims.v !== undefined && Number(claims.v) !== Number(customer.portal_token_version || 0)) {
+    throw signingRefusal('This signing link is no longer valid.', 401);
   }
   return { doc, orgId: claims.org };
+}
+
+// #21 (audit C2-M4): a signing link for staff to send themselves, for the live, issued,
+// unsigned version — without regenerating it (which would supersede the version and
+// stop every link already sent). The same refusals as the buyer's page, so staff are
+// never handed a link the page would refuse.
+async function staffSigningLink(orgId, documentId) {
+  const { data: doc, error } = await supabaseAdmin
+    .from('re_documents')
+    .select('id, organization_id, doc_type, status, signed_at, superseded_at, re_reservations(customer_id)')
+    .eq('id', documentId)
+    .eq('organization_id', orgId)
+    .maybeSingle();
+  if (error) throw error;
+  if (!doc) return { notFound: true };
+  if (!SIGNABLE_DOC_TYPES.includes(doc.doc_type)) throw signingRefusal('This document type does not support e-signature.', 400);
+  if (doc.signed_at || doc.status === 'signed') throw signingRefusal('This document has already been signed.', 409);
+  if (doc.superseded_at || doc.status === 'superseded') throw signingRefusal('This version has been replaced; use the newest one.', 409);
+  if (!SIGNABLE_STATUSES.includes(doc.status)) throw signingRefusal('Generate the document before sending it for signature.', 409);
+  const customer = doc.re_reservations?.customer_id ? await loadSigningCustomer(orgId, doc.re_reservations.customer_id) : null;
+  if (!customer) return { notFound: true };
+  if (customer.erasure_partial_at || customer.anonymised_at) {
+    throw signingRefusal('This buyer\'s data is being erased, so no signing link can be issued.', 410);
+  }
+  const url = issueSigningUrl(doc, customer);
+  if (!url) {
+    throw Object.assign(new Error('APP_URL is not set'), { statusCode: 503, publicMessage: 'Signing links cannot be made until the app address (APP_URL) is configured.' });
+  }
+  return { signing_url: url, expires_in_days: SIGN_TOKEN_TTL_DAYS };
 }
 
 async function applySignature(token, { signatureType, signatureData, ip }) {
@@ -422,10 +487,15 @@ async function applySignature(token, { signatureType, signatureData, ip }) {
     branding,
     { signed: true }
   );
-  const pdf = await renderHtmlToPdf(html);
-  const signedPath = await uploadPdf(`${orgId}/${doc.id}/signed-${Date.now()}.pdf`, pdf);
+  const pdf = await renderHtmlToPdf(html, { orgId, branding });
+  // A random part as well as the time: two submissions in the same millisecond
+  // must not share a path, or the one refused below would delete the file the
+  // accepted one points at.
+  const signedPath = await uploadPdf(`${orgId}/${doc.id}/signed-${Date.now()}-${require('crypto').randomBytes(4).toString('hex')}.pdf`, pdf);
 
-  const { data: updated, error } = await supabaseAdmin
+  // Conditional: only a version that is still unsigned, live and issued takes
+  // the signature. Of two submissions at once, the second matches no row.
+  const { data: rows, error } = await supabaseAdmin
     .from('re_documents')
     .update({
       status: 'signed',
@@ -437,9 +507,18 @@ async function applySignature(token, { signatureType, signatureData, ip }) {
     })
     .eq('id', doc.id)
     .eq('organization_id', orgId)
-    .select()
-    .single();
+    .is('signed_at', null)
+    .is('superseded_at', null)
+    .in('status', SIGNABLE_STATUSES)
+    .select();
   if (error) throw error;
+  const updated = rows && rows[0];
+  if (!updated) {
+    // The PDF rendered for a signature that did not land is nobody's record.
+    const cleanup = await removePrivateObjects([signedPath]).catch((err) => ({ error: err.message }));
+    if (cleanup.error || (cleanup.failed && cleanup.failed.length)) console.warn('[documents] could not remove an unused signed PDF for document', doc.id);
+    throw signingRefusal('This document has already been signed, or was replaced while you were signing.', 409);
+  }
 
   await auditSystem({
     orgId,
@@ -456,10 +535,25 @@ async function applySignature(token, { signatureType, signatureData, ip }) {
 // Fired once, right after a signable document is first generated — never
 // blocks generation on a send failure, same rule notificationService.js's
 // own three rules establish for every other send in this product.
+//
+// #21 (audit C2-M4): it says what actually happened, per channel, so the screen can
+// stop saying "sent to the buyer" when nothing reached them (an email service that only
+// delivers to its own owner, WhatsApp not connected, no consent, nothing on file):
+//   { email: 'sent'|'failed'|'skipped'|'none', email_reason, whatsapp: …, whatsapp_reason }
+// 'none' = nothing on file. A failure's reason is a fixed sentence: a provider's own
+// refusal text can name the provider account's owner and is not shown to a workspace.
+function deliveryOutcome(result) {
+  const status = result?.status || 'failed';
+  if (status === 'sent') return { status, reason: null };
+  if (status === 'skipped') return { status, reason: result.reason || 'not sent' };
+  return { status: 'failed', reason: 'the message service did not accept it' };
+}
+
 async function notifySigningLink(orgId, doc, signingUrl) {
-  if (!signingUrl) return;
+  const delivery = { email: 'none', email_reason: null, whatsapp: 'none', whatsapp_reason: null };
+  if (!signingUrl) return delivery;
   const customer = doc.re_reservations?.re_customers;
-  if (!customer) return;
+  if (!customer) return delivery;
 
   const label = doc.doc_type.replace(/_/g, ' ');
   const message = `Hi ${customer.full_name || 'there'}, your ${label} is ready to review and sign: ${signingUrl}`;
@@ -481,7 +575,7 @@ async function notifySigningLink(orgId, doc, signingUrl) {
       portal_link: signingUrl,
     }, { subject: `Please sign your ${label}`, html: defaultHtml });
 
-    await notify.sendEmail({
+    const sent = deliveryOutcome(await notify.sendEmail({
       orgId,
       to: customer.email,
       subject: content.subject,
@@ -490,15 +584,18 @@ async function notifySigningLink(orgId, doc, signingUrl) {
       template: 'document_signing_link',
       relatedType: 're_documents',
       relatedId: doc.id,
-    });
+    }));
+    delivery.email = sent.status; delivery.email_reason = sent.reason;
   }
   if (customer.phone) {
-    await notify.sendWhatsApp({
+    const sent = deliveryOutcome(await notify.sendWhatsApp({
       orgId, to: customer.phone, body: message,
       template: 'document_signing_link', relatedType: 're_documents', relatedId: doc.id,
       initiator: 'automated', customerId: customer.id,
-    });
+    }));
+    delivery.whatsapp = sent.status; delivery.whatsapp_reason = sent.reason;
   }
+  return delivery;
 }
 
 // ── The one public entry point ─────────────────────────────────────────────
@@ -530,7 +627,7 @@ async function generateDocument(orgId, documentId, { pdfPool } = {}) {
   if (doc.doc_type === 'allocation_letter') {
     const branding = await resolveBranding(orgId);
     const html = buildAllocationLetterHtml(doc, branding);
-    const pdf = await renderHtmlToPdf(html, { pool: pdfPool });
+    const pdf = await renderHtmlToPdf(html, { pool: pdfPool, orgId, branding });
 
     // Timestamped rather than a deterministic {documentId}.pdf — SECTION 10
     // now gives a regeneration its own ROW too (writeGeneratedVersion), but
@@ -572,7 +669,7 @@ async function generateDocument(orgId, documentId, { pdfPool } = {}) {
 
   const branding = await resolveBranding(orgId);
   const html = await buildLegalDocumentHtml(orgId, doc, branding, { signed: false });
-  const pdf = await renderHtmlToPdf(html, { pool: pdfPool });
+  const pdf = await renderHtmlToPdf(html, { pool: pdfPool, orgId, branding });
 
   const wasRegeneration = doc.status === 'generated' || doc.status === 'sent' || doc.status === 'signed';
   const storagePath = await uploadPdf(`${orgId}/${documentId}/${Date.now()}.pdf`, pdf);
@@ -591,8 +688,8 @@ async function generateDocument(orgId, documentId, { pdfPool } = {}) {
     expires_at: expiresAt,
   });
 
-  const signingUrl = issueSigningUrl(written);
-  await notifySigningLink(orgId, doc, signingUrl);
+  const signingUrl = issueSigningUrl(written, doc.re_reservations?.re_customers);
+  const signingDelivery = signingUrl ? await notifySigningLink(orgId, doc, signingUrl) : null;
 
   // SECTION 20 — the portal bell. notifySigningLink above already emails/
   // WhatsApps the buyer directly; this is the separate in-app bell entry,
@@ -610,6 +707,7 @@ async function generateDocument(orgId, documentId, { pdfPool } = {}) {
     was_regeneration: wasRegeneration,
     previous_storage_path: wasRegeneration ? doc.storage_path : null,
     signing_url: signingUrl,
+    signing_delivery: signingDelivery,
   };
 }
 
@@ -716,6 +814,8 @@ module.exports = {
   getLegalTemplateHtml,
   buildLegalDocumentHtml,
   issueSigningUrl,
+  staffSigningLink,
+  deliveryOutcome,
   verifySigningToken,
   loadSigningContext,
   applySignature,

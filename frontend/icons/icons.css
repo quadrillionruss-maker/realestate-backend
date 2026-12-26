@@ -1,0 +1,18 @@
+/* Self-hosted icons (audit C3-L8): the twelve Tabler icons the admin page uses, as files on
+   our own origin, drawn with a CSS mask in the current text colour — the same markup as the
+   Tabler webfont (<i class="ti ti-bell">) without the request to a CDN. Tabler Icons 3.46.0,
+   MIT License (LICENSE-tabler.txt). */
+.ti { display: inline-block; width: 1em; height: 1em; vertical-align: -0.125em; flex: none;
+  background-color: currentColor; -webkit-mask: var(--ti) no-repeat center / 100% 100%; mask: var(--ti) no-repeat center / 100% 100%; }
+.ti-bell { --ti: url(./bell.svg); }
+.ti-bug { --ti: url(./bug.svg); }
+.ti-building { --ti: url(./building.svg); }
+.ti-chart-bar { --ti: url(./chart-bar.svg); }
+.ti-currency-naira { --ti: url(./currency-naira.svg); }
+.ti-heart { --ti: url(./heart.svg); }
+.ti-layout-dashboard { --ti: url(./layout-dashboard.svg); }
+.ti-logout { --ti: url(./logout.svg); }
+.ti-refresh { --ti: url(./refresh.svg); }
+.ti-robot { --ti: url(./robot.svg); }
+.ti-user-check { --ti: url(./user-check.svg); }
+.ti-users { --ti: url(./users.svg); }

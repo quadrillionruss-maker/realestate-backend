@@ -44,9 +44,9 @@ async function checklist(orgId) {
   // applies. Only asked when the settings row has none; a solo workspace has
   // no teams row, and a lookup error here just means "no team logo".
   let teamLogoUrl = null;
-  if (!results[5].data?.logo_url) {
+  if (!ownLogo(results[5].data?.logo_url)) {
     const { data: team } = await supabaseAdmin.from('teams').select('logo_url').eq('id', orgId).maybeSingle();
-    teamLogoUrl = team?.logo_url || null;
+    teamLogoUrl = ownLogo(team?.logo_url) ? team.logo_url : null;
   }
 
   const [
@@ -66,6 +66,12 @@ async function checklist(orgId) {
   });
 }
 
+// Audit C2-L9: only a logo in our own public-assets bucket counts — any other is
+// never shown, so it does not make branding "configured".
+function ownLogo(url) {
+  return require('./documentStorage').isOwnPublicAssetUrl(url);
+}
+
 function buildChecklist({
   projectCount, unitCount, buyerCount, reservationCount, paymentCount,
   settings, memberOrInviteCount, briefCount, teamLogoUrl = null,
@@ -81,7 +87,7 @@ function buildChecklist({
     buyer_added: Boolean(buyerCount),
     reservation_created: Boolean(reservationCount),
     payment_recorded: Boolean(paymentCount),
-    branding_configured: filled(settings?.company_name) && filled(settings?.logo_url || teamLogoUrl),
+    branding_configured: filled(settings?.company_name) && Boolean((ownLogo(settings?.logo_url) && settings.logo_url) || teamLogoUrl),
     team_invited: Number(memberOrInviteCount || 0) > 1,
     brief_generated: Boolean(briefCount),
   };

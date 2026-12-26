@@ -16,6 +16,10 @@ const projectTimeline = require('../services/projectTimelineService');
 const statements = require('../services/statementService');
 const clientErrors = require('../services/clientErrorService');
 const inquiryService = require('../services/inquiryService');
+const outrightSale = require('../services/outrightSaleService');
+const { isOutright } = require('../services/saleKind');
+const closures = require('../services/reservationClosureService');
+const { parseNaira, AmountError } = require('../utils/amount');
 const router = express.Router();
 
 // A statement is a headless-Chromium render — same reasoning, and same budget
@@ -93,8 +97,22 @@ router.get('/', requirePermission('reservations.read'), async (req, res, next) =
     const { data, error } = await query;
     if (error) throw error;
 
+    // An outright sale carries ONE status — Awaiting payment / Part paid / Paid / Past pay-by date —
+    // the same words the buyer drawer, dashboard and reports use (outrightSaleService.statusesFor).
+    // A failure costs the labels, never the list.
+    try {
+      await outrightSale.attachStatuses(req.orgId, data || []);
+    } catch (err) {
+      console.warn('[reservations] could not attach outright statuses:', err.message);
+    }
+
     if (!can(req, 'financial.view')) {
-      for (const reservation of data || []) stripFinancials(reservation);
+      for (const reservation of data || []) {
+        stripFinancials(reservation);
+        if (reservation.outright_status) {
+          reservation.outright_status = { ...reservation.outright_status, amount_due: null, amount_paid: null, balance: null };
+        }
+      }
     }
 
     res.json(data);
@@ -142,6 +160,15 @@ router.patch('/plan-recommendations/:id', requirePermission('reservations.create
   } catch (e) { next(e); }
 });
 
+// What the reservation form needs to offer an outright sale: the workspace's pay-by window and
+// the date it gives today, the allowed windows, and the fixed list of discount reasons (the UI
+// keeps no copy of that list). Anyone who may create a reservation may read it.
+router.get('/outright-defaults', requirePermission('reservations.create'), async (req, res, next) => {
+  try {
+    res.json({ ...(await outrightSale.getDefaults(req.orgId)), can_discount: can(req, 'reservations.discount') });
+  } catch (e) { next(e); }
+});
+
 router.post('/', requirePermission('reservations.create'), async (req, res, next) => {
   try {
     const { unit_id, customer_id, plan } = req.body || {};
@@ -149,6 +176,8 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
     const property_type = req.body?.property_type || 'off_plan';
     const tenancy_start_date = req.body?.tenancy_start_date || null;
     const tenancy_end_date = req.body?.tenancy_end_date || null;
+    let outrightAssessment = null;
+    let outrightReason = null;
 
     // A Sales Executive's own reservations are what makes them theirs — the
     // filter above reads sales_rep_id, so a rep who could set it to anything
@@ -178,6 +207,12 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
     }
     if (tenancy_end_date && tenancy_start_date && tenancy_end_date <= tenancy_start_date) {
       return res.status(400).json({ error: 'tenancy_end_date must be after tenancy_start_date.' });
+    }
+    // The plan's money, judged before the unit is read or claimed (utils/amount.js, cleanup item
+    // 1): a plain decimal, never "5e26", never negative, never past the ceiling. Absent stays
+    // absent so the older "needs a total_amount" refusals below keep their wording.
+    if (plan && typeof plan === 'object' && plan.total_amount != null) {
+      plan.total_amount = parseNaira(plan.total_amount, { field: 'total_amount' });
     }
 
     const [{ data: unit }, { data: customer }] = await Promise.all([
@@ -238,16 +273,31 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
       // creating (or approving) the deal themselves IS the confirmation —
       // the same reservations.reassign/jointSale asymmetry already used
       // elsewhere in this file for a decision a rep may see but not make.
-      if (unit.list_price != null && Number(plan.total_amount) < Number(unit.list_price) && isOwnRecordsOnly(req.orgRole)) {
-        return res.status(403).json({
-          error: `This price (₦${Number(plan.total_amount).toLocaleString('en-NG')}) is below the unit's list price `
-            + `(₦${Number(unit.list_price).toLocaleString('en-NG')}). An owner or the Head of Sales must create or `
-            + 'approve a discounted outright sale.',
+      //
+      // Pricing below list is a director-level decision (reservations.discount: owner and Sales
+      // Director — permissions.js decides, not this file), and the person who sets the price is
+      // the approver. It needs a reason from the fixed list, and "Other" needs the person's own
+      // words; the record is written once the reservation exists (below).
+      outrightAssessment = outrightSale.assessPrice({ listPrice: unit.list_price, agreedPrice: plan.total_amount });
+      if (outrightAssessment.discounted) {
+        if (!can(req, 'reservations.discount')) {
+          return res.status(403).json({
+            error: `This price (₦${Number(plan.total_amount).toLocaleString('en-NG')}) is below the unit's list price `
+              + `(₦${Number(unit.list_price).toLocaleString('en-NG')}). An owner or the Head of Sales must create or `
+              + 'approve a discounted outright sale.',
+          });
+        }
+        outrightReason = outrightSale.validateReason({
+          code: req.body?.discount_reason, text: req.body?.discount_reason_text,
         });
       }
       plan.number_of_installments = 1;
       plan.frequency = 'monthly'; // irrelevant to a single installment; installmentService still wants a value
-      plan.start_date = plan.start_date || lagosToday();
+      // The pay-by date IS the one installment's due date. A person may set it per sale (the form
+      // pre-fills it from the workspace's pay-by window); with none, the window decides. The
+      // older plan.start_date is still honoured as the same thing.
+      plan.start_date = await outrightSale.resolvePayBy(
+        req.orgId, req.body?.pay_by ?? plan.pay_by ?? plan.start_date);
     }
 
     // Reject bad plan input before touching the unit, so a validation error
@@ -318,6 +368,21 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
       throw err;
     }
 
+    // The record of a price agreed below list. Written BEFORE the plan, and unwound with the
+    // reservation if it fails: a discounted sale with no record of why must not exist.
+    let discountRecord = null;
+    if (outrightAssessment?.discounted) {
+      try {
+        discountRecord = await outrightSale.recordDiscount(req, {
+          reservationId: reservation.id, unitId: unit_id, assessment: outrightAssessment, reason: outrightReason,
+        });
+      } catch (err) {
+        await supabaseAdmin.from('re_reservations').delete().eq('id', reservation.id).eq('organization_id', req.orgId);
+        await releaseUnit();
+        return next(err);
+      }
+    }
+
     let planResult = null;
     if (plan) {
       try {
@@ -357,7 +422,7 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
         // problem, not the request's: hand it to errorHandler for a 503.
         if (isUpstreamUnavailable(err)) return next(err);
         return res.status(400).json({
-          error: err.code ? 'Could not build the installment schedule' : err.message,
+          error: err.code && !(err instanceof AmountError) ? 'Could not build the installment schedule' : err.message,
         });
       }
     }
@@ -385,6 +450,9 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
           frequency: plan.frequency || 'monthly',
           start_date: plan.start_date,
         } : null,
+        // An outright sale's one due date is its pay-by date.
+        pay_by: property_type === 'outright' && planResult ? plan.start_date : undefined,
+        discount_percent: discountRecord ? discountRecord.discount_percent : undefined,
       },
     });
 
@@ -398,82 +466,136 @@ router.post('/', requirePermission('reservations.create'), async (req, res, next
 
     res.status(201).json({
       reservation, plan: planResult,
+      pay_by: property_type === 'outright' && planResult ? plan.start_date : null,
+      discount: discountRecord,
       inquiry_linked: inquiryLink.inquiryId ? { id: inquiryLink.inquiryId, auto: inquiryLink.auto } : null,
     });
   } catch (e) { next(e); }
 });
 
+// The detail of one outright sale: its status (Awaiting payment / Part paid / Paid / Past pay-by
+// date) and, if it was priced below list, the discount record — list price, agreed price, amount
+// and percentage, the reason, who set the price and when. Same boundary as every :id route here:
+// a Sales Executive reads their own sale only, and the naira figures need financial.view.
+router.get('/:id/outright', requirePermission('reservations.read'), async (req, res, next) => {
+  try {
+    const { data: reservation, error } = await supabaseAdmin
+      .from('re_reservations')
+      .select('id, status, property_type, sales_rep_id')
+      .eq('id', req.params.id).eq('organization_id', req.orgId).maybeSingle();
+    if (error) throw error;
+    if (!reservation) return res.status(404).json({ error: 'Reservation not found' });
+    if (isOwnRecordsOnly(req.orgRole)) {
+      const repIds = await salesRepIdsFor(req);
+      if (!reservation.sales_rep_id || !repIds.includes(reservation.sales_rep_id)) {
+        return res.status(404).json({ error: 'Reservation not found' });
+      }
+    }
+    if (!isOutright(reservation)) return res.status(404).json({ error: 'This is not an outright sale.' });
+
+    const withMoney = can(req, 'financial.view');
+    const status = (await outrightSale.statusesFor(req.orgId, [reservation])).get(reservation.id) || null;
+    res.json({
+      reservation_id: reservation.id,
+      status: status && !withMoney ? { ...status, amount_due: null, amount_paid: null, balance: null } : status,
+      discount: withMoney ? await outrightSale.getDiscount(req.orgId, reservation.id) : null,
+    });
+  } catch (e) { next(e); }
+});
+
+// The reservation a status change or its pre-check is about, with the Sales
+// Executive boundary applied: a rep may act on their own sale, never a
+// colleague's (a colleague's reads as not found, as on the list above).
+async function loadForStatusChange(req) {
+  const { data: existing, error } = await supabaseAdmin
+    .from('re_reservations')
+    .select('id, unit_id, status, property_type, sales_rep_id')
+    .eq('id', req.params.id)
+    .eq('organization_id', req.orgId)
+    .maybeSingle();
+  if (error) throw error;
+  if (!existing) return null;
+  if (isOwnRecordsOnly(req.orgRole)) {
+    const repIds = await salesRepIdsFor(req);
+    if (!existing.sales_rep_id || !repIds.includes(existing.sales_rep_id)) return null;
+  }
+  return existing;
+}
+
+// Audit C1-M8 — what the status dialog needs to know before it is submitted:
+// is money recorded on this reservation, and may this caller close it anyway.
+// The answer is a convenience for the screen; PATCH /:id/status re-checks
+// everything under the reservation lock (reservationClosureService).
+router.get('/:id/closure-check', requirePermission('reservations.updateStatus'), async (req, res, next) => {
+  try {
+    const existing = await loadForStatusChange(req);
+    if (!existing) return res.status(404).json({ error: 'Reservation not found' });
+    const check = await closures.closureCheck(req.orgId, existing.id);
+    const withMoney = can(req, 'financial.view');
+    res.json({
+      status: existing.status,
+      available: check.available,
+      has_money: check.available ? check.has_money : null,
+      // The figures themselves only for a role that may see naira.
+      money_recorded: check.available && withMoney ? check.money_recorded : null,
+      escrow_held: check.available && withMoney ? check.escrow_held : null,
+      balance_outstanding: check.available && withMoney ? check.balance_outstanding : null,
+      may_close_with_money: can(req, 'reservations.closeWithMoney'),
+      outcomes: closures.CLOSURE_OUTCOMES,
+      reason_min: closures.REASON_MIN,
+      reason_max: closures.REASON_MAX,
+    });
+  } catch (e) { next(e); }
+});
+
+// Body: { status, outcome?, reason? }. With money recorded on the reservation,
+// cancelling or completing (and re-opening) is the owner's or a sales
+// director's, with a reason, and an outcome when cancelling — enforced by
+// re_change_reservation_status (migrations/125), which also moves the unit and
+// writes the closure record in the same transaction.
 router.patch('/:id/status', requirePermission('reservations.updateStatus'), async (req, res, next) => {
   try {
-    const { status } = req.body || {};
+    const { status, outcome, reason } = req.body || {};
     if (!RESERVATION_STATUSES.includes(status)) {
       return res.status(400).json({ error: `status must be one of: ${RESERVATION_STATUSES.join(', ')}` });
     }
 
-    const { data: existing } = await supabaseAdmin
-      .from('re_reservations')
-      .select('id, unit_id, status, property_type, sales_rep_id')
-      .eq('id', req.params.id)
-      .eq('organization_id', req.orgId)
-      .maybeSingle();
+    const existing = await loadForStatusChange(req);
     if (!existing) return res.status(404).json({ error: 'Reservation not found' });
 
-    // Same boundary as the list above: a Sales Executive may change the
-    // status of their own sale, never a colleague's.
-    if (isOwnRecordsOnly(req.orgRole)) {
-      const repIds = await salesRepIdsFor(req);
-      if (!existing.sales_rep_id || !repIds.includes(existing.sales_rep_id)) {
-        return res.status(404).json({ error: 'Reservation not found' });
-      }
-    }
-
-    const { data: reservation, error } = await supabaseAdmin
-      .from('re_reservations')
-      .update({ status })
-      .eq('id', req.params.id)
-      .eq('organization_id', req.orgId)
-      .select()
-      .single();
-    if (error) {
-      // The partial unique index (one live reservation per unit) is what
-      // actually blocks a double allocation here — reactivating a cancelled
-      // reservation (or any transition off it) races the same unit being
-      // claimed by someone else in the meantime, the same conflict
-      // POST /reservations already handles explicitly rather than as a raw 500.
-      if (error.code === '23505') {
-        return res.status(409).json({
-          error: 'This unit already has another active reservation. Double allocation blocked.',
-        });
-      }
-      throw error;
-    }
-
-    // Unit status follows the reservation: cancelling puts the unit back on
-    // the market, completing takes it off for good — UNLESS this is a
-    // rental, where "completed" means a tenancy ended, not a unit sold. A
-    // rental unit is never "sold" by this transition, and mapping it to
-    // 'sold' would permanently retire it from ever being let again, since
-    // only an 'available' unit can be claimed by a new reservation.
-    const unitStatus = status === 'cancelled' ? 'available'
-      : status === 'completed' ? (existing.property_type === 'rental' ? 'available' : 'sold')
-      : 'reserved';
-
-    const { error: unitErr } = await supabaseAdmin
-      .from('re_units')
-      .update({ status: unitStatus })
-      .eq('id', reservation.unit_id)
-      .eq('organization_id', req.orgId);
-    if (unitErr) throw unitErr;
-
-    audit(req, {
-      action: `reservation.${status}`,
-      entityType: 're_reservations',
-      entityId: reservation.id,
-      summary: `Reservation moved from ${existing.status} to ${status}; unit marked ${unitStatus}`,
-      metadata: { from: existing.status, to: status, unit_id: reservation.unit_id, unit_status: unitStatus },
+    // Unit status follows the reservation (inside the function): cancelling
+    // puts the unit back on the market, completing takes it off for good —
+    // UNLESS this is a rental, where "completed" means a tenancy ended, not a
+    // unit sold, and the unit returns to available to be let again.
+    // The partial unique index (one live reservation per unit) still blocks a
+    // double allocation when a cancelled reservation is re-opened: 409.
+    const result = await closures.changeStatus({
+      orgId: req.orgId,
+      existing,
+      toStatus: status,
+      mayCloseWithMoney: can(req, 'reservations.closeWithMoney'),
+      outcome,
+      reason,
+      actorId: req.userId,
     });
 
-    res.json(reservation);
+    if (result.changed) {
+      const metadata = {
+        from: result.fromStatus, to: status, unit_id: result.reservation.unit_id, unit_status: result.unitStatus,
+      };
+      // The reason itself stays in re_reservation_closures only (one copy of free text).
+      if (result.closureId) Object.assign(metadata, { closure_id: result.closureId, outcome: result.outcome, with_money: true });
+      audit(req, {
+        action: `reservation.${status}`,
+        entityType: 're_reservations',
+        entityId: result.reservation.id,
+        summary: `Reservation moved from ${result.fromStatus} to ${status}; unit marked ${result.unitStatus}`
+          + (result.closureId ? ` (money recorded${result.outcome ? `, outcome: ${result.outcome}` : ''})` : ''),
+        metadata,
+      });
+    }
+
+    res.json(result.reservation);
   } catch (e) { next(e); }
 });
 
@@ -602,6 +724,7 @@ router.get('/:id/restructure', requirePermission('reservations.restructure'), as
     const response = {
       contract_value: state.contract_value,
       total_paid: state.total_paid,
+      waived: state.waived,
       remaining: state.remaining,
       paid_rows: state.paid_rows,
       unpaid_rows: state.unpaid_rows,
@@ -678,12 +801,14 @@ router.get('/:id/renew-tenancy', requirePermission('reservations.renewTenancy'),
 router.post('/:id/renew-tenancy', requirePermission('reservations.renewTenancy'), async (req, res, next) => {
   try {
     const { monthly_rent, duration_months, start_date, reason } = req.body || {};
-    if (!monthly_rent || !duration_months) {
+    // An absent rent or term keeps the older refusal; a rent that is PRESENT (0, '', '5e26') is judged by
+    // utils/amount.js below, so it gets the one amount message and code.
+    if (monthly_rent === undefined || monthly_rent === null || !duration_months) {
       return res.status(400).json({ error: 'monthly_rent and duration_months are required' });
     }
 
     const result = await renewTenancy(req, req.params.id, {
-      monthlyRent: Number(monthly_rent),
+      monthlyRent: parseNaira(monthly_rent, { field: 'monthly_rent' }),
       durationMonths: Number(duration_months),
       startDate: start_date || null,
       reason: reason || null,

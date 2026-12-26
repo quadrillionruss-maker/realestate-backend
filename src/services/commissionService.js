@@ -28,6 +28,7 @@
 //    re-record — without a rep being paid twice for the same money.
 
 const { supabaseAdmin } = require('../middleware/orgContext');
+const { isInstallmentPlan } = require('./saleKind');
 const { lagosToday } = require('./overdueService');
 const { lagosDateOf, monthStartOfDate, dateRangeBounds } = require('../utils/lagosTime');
 const { auditSystem } = require('./auditService');
@@ -37,8 +38,12 @@ const { auditSystem } = require('./auditService');
 // BALANCE — see that file's own header).
 const { contractValue } = require('./restructureService');
 const escrow = require('./escrowService');
+const { toKobo, toNaira } = require('../utils/money');
 
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
+// One naira figure plus another, added in kobo (money.js) so a long running
+// total never drifts: each step is exact, and round2 on the result is a no-op.
+const addNaira = (a, b) => toNaira(toKobo(a || 0) + toKobo(b || 0));
 
 // Called from paymentEvents after a payment lands. Never throws: a commission
 // that failed to accrue is a reconcilable bookkeeping gap, while a payment
@@ -47,22 +52,29 @@ async function accrueForPayment({ orgId, payment, reservation, salesRep }) {
   try {
     if (!salesRep?.id) return { accrued: false, reason: 'no sales rep on the reservation' };
 
-    // A reallocation row moves an existing credit onto a different
-    // installment — it is not new money, so it earns no new commission. The
-    // qualifying portion was already accrued on the payment it came from
-    // (capped by the same overpayment subtraction below).
-    if (payment.reallocated_from_payment_id) {
-      return { accrued: false, reason: 'reallocated credit — already accrued on the original payment' };
-    }
-
     const rate = Number(reservation.commission_rate ?? salesRep.commission_rate ?? 0);
     if (!(rate > 0)) return { accrued: false, reason: 'rep has no commission rate set' };
 
     // Capped at what was actually due, not the full amount transferred — a
     // buyer who sends ₦5m against a ₦500k installment should not pay the rep
     // commission on the ₦4.5m sitting as an unresolved credit.
-    const base = Math.max(0, Number(payment.amount || 0) - Number(payment.overpayment || 0));
-    if (!(base > 0)) return { accrued: false, reason: 'payment has no amount' };
+    //
+    // Audit C1-M7 (Phase 2 item 9, your ruling M7): money applied LATER from
+    // that credit earns commission. A reallocation row (reallocated_from_payment_id)
+    // used to be skipped outright, on the belief that its money had been accrued
+    // on the payment it came from — but that payment's base is exactly the
+    // line below, which leaves the credit out. So a buyer who prepaid three
+    // installments in one transfer earned the rep commission on one. Now the
+    // reallocation row accrues on what it applies (its amount less any credit
+    // it leaves over in turn), on the reservation its installment belongs to.
+    // Across a payment and every reallocation of its credit the bases add up to
+    // the money actually applied, never more: each row's base leaves out exactly
+    // the credit the next row spends, and one credit can be spent only once
+    // (unique reallocated_from_payment_id, migrations/007). Kobo, not naira floats.
+    const baseKobo = Math.max(0, toKobo(payment.amount || 0) - toKobo(payment.overpayment || 0));
+    if (!(baseKobo > 0)) return { accrued: false, reason: 'payment has no amount' };
+    const base = toNaira(baseKobo);
+    const commissionAmount = toNaira(Math.round((baseKobo * rate) / 100));
 
     const { data, error } = await supabaseAdmin
       .from('re_commissions')
@@ -73,7 +85,7 @@ async function accrueForPayment({ orgId, payment, reservation, salesRep }) {
         payment_id: payment.id,
         rate,
         base_amount: base,
-        amount: round2((base * rate) / 100),
+        amount: commissionAmount,
       })
       .select()
       .single();
@@ -91,8 +103,12 @@ async function accrueForPayment({ orgId, payment, reservation, salesRep }) {
       action: 'commission.accrued',
       entityType: 're_commissions',
       entityId: data.id,
-      summary: `₦${round2((base * rate) / 100).toLocaleString('en-NG')} commission accrued for ${salesRep.id} at ${rate}%`,
-      metadata: { sales_rep_id: salesRep.id, reservation_id: reservation.id, payment_id: payment.id, rate, base_amount: base },
+      summary: `₦${commissionAmount.toLocaleString('en-NG')} commission accrued for ${salesRep.id} at ${rate}%`
+        + (payment.reallocated_from_payment_id ? ' on credit applied from an earlier payment' : ''),
+      metadata: {
+        sales_rep_id: salesRep.id, reservation_id: reservation.id, payment_id: payment.id, rate, base_amount: base,
+        ...(payment.reallocated_from_payment_id ? { applied_credit_from_payment_id: payment.reallocated_from_payment_id } : {}),
+      },
     });
 
     return { accrued: true, commission: data };
@@ -137,12 +153,12 @@ async function summaryByRep(orgId, { from = null, to = null } = {}) {
 
     const amount = Number(row.amount || 0);
     if (row.status !== 'void') {
-      entry.earned += amount;
-      entry.collected_base += Number(row.base_amount || 0);
+      entry.earned = addNaira(entry.earned, amount);
+      entry.collected_base = addNaira(entry.collected_base, row.base_amount);
       entry.entries += 1;
-      if (row.status === 'paid') entry.paid += amount;
-      else if (row.status === 'approved') entry.approved += amount;
-      else entry.accrued += amount;
+      if (row.status === 'paid') entry.paid = addNaira(entry.paid, amount);
+      else if (row.status === 'approved') entry.approved = addNaira(entry.approved, amount);
+      else entry.accrued = addNaira(entry.accrued, amount);
     }
 
     byRep.set(key, entry);
@@ -155,7 +171,7 @@ async function summaryByRep(orgId, { from = null, to = null } = {}) {
       accrued: round2(entry.accrued),
       approved: round2(entry.approved),
       paid: round2(entry.paid),
-      outstanding: round2(entry.accrued + entry.approved),
+      outstanding: round2(addNaira(entry.accrued, entry.approved)),
       collected_base: round2(entry.collected_base),
     }))
     .sort((a, b) => b.earned - a.earned);
@@ -173,7 +189,7 @@ async function repPerformance(orgId, { now = new Date() } = {}) {
     supabaseAdmin
       .from('re_reservations')
       .select(`
-        id, sales_rep_id, status, created_at,
+        id, sales_rep_id, status, created_at, property_type,
         re_units(list_price),
         re_installment_plans(
           status, total_amount,
@@ -218,14 +234,15 @@ async function repPerformance(orgId, { now = new Date() } = {}) {
         : [reservation.re_installment_plans].filter(Boolean);
       const plan = plans.find((p) => p?.status === 'active') || null;
 
-      portfolioValue += Number(plan?.total_amount || reservation.re_units?.list_price || 0);
+      portfolioValue = addNaira(portfolioValue, plan?.total_amount || reservation.re_units?.list_price);
 
       const schedule = plan?.re_installment_schedule || [];
       for (const row of schedule) {
-        if (row.status === 'paid') collected += Number(row.amount_due || 0);
-        if (row.status === 'overdue') {
+        if (row.status === 'paid') collected = addNaira(collected, row.amount_due);
+        // A cash sale awaiting its pay-by date is not an overdue installment (saleKind.js).
+        if (row.status === 'overdue' && isInstallmentPlan(reservation)) {
           overdueInstallments += 1;
-          overdueAmount += Number(row.amount_due || 0);
+          overdueAmount = addNaira(overdueAmount, row.amount_due);
           buyersAtRisk.add(reservation.id);
         }
       }
@@ -233,7 +250,7 @@ async function repPerformance(orgId, { now = new Date() } = {}) {
 
     const earned = (commissions.data || [])
       .filter((c) => c.sales_rep_id === rep.id && c.status !== 'void')
-      .reduce((sum, c) => sum + Number(c.amount || 0), 0);
+      .reduce((sum, c) => addNaira(sum, c.amount), 0);
 
     return {
       sales_rep_id: rep.id,
@@ -277,7 +294,7 @@ async function leaderboard(orgId, { from = null, to = null, projectId = null } =
   let reservationsQuery = supabaseAdmin
     .from('re_reservations')
     .select(`
-      id, sales_rep_id, created_at,
+      id, sales_rep_id, created_at, property_type,
       re_units(list_price, project_id),
       re_installment_plans(
         status, total_amount, original_total_amount,
@@ -363,7 +380,7 @@ async function leaderboard(orgId, { from = null, to = null, projectId = null } =
       // AUDIT FIX (F7) — contractValue() reads original_total_amount first,
       // so a restructured deal's true contract value is used here, not the
       // active plan's total_amount, which is only what's left to pay.
-      portfolioValue += activePlan ? contractValue(activePlan) : Number(reservation.re_units?.list_price || 0);
+      portfolioValue = addNaira(portfolioValue, activePlan ? contractValue(activePlan) : reservation.re_units?.list_price);
 
       // AUDIT FIX (F7) — every plan this reservation has ever had, not just
       // the current one: a restructure supersedes the OLD plan but its paid
@@ -372,15 +389,19 @@ async function leaderboard(orgId, { from = null, to = null, projectId = null } =
       // silently dropping every installment paid before the restructure.
       for (const plan of plans) {
         for (const row of plan?.re_installment_schedule || []) {
-          if (row.status === 'paid') { collected += Number(row.amount_due || 0); dueEvents += 1; }
-          else if (row.status === 'overdue') { dueEvents += 1; overdueEvents += 1; }
+          if (row.status === 'paid') {
+            collected = addNaira(collected, row.amount_due);
+            // The default rate is a rate of INSTALLMENTS paid late or not at all; a lump-sum
+            // outright sale is money collected, but it is not an installment event (saleKind.js).
+            if (isInstallmentPlan(reservation)) dueEvents += 1;
+          } else if (row.status === 'overdue' && isInstallmentPlan(reservation)) { dueEvents += 1; overdueEvents += 1; }
         }
       }
     }
 
     const earned = commissions
       .filter((c) => c.sales_rep_id === rep.id && c.status !== 'void')
-      .reduce((total, c) => total + Number(c.amount || 0), 0);
+      .reduce((total, c) => addNaira(total, c.amount), 0);
 
     return {
       sales_rep_id: rep.id,

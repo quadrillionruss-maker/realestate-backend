@@ -27,6 +27,7 @@
 const express = require('express');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission } = require('../middleware/rbac');
+const { requireFeature } = require('../middleware/entitlements');
 const { audit } = require('../services/auditService');
 const paymentStress = require('../services/paymentStressService');
 const cfg = require('../config/paymentStress');
@@ -46,7 +47,7 @@ function tooSoon(res, remainingMs) {
   });
 }
 
-router.post('/assess', requirePermission('paymentStress.assess'), async (req, res, next) => {
+router.post('/assess', requirePermission('paymentStress.assess'), requireFeature('paymentStress', { readsOpen: true }), async (req, res, next) => {
   const orgId = req.orgId;
   if (running.has(orgId)) {
     return res.status(409).json({ error: 'An assessment is already running for this workspace.', code: 'ASSESS_RUNNING' });

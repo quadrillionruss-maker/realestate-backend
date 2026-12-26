@@ -32,9 +32,11 @@
 // A reservation with none of these five signals yet (brand new, nothing
 // due, no promises, never escalated, no activity logged) scores 0 — no
 // risk on record, not a penalty for being new.
+const { isUndated } = require('../utils/paidDate');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { STAGES } = require('./escalationService');
 const { lagosToday } = require('./overdueService');
+const { isInstallmentPlan } = require('./saleKind');
 
 const WEIGHTS = { trend: 30, timing: 20, promises: 20, velocity: 15, response: 15 };
 const HIGH_RISK_THRESHOLD = 70;
@@ -56,7 +58,7 @@ async function loadReservationHistory(orgId, reservationId) {
   const { data: reservation, error: resErr } = await supabaseAdmin
     .from('re_reservations')
     .select(`
-      id, customer_id, created_at, escalation_stage, escalated_at, status,
+      id, customer_id, created_at, escalation_stage, escalated_at, status, property_type,
       re_installment_plans(
         id, status,
         re_installment_schedule(id, due_date, status, paid_at, amount_due)
@@ -109,7 +111,7 @@ async function loadReservationHistory(orgId, reservationId) {
 
 function computeFromHistory({ reservation, payments, promises, activities }, today = lagosToday()) {
   // ── 1. Payment trend ───────────────────────────────────────────────────
-  const paidDates = payments.map((p) => p.paid_at).filter(Boolean).sort();
+  const paidDates = payments.map((p) => p.paid_at).filter((d) => d && !isUndated(d)).sort();
   const last3 = paidDates.slice(-3);
   let trendRisk = 0;
   let trendDetail = { evidence: last3.length >= 3 };
@@ -125,7 +127,9 @@ function computeFromHistory({ reservation, payments, promises, activities }, tod
   }
 
   // ── 2. Timing — the earliest unpaid installment, if any ────────────────
-  const dueRows = asArray(reservation.re_installment_plans)
+  // An outright sale has no installment to be late on — its row is a pay-by date, not a due
+  // date a buyer can default on (saleKind.js) — so it carries no timing risk.
+  const dueRows = (isInstallmentPlan(reservation) ? asArray(reservation.re_installment_plans) : [])
     .flatMap((plan) => asArray(plan.re_installment_schedule))
     .filter((row) => row.status === 'pending' || row.status === 'overdue')
     .sort((a, b) => (a.due_date < b.due_date ? -1 : 1));

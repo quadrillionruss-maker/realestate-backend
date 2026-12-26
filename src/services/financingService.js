@@ -16,6 +16,7 @@ const { uploadPdf } = require('./documentStorage');
 const { paymentHistory } = require('./legalCaseService');
 const creditScore = require('./creditScoreService');
 const { audit, auditSystem } = require('./auditService');
+const { parseNaira } = require('../utils/amount');
 const notify = require('./notificationService');
 const approvals = require('./approvalService');
 
@@ -92,8 +93,10 @@ async function generateFinancingLetter(orgId, reservationId) {
     : 100;
 
   const companyName = branding.brand_company_name || branding.company_name || branding.full_name || 'Our Company';
-  const logoUrl = branding.brand_logo_url || branding.logo_url;
-  const logoBlock = (logoUrl && String(logoUrl).startsWith('https://'))
+  // Audit C2-L9: only a file in our own public-assets bucket (brandingService.safeLogoUrl).
+  const { safeLogoUrl } = require('./brandingService');
+  const logoUrl = safeLogoUrl(branding.brand_logo_url) || safeLogoUrl(branding.logo_url);
+  const logoBlock = logoUrl
     ? `<img src="${escapeHtml(logoUrl)}" alt="${escapeHtml(companyName)}">`
     : '';
 
@@ -121,12 +124,13 @@ async function generateFinancingLetter(orgId, reservationId) {
     score,
     consistencyRate,
     history,
+    branding,
   };
 }
 
 async function storeFinancingLetter(orgId, reservationId) {
-  const { html } = await generateFinancingLetter(orgId, reservationId);
-  const pdf = await renderHtmlToPdf(html);
+  const { html, branding } = await generateFinancingLetter(orgId, reservationId);
+  const pdf = await renderHtmlToPdf(html, { orgId, branding });
   const storagePath = `${orgId}/${reservationId}/financing_letter-${Date.now()}.pdf`;
   await uploadPdf(storagePath, pdf);
 
@@ -150,8 +154,7 @@ async function storeFinancingLetter(orgId, reservationId) {
 async function requestFinancing(customer, reservationId, { bankName, amountRequested, notes }) {
   const trimmedBank = String(bankName || '').trim();
   if (!trimmedBank) throw Object.assign(new Error('bank_name is required'), { statusCode: 400 });
-  const amount = Number(amountRequested);
-  if (!(amount > 0)) throw Object.assign(new Error('amount_requested must be a positive amount'), { statusCode: 400 });
+  const amount = parseNaira(amountRequested, { field: 'amount_requested' });
 
   const history = await paymentHistory(customer.organization_id, reservationId);
   if (!history) throw Object.assign(new Error('Reservation not found'), { statusCode: 404 });

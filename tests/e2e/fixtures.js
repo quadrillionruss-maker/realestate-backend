@@ -12,8 +12,9 @@
 //   • Anything that still tries :4000 or the production host is aborted, and
 //     the test fails, naming the request.
 const base = require('@playwright/test');
+const projectRefs = require('../../src/config/projectRefs'); // the ONE place the project refs are written (src/config/projectRefs.js)
 
-const PRODUCTION = /localhost:4000|onrender\.com|zerxjalgbsftiwhtiaim/;
+const PRODUCTION = projectRefs.productionEscapePattern();
 
 const test = base.test.extend({
   page: async ({ page }, use) => {

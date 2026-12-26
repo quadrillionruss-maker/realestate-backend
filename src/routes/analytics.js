@@ -6,13 +6,14 @@
 // patterns a workspace's collections strategy is actually built on.
 const express = require('express');
 const { requirePermission } = require('../middleware/rbac');
+const { requireFeature } = require('../middleware/entitlements');
 const outcomes = require('../services/outcomeService');
 const recoveryPlaybook = require('../services/recoveryPlaybookService');
 const developerDna = require('../services/developerDnaService');
 const decisionLedger = require('../services/decisionLedgerService');
 const router = express.Router();
 
-router.get('/outcomes', requirePermission('analytics.outcomes'), async (req, res, next) => {
+router.get('/outcomes', requirePermission('analytics.outcomes'), requireFeature('collectionsDashboard'), async (req, res, next) => {
   try {
     const result = await outcomes.getOutcomeAnalytics(req.orgId);
     res.json(result);
@@ -23,7 +24,7 @@ router.get('/outcomes', requirePermission('analytics.outcomes'), async (req, res
 // both read the same table, both are a workspace-wide pattern rather than
 // any one director's own book, so a second near-identical permission would
 // gate the same access twice under two different names.
-router.get('/communication-effectiveness', requirePermission('analytics.outcomes'), async (req, res, next) => {
+router.get('/communication-effectiveness', requirePermission('analytics.outcomes'), requireFeature('collectionsDashboard'), async (req, res, next) => {
   try {
     const result = await outcomes.getCommunicationEffectiveness(req.orgId);
     result.top_insights = outcomes.deriveTopInsights(result);
@@ -36,7 +37,7 @@ router.get('/communication-effectiveness', requirePermission('analytics.outcomes
 // recomputeForAllOrgs), never on a request; this always returns whatever
 // that sweep last computed, one row per escalation stage, every stage
 // present even where the sweep has not run for this org yet.
-router.get('/recovery-playbook', requirePermission('analytics.outcomes'), async (req, res, next) => {
+router.get('/recovery-playbook', requirePermission('analytics.outcomes'), requireFeature('collectionsDashboard'), async (req, res, next) => {
   try {
     const result = await recoveryPlaybook.getPlaybook(req.orgId);
     res.json(result);

@@ -11,6 +11,7 @@
 // To run one suite on its own: npm run test:syntax | test:logic | test:schema.
 const path = require('path');
 const { spawnSync } = require('child_process');
+const testEnv = require('../src/test/support/testEnv');
 
 const root = path.join(__dirname, '..');
 const SUITES = [
@@ -18,17 +19,27 @@ const SUITES = [
   ['logic', 'src/test/logic.test.js'],
   ['funnel', 'src/test/funnel.test.js'],
   ['velocity', 'src/test/velocity.test.js'],
+  ['brand', 'src/test/brand.test.js'],
+  ['plans', 'src/test/plans.test.js'],
+  ['cron', 'src/test/cron.test.js'],
+  ['guards', 'src/test/guards.test.js'],
+  ['amounts', 'src/test/amounts.test.js'],
+  ['finance', 'src/test/finance.test.js'],
+  ['schema-guard', 'src/test/schemaGuard.test.js'],
+  ['function-privileges', 'src/test/functionPrivileges.test.js'],
   ['schema', 'src/test/schema.test.js'],
 ];
 
 // Runs every suite in order and returns [{ name, failed, how, seconds }].
 // A failed suite never stops the ones after it.
-function runSuites(suites, { stdio = 'inherit', log = console.log } = {}) {
+function runSuites(suites, { stdio = 'inherit', log = console.log, env = process.env } = {}) {
   const results = [];
+  // Every suite runs against a LOCAL placeholder database URL, whatever the shell exports (item 8).
+  const childEnv = { ...env, SUPABASE_URL: testEnv.LOCAL_SUPABASE_URL };
   for (const [name, file] of suites) {
     log(`\n══ ${name} (${file}) ══`);
     const started = Date.now();
-    const run = spawnSync(process.execPath, [path.resolve(root, file)], { cwd: root, stdio });
+    const run = spawnSync(process.execPath, [path.resolve(root, file)], { cwd: root, stdio, env: childEnv });
     const how = run.error ? `could not start: ${run.error.message}`
       : run.signal ? `killed by ${run.signal}`
         : `exit ${run.status}`;
@@ -38,6 +49,13 @@ function runSuites(suites, { stdio = 'inherit', log = console.log } = {}) {
 }
 
 function main() {
+  // A shell that exports the PRODUCTION database URL fails the whole run once, up front, with the
+  // sentence that says what to unset (the suites refuse it too when run one at a time).
+  const refusal = testEnv.refusal(process.env);
+  if (refusal) {
+    console.error(refusal);
+    process.exit(1);
+  }
   const results = runSuites(SUITES);
   console.log('\n══ summary ══');
   for (const r of results) console.log(`  ${r.failed ? 'FAIL' : 'ok  '} ${r.name.padEnd(7)} ${r.how} (${r.seconds}s)`);

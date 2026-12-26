@@ -25,7 +25,17 @@ test('a brand new solo workspace shows the onboarding card at 0/8, and its first
   if (!registerRes.ok()) {
     throw new Error(`register failed: ${registerRes.status()} ${await registerRes.text()}`);
   }
-  const { token } = await registerRes.json();
+  const registered = await registerRes.json();
+  const { token } = registered;
+  // migrations/134: the new workspace waits for approval (see login.spec.js's approve()).
+  if (registered.signup_status === 'pending') {
+    const secret = process.env.E2E_ADMIN_SECRET;
+    if (!secret) throw new Error('This account is waiting for approval: set E2E_ADMIN_SECRET to the staging server\'s ADMIN_SECRET.');
+    const ok = await request.post(`${baseURL}/api/admin/signups/${registered.user.id}/approve`, {
+      headers: { Authorization: `Bearer ${secret}` }, data: { actor: 'e2e' },
+    });
+    if (!ok.ok()) throw new Error(`approve failed: ${ok.status()}`);
+  }
 
   // A solo account is always 'owner' (CLAUDE.md's "Org scoping") and
   // wantsOnboarding in screens.js gates the card to owner alone — so seeding

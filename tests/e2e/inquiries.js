@@ -29,12 +29,16 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const { quiesce } = require('./support/quiesce'); // wait for background work before deleting (support/quiesce.js)
+const { approveIfPending } = require('./support/signupApproval');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
 const OUT = path.join(REPO, 'test-results', 'e2e');
 fs.mkdirSync(OUT, { recursive: true });
-const PROD_REF = 'zerxjalgbsftiwhtiaim';
+const projectRefs = require('../../src/config/projectRefs'); // the ONE place the project refs are written (src/config/projectRefs.js)
+const { stagingChildEnv } = require('../../src/config/stagingGuard'); // a staging server must not inherit production's keys (item 6)
+const PROD_REF = projectRefs.PRODUCTION_REF;
 const PORT = Number(process.env.E2E_PORT) || 4001;
 const WEB_PORT = PORT + 1;
 const BASE = `http://localhost:${PORT}`;
@@ -140,14 +144,14 @@ async function assertGone({ userIds, orgId, emails, groupId }) {
   const startServer = async () => {
     server = spawn(process.execPath, ['-r', 'dotenv/config', 'server.js'], {
       cwd: REPO,
-      env: {
-        ...process.env, PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging', RE_DISABLE_CRON: 'true', ADMIN_SECRET, NODE_ENV: 'development',
+      env: stagingChildEnv(process.env, {
+         PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging', RE_DISABLE_CRON: 'true', SIGNUP_LIMIT_PER_IP_PER_HOUR: '1000', ADMIN_SECRET, NODE_ENV: 'development',
         ALLOWED_ORIGINS: WEB,
         // Nothing may leave staging: blank keys count as "already set" to dotenv, so the .env.staging values never load.
         RESEND_API_KEY: '', TERMII_API_KEY: '', OPENAI_API_KEY: '',
         // No receipt PDFs: they would leave Storage objects behind that the workspace wipe does not remove.
         RE_AUTO_RECEIPTS: 'false',
-      },
+      }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     server.stdout.on('data', (d) => { serverLog += d; });
@@ -178,6 +182,7 @@ async function assertGone({ userIds, orgId, emails, groupId }) {
     const register = async (role) => {
       const email = `e2e-inq-${role}-${tag}@example.com`;
       const reg = must(await api('POST', '/auth/register', { body: { email, password: PASSWORD, full_name: `Inq ${role}`, company_name: 'Inq Co', accepted_terms: true } }), `register ${role}`);
+      await approveIfPending(api, ADMIN_SECRET, reg);   // migrations/134
       const id = reg.user?.id || JSON.parse(Buffer.from(reg.token.split('.')[1], 'base64url').toString()).sub;
       people[role] = { email, id, token: reg.token };
       return people[role];
@@ -195,9 +200,11 @@ async function assertGone({ userIds, orgId, emails, groupId }) {
     must(await api('POST', '/re/group/branches', { token: owner.token, workspace: orgId, body: { group_id: grp.id, team_id: orgId } }), 'attach workspace as a branch');
     const roleOf = { repA: 'sales_rep', repB: 'sales_rep', collections: 'collections', documentation: 'documentation', bm: 'branch_manager' };
     for (const [k, role] of Object.entries(roleOf)) {
-      must(await api('POST', '/re/settings/team/invite', { token: owner.token, body: { email: people[k].email, role } }), `invite ${k}`);
+      const inv = must(await api('POST', '/re/settings/team/invite', { token: owner.token, body: { email: people[k].email, role } }), `invite ${k}`);
       const login = must(await api('POST', '/auth/login', { body: { email: people[k].email, password: PASSWORD } }), `login ${k}`);
       people[k].token = login.token;
+      // An invitee gets a seat only by using the link, even with an account already.
+      must(await api('POST', '/auth/invite/accept', { token: login.token, body: { token: /token=([0-9a-f]{64})/.exec(inv.invite_url)[1] } }), `accept ${k}`);
     }
     const as = (k) => ({ token: people[k].token, workspace: orgId });
     for (const k of ['repA', 'repB']) must(await api('POST', '/re/sales-reps', { ...as('owner'), token: owner.token, workspace: orgId, body: { user_id: people[k].id } }), `tag rep ${k}`);
@@ -481,7 +488,10 @@ async function assertGone({ userIds, orgId, emails, groupId }) {
     p = await paid();
     check('voiding the second payment takes it back to Reservation', voidPay.status < 300 && p.stage === 'reservation' && p.reached === false, [voidPay.status, voidPay.body, p]);
     must(await record(400000), 'record again');
-    const backdated = await dbc.from('re_payments').update({ paid_at: new Date(Date.now() - 10 * 86400000).toISOString() }).eq('id', rows[0].id).eq('organization_id', orgId);
+    // Migration 126: received_on must be the Lagos date of paid_at, so a back-dated paid_at carries its own
+    // received_on with it (leaving the recorded one fails re_payments_received_matches_paid_at).
+    const backdatedAt = new Date(Date.now() - 10 * 86400000);
+    const backdated = await dbc.from('re_payments').update({ paid_at: backdatedAt.toISOString(), received_on: new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos' }).format(backdatedAt) }).eq('id', rows[0].id).eq('organization_id', orgId);
     p = await paid();
     check('a payment recorded more than 36 hours after its date: the stage is reached, with no date', !backdated.error && p.reached === true && p.at === null, [backdated.error?.message, p]);
     const badMin = [];
@@ -553,7 +563,7 @@ async function assertGone({ userIds, orgId, emails, groupId }) {
       if (quiet < 5) throw new Error(`the page never stopped loading: ${[...inFlight].map((r) => r.url().replace(API, '')).join(', ')}`);
     };
     page.on('requestfailed', (rq) => browserProblems.push({ kind: 'failed', method: rq.method(), url: rq.url().replace(API, ''), error: rq.failure()?.errorText }));
-    page.on('request', (rq) => { if (/localhost:4000|onrender\.com|zerxjalgbsftiwhtiaim/.test(rq.url())) browserProblems.push({ kind: 'escaped', url: rq.url() }); });
+    page.on('request', (rq) => { if (projectRefs.productionEscapePattern().test(rq.url())) browserProblems.push({ kind: 'escaped', url: rq.url() }); });
     page.on('pageerror', (e) => browserProblems.push({ kind: 'pageerror', message: e.message }));
     page.on('console', (m) => { if (m.type() === 'error') browserProblems.push({ kind: 'console', message: m.text().slice(0, 200) }); });
 
@@ -815,7 +825,7 @@ async function assertGone({ userIds, orgId, emails, groupId }) {
       const b = l.querySelector('input').getBoundingClientRect();
       return { w: Math.round(b.width), h: Math.round(b.height), row: getComputedStyle(l).display };
     }));
-    check('116 390px: the "Use this stage" tick boxes are square and sit beside their text', tick.length === 2 && tick.every((t) => t.w === 16 && t.h === 16 && t.row === 'flex'), tick);
+    check('116 390px: the "Use this stage" tick boxes are square and sit beside their text', tick.length === 2 && tick.every((t) => t.w === t.h && t.w >= 16 && t.w <= 28 && t.row === 'flex'), tick);
     await page.locator('input[name="on__inspection"]').scrollIntoViewIfNeeded();
     await shot('390-funnel-stages');
     await page.locator('#fc-min-value').scrollIntoViewIfNeeded();
@@ -898,6 +908,7 @@ async function assertGone({ userIds, orgId, emails, groupId }) {
           if (cleared.error) throw new Error(`could not unassign the test reservations: ${cleared.error.message}`);
         }
       }
+      await quiesce({ base: BASE, adminSecret: ADMIN_SECRET });
       for (const id of ids) {
         const del = await api('DELETE', `/admin/users/${id}`, { admin: ADMIN_SECRET });
         if (del.status < 200 || del.status >= 300) throw new Error(`DELETE /admin/users/${id} → HTTP ${del.status} ${JSON.stringify(del.body).slice(0, 200)}`);

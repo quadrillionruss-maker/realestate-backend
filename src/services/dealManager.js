@@ -59,18 +59,23 @@ async function automationOpen(orgId) {
 // audited against the staff member — it is only left out of this question.
 const NOT_CONTACT_ACTION = 'customer.whatsapp_consent_changed';
 
+// A person acting: a staff member ('user'), or a platform administrator working in the
+// workspace through an impersonation session — audited as 'admin' since audit C1-M13
+// (auditService.attributeImpersonation). Either one at work on this buyer pauses the agents.
+const HUMAN_ACTOR_KINDS = ['user', 'admin'];
+
 async function isHumanHandling(orgId, customerId, reservationIds = []) {
   const since = new Date(Date.now() - HUMAN_HANDLING_WINDOW_MS).toISOString();
 
   const [customerActivity, reservationActivity] = await Promise.all([
     supabaseAdmin.from('re_audit_log').select('id')
-      .eq('organization_id', orgId).eq('actor_kind', 'user')
+      .eq('organization_id', orgId).in('actor_kind', HUMAN_ACTOR_KINDS)
       .eq('entity_type', 're_customers').eq('entity_id', customerId)
       .neq('action', NOT_CONTACT_ACTION)
       .gte('created_at', since).limit(1),
     reservationIds.length
       ? supabaseAdmin.from('re_audit_log').select('id')
-          .eq('organization_id', orgId).eq('actor_kind', 'user')
+          .eq('organization_id', orgId).in('actor_kind', HUMAN_ACTOR_KINDS)
           .eq('entity_type', 're_reservations').in('entity_id', reservationIds)
           .gte('created_at', since).limit(1)
       : Promise.resolve({ data: [] }),
@@ -163,6 +168,9 @@ async function sendWithClearance(orgId, agentName, customer, { template, body, a
     orgId, to: customer.phone, body, template,
     relatedType, relatedId: relatedId || customer.id,
     initiator: 'automated', customerId: customer.id,
+    // Audit C2-L1: an agent's message is held in quiet hours and counts towards, and is
+    // limited by, the buyer's daily cap. A held one is logged 'held' below.
+    automation: { capped: true },
   });
   // A refusal at the moment of sending (the switch or consent changed since
   // clearance) is logged as the skip it is, with its reason.

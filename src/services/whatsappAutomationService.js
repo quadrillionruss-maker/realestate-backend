@@ -31,7 +31,7 @@ const policy = require('./whatsappPolicy');
 // only to send a test and to email the owner, both inside functions.
 const notify = () => require('./notificationService');
 
-const COLUMNS = `whatsapp_token_encrypted, whatsapp_phone_number_id, whatsapp_automation_enabled,
+const COLUMNS = `whatsapp_token_encrypted, whatsapp_phone_number_id, whatsapp_app_secret_encrypted, whatsapp_automation_enabled,
   whatsapp_automation_enabled_at, whatsapp_automation_enabled_by, whatsapp_automation_disabled_at,
   whatsapp_automation_disabled_reason, whatsapp_test_succeeded_at, whatsapp_connection_changed_at`;
 
@@ -53,7 +53,12 @@ async function loadRow(orgId) {
 async function automationEnabled(orgId) {
   try {
     const row = await loadRow(orgId);
-    return Boolean(row?.whatsapp_automation_enabled);
+    if (!row?.whatsapp_automation_enabled) return false;
+    // Plans: the workspace's own switch is not enough — WhatsApp has to be in its plan (and
+    // its subscription not lapsed). This one function is what notificationService, the buyer
+    // bot and dealManager.clearance all ask, so a workspace without the feature gets none of
+    // its automatic sends, replies or agent messages. A lookup that fails reads as "off".
+    return await require('./entitlements').backgroundAllows(orgId, 'whatsapp');
   } catch (err) {
     console.warn('[whatsapp-automation] could not read the switch, treating as off:', err.message);
     return false;
@@ -85,15 +90,18 @@ async function loadBuyerConsent(orgId, customerId) {
 async function getState(orgId) {
   const row = await loadRow(orgId);
   const connected = Boolean(row?.whatsapp_token_encrypted && row?.whatsapp_phone_number_id);
+  const inboundVerifiable = notify().whatsAppInboundVerifiable(row);
   const base = {
     connected,
     automationEnabled: Boolean(row?.whatsapp_automation_enabled),
     testSucceededAt: row?.whatsapp_test_succeeded_at || null,
     connectionChangedAt: row?.whatsapp_connection_changed_at || null,
+    inboundVerifiable,
   };
   const blockers = policy.enableBlockers(base);
   return {
     connected,
+    inbound_verifiable: inboundVerifiable,
     automation_enabled: base.automationEnabled,
     automation_enabled_at: row?.whatsapp_automation_enabled_at || null,
     automation_disabled_at: row?.whatsapp_automation_disabled_at || null,
@@ -146,6 +154,8 @@ async function enable(orgId, req) {
     .not('whatsapp_phone_number_id', 'is', null)
     .not('whatsapp_test_succeeded_at', 'is', null);
   if (state.connectionChangedAt) query = query.gte('whatsapp_test_succeeded_at', state.connectionChangedAt);
+  // #17: replies must stay verifiable — a secret removed between the read and the write is not enabled over.
+  if (!require('../config/env').whatsapp.appSecret) query = query.not('whatsapp_app_secret_encrypted', 'is', null);
   const { data, error } = await query.select('organization_id');
   if (error) throw error;
   if (!data?.length) {
@@ -245,6 +255,18 @@ async function noteConnectionChange(orgId, { req = null, disconnected = false } 
   });
 }
 
+// The App Secret was cleared (#17). With no platform secret behind it, replies to
+// this number are refused from now on, a buyer's STOP included, so automatic
+// sending goes off with it. The person who cleared it is the one acting; no
+// email. Returns true when it was on.
+async function noteAppSecretRemoved(orgId, { req = null } = {}) {
+  if (require('../config/env').whatsapp.appSecret) return false;
+  return disable(orgId, {
+    reason: 'The WhatsApp App Secret was removed, so replies from buyers (STOP included) can no longer be received.',
+    req, notifyAdmin: false,
+  });
+}
+
 // A successful test message on the CURRENT connection.
 async function recordTestSuccess(orgId, req) {
   const { error } = await supabaseAdmin
@@ -277,6 +299,7 @@ module.exports = {
   enable,
   disable,
   noteConnectionChange,
+  noteAppSecretRemoved,
   recordTestSuccess,
   handleCredentialsError,
 };

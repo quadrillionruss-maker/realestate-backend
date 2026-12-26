@@ -27,10 +27,18 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { quiesce } = require('./support/quiesce'); // wait for background work before deleting (support/quiesce.js)
+const { approveIfPending } = require('./support/signupApproval');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
-const PROD_REF = 'zerxjalgbsftiwhtiaim';
+// A plan that starts 30 days after today in Lagos, so its first installment is always in the
+// future. A fixed date here turned this suite red once that date passed.
+const { lagosDateOf, addDays } = require('../../src/utils/lagosTime');
+const FUTURE_START = addDays(lagosDateOf(new Date()), 30);
+const projectRefs = require('../../src/config/projectRefs'); // the ONE place the project refs are written (src/config/projectRefs.js)
+const { stagingChildEnv } = require('../../src/config/stagingGuard'); // a staging server must not inherit production's keys (item 6)
+const PROD_REF = projectRefs.PRODUCTION_REF;
 const PORT = 4001;
 const BASE = `http://localhost:${PORT}`;
 const API = `${BASE}/api`;
@@ -83,12 +91,12 @@ function ok(r, what) {
     }
     server = spawn(process.execPath, ['-r', 'dotenv/config', 'server.js'], {
       cwd: REPO,
-      env: {
-        ...process.env, PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging',
-        RE_DISABLE_CRON: 'true', ADMIN_SECRET, NODE_ENV: 'development',
+      env: stagingChildEnv(process.env, {
+         PORT: String(PORT), DOTENV_CONFIG_PATH: '.env.staging',
+        RE_DISABLE_CRON: 'true', SIGNUP_LIMIT_PER_IP_PER_HOUR: '1000', ADMIN_SECRET, NODE_ENV: 'development',
         // No receipt PDFs/emails for throwaway payments.
         RE_AUTO_RECEIPTS: 'false',
-      },
+      }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     server.stdout.on('data', (d) => { serverLog += d; });
@@ -105,6 +113,7 @@ function ok(r, what) {
     const reg = ok(await api('POST', '/auth/register', {
       body: { email, password: 'Test1234!', full_name: 'Race Tester', company_name: 'Race Co', accepted_terms: true },
     }), 'register');
+    await approveIfPending(api, ADMIN_SECRET, reg);   // migrations/134: a new workspace waits for approval
     token = reg.token;
     userId = reg.user?.id || JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).sub;
     const team = ok(await api('POST', '/re/settings/team', { token, body: { name: 'Race Workspace' } }), 'create workspace');
@@ -124,7 +133,7 @@ function ok(r, what) {
         token,
         body: {
           unit_id: unit.id || unit.unit?.id, customer_id: customerId,
-          plan: { total_amount: 2000000, number_of_installments: 2, frequency: 'monthly', start_date: '2027-01-15' },
+          plan: { total_amount: 2000000, number_of_installments: 2, frequency: 'monthly', start_date: FUTURE_START },
         },
       }), 'create reservation');
       const reservationId = reservation.id || reservation.reservation?.id;
@@ -162,6 +171,7 @@ function ok(r, what) {
     setupError = err;
     console.log(`\nERROR: ${err.message}`);
   } finally {
+    await quiesce({ base: BASE, adminSecret: ADMIN_SECRET });
     if (userId) {
       const del = await api('DELETE', `/admin/users/${userId}`, { admin: ADMIN_SECRET }).catch((e) => ({ status: 0, body: e.message }));
       const login = await api('POST', '/auth/login', { body: { email, password: 'Test1234!' } }).catch(() => ({ status: 0 }));

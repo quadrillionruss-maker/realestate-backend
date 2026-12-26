@@ -17,6 +17,7 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { requirePermission } = require('../middleware/rbac');
+const { requireFeature } = require('../middleware/entitlements');
 const automation = require('../services/whatsappAutomationService');
 const consent = require('../services/whatsappConsentService');
 const policy = require('../services/whatsappPolicy');
@@ -35,11 +36,11 @@ const testLimiter = rateLimit({
   message: { error: 'Too many test messages. Wait a few minutes and try again.' },
 });
 
-router.get('/automation', requirePermission('whatsapp.automation'), async (req, res, next) => {
+router.get('/automation', requirePermission('whatsapp.automation'), requireFeature('whatsapp'), async (req, res, next) => {
   try { res.json(await automation.getState(req.orgId)); } catch (e) { next(e); }
 });
 
-router.post('/test', requirePermission('whatsapp.automation'), testLimiter, async (req, res, next) => {
+router.post('/test', requirePermission('whatsapp.automation'), requireFeature('whatsapp'), testLimiter, async (req, res, next) => {
   try {
     const result = await notify.sendTestWhatsApp({ orgId: req.orgId, to: String(req.body?.to || '') });
     if (result.valid) await automation.recordTestSuccess(req.orgId, req);
@@ -47,7 +48,7 @@ router.post('/test', requirePermission('whatsapp.automation'), testLimiter, asyn
   } catch (e) { next(e); }
 });
 
-router.put('/automation', requirePermission('whatsapp.automation'), async (req, res, next) => {
+router.put('/automation', requirePermission('whatsapp.automation'), requireFeature('whatsapp'), async (req, res, next) => {
   try {
     if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false.' });
     if (req.body.enabled) {

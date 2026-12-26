@@ -12,17 +12,23 @@
 
 const express = require('express');
 const rateLimit = require('express-rate-limit');
-const { execSync } = require('child_process');
-const path = require('path');
 const packageJson = require('../../package.json');
+const { buildNumber } = require('../utils/buildInfo');
 const env = require('../config/env');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, refuseWhileImpersonating } = require('../middleware/auth');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const auth = require('../services/authService');
 const invites = require('../services/inviteService');
-const { uploadUserAvatar } = require('../services/documentStorage');
+const { uploadUserAvatar, removeReplacedPublicAssets } = require('../services/documentStorage');
 const { ROLE_LABELS, actionsFor, normalizeRole } = require('../services/permissions');
-const { getGroupsOwnedBy, getBranchesGrantedTo } = require('../services/groupService');
+const { workspaceRequiresTwoFactor } = require('../middleware/twoFactor');
+const { signupStateFor } = require('../middleware/signupGate');
+const signups = require('../services/signupService');
+const entitlements = require('../services/entitlements');
+const {
+  getGroupsOwnedBy, getBranchesGrantedTo,
+  findGrantByToken, describeGrant, assertGrantForRegistration, acceptGrant,
+} = require('../services/groupService');
 const { auditSystem } = require('../services/auditService');
 
 const router = express.Router();
@@ -90,21 +96,6 @@ async function currentSessionId(tokenHash) {
   return data?.id || null;
 }
 
-// Read once at startup, not per request — the commit count doesn't change
-// while the process is running, and `git` may not even be on PATH in every
-// deploy target (a Docker image built from a tarball, for instance). Falls
-// back to null rather than failing boot; the gate's drawing-ref block reads
-// that as "just show the version, drop the build line."
-let gitCommitCount = null;
-try {
-  gitCommitCount = execSync('git rev-list --count HEAD', {
-    cwd: path.join(__dirname, '..', '..'),
-    stdio: ['ignore', 'pipe', 'ignore'],
-  }).toString().trim();
-} catch {
-  gitCommitCount = null;
-}
-
 // What the sign-in screen needs to know before anyone types anything: whether
 // to draw a Google button, whether to offer a sign-up tab, and the
 // version/build shown in the drawing-ref corner of the gate panel.
@@ -114,14 +105,117 @@ router.get('/config', (_req, res) => {
     allow_registration: env.auth.allowRegistration,
     min_password_length: auth.MIN_PASSWORD_LENGTH,
     app_version: packageJson.version,
-    build_number: gitCommitCount,
+    // Read lazily, once, at the first request (utils/buildInfo.js): never a child process at import.
+    build_number: buildNumber(),
   });
 });
 
+// Using a branch access link, with the branch's own audit entry.
+async function acceptGrantAndRecord(token, user) {
+  const result = await acceptGrant({ token, userId: user.id });
+  if (!result.already_member) {
+    await auditSystem({
+      orgId: result.branch_id,
+      actorKind: 'user',
+      actorEmail: user.email,
+      action: 'group.access_accepted',
+      entityType: 're_branch_access_grants',
+      summary: `${user.email} opened their link and can now read this branch's figures`,
+    });
+  }
+  return result;
+}
+
+// Before anything is created: an invitation link that is wrong, expired, used or meant
+// for another address is refused here. An invited address registering WITHOUT the link is
+// not refused (audit C2-L7): the account is made and joins nothing until the link is used.
+// The same page serves a team invitation and a branch access link (groupService).
+// Shared by POST /register and the account-creating branch of POST /google, so
+// signing up with Google is held to the same rule (audit C1-H4).
+async function checkRegistrationLink(email, inviteToken) {
+  const token = inviteToken ? String(inviteToken) : null;
+  const accessLink = token && !(await invites.findByToken(token)) ? await findGrantByToken(token) : null;
+  if (accessLink) await assertGrantForRegistration(accessLink, email);
+  const invitation = await invites.invitationForRegistration({ email, token: accessLink ? null : token });
+  return { token, accessLink, invitation };
+}
+
+// An account created from an invitation link joins that workspace, and only that one, in
+// the same request. An email address alone never gives a seat. The account is kept if
+// joining fails (the link can be opened again once signed in).
+async function joinFromRegistrationLink(user, { token, accessLink, invitation }) {
+  const joinedWorkspaces = [];
+  let inviteError = null;
+  if (invitation) {
+    try {
+      const joined = await invites.acceptInvite({ token, userId: user.id });
+      joinedWorkspaces.push({ team_id: joined.team_id, role: joined.role });
+      await auditSystem({
+        orgId: joined.team_id,
+        actorKind: 'user',
+        actorEmail: user.email,
+        action: 'team.invite_accepted',
+        entityType: 'team_members',
+        summary: `${user.email} accepted their invite and joined as ${ROLE_LABELS[joined.role] || joined.role}`,
+        metadata: { role: joined.role },
+      });
+    } catch (err) {
+      console.warn('[invite] account created but the invitation could not be accepted:', err.message);
+      inviteError = err.message;
+    }
+  }
+
+  let grantedBranch = null;
+  if (accessLink) {
+    try {
+      grantedBranch = (await acceptGrantAndRecord(token, user)).branch_name;
+    } catch (err) {
+      console.warn('[invite] account created but the access link could not be used:', err.message);
+      inviteError = err.message;
+    }
+  }
+  return {
+    joined_workspaces: joinedWorkspaces,
+    ...(grantedBranch ? { granted_branch: grantedBranch } : {}),
+    ...(inviteError ? { invite_error: inviteError } : {}),
+  };
+}
+
+// Sign-up approval (migrations/134). An account made WITH an invitation or branch access link
+// is 'invited' — it joins someone's approved workspace, is never in the queue and never gated.
+// Anyone else is 'pending'. A blocked address (a rejected sign-up) is refused with the same
+// sentence as closed sign-up, so a stranger cannot learn that an address was rejected; the
+// block does not stand in the way of an invitation. The throttle counts accounts actually
+// made (credentialLimiter skips successful requests, so it never limited sign-ups).
+const CLOSED_MESSAGE = 'Sign-up is closed. Ask your administrator for an invite.';
+const invitedBy = (link) => Boolean(link && (link.invitation || link.accessLink));
+
+async function admitNewAccount(email, link, ip) {
+  if (invitedBy(link)) return { signupStatus: 'invited', signupIp: ip };
+  if (await signups.isBlocked(email)) throw Object.assign(new Error(CLOSED_MESSAGE), { statusCode: 403 });
+  signups.assertCanSignUp(ip);
+  return { signupStatus: 'pending', signupIp: ip };
+}
+
+// After the account exists: count it, and put an applicant in the queue (the operator's
+// notice is not awaited — it must not slow the sign-up down, and it never throws).
+// `admittedAs` is what admitNewAccount decided: before 134 the stored status always reads
+// 'approved', and an invited account must still not count.
+async function afterNewAccount(user, signupStatus, ip, method, admittedAs = signupStatus) {
+  // An account made from an invitation or access link was never throttled, so it is not counted.
+  if (admittedAs !== 'invited') signups.signupThrottle.record(ip);
+  if (signupStatus !== 'pending') return;
+  const recorded = await signups.recordApplication({ user, ip, method });
+  if (recorded && recorded.notice) recorded.notice.catch(() => {});
+}
+
 router.post('/register', credentialLimiter, async (req, res, next) => {
   try {
-    const { email, password, full_name, company_name, accepted_terms: acceptedTerms } = req.body || {};
-    const result = await auth.register({ email, password, full_name, company_name, acceptedTerms });
+    const { email, password, full_name, company_name, accepted_terms: acceptedTerms, invite_token: inviteToken } = req.body || {};
+    const link = await checkRegistrationLink(auth.normalizeEmail(email), inviteToken);
+    const admitted = await admitNewAccount(auth.normalizeEmail(email), link, req.ip);
+    const result = await auth.register({ email, password, full_name, company_name, acceptedTerms, ...admitted });
+    await afterNewAccount({ ...result.user, company_name: result.user.company_name || company_name || null }, result.signup_status, req.ip, 'password', admitted.signupStatus);
 
     // A brand new account is a solo workspace (organization_id = user id), so
     // its settings row can be seeded now and the Settings screen is never empty.
@@ -130,20 +224,11 @@ router.post('/register', credentialLimiter, async (req, res, next) => {
       .upsert({ organization_id: result.user.id, company_name: company_name || null },
               { onConflict: 'organization_id' });
 
-    // Somebody invited before they had an account registers with that
-    // address: any pending invites waiting on it become real membership in
-    // this same request, so they land in the workspace(s) they were invited
-    // to rather than an empty solo one. Never throws — see
-    // inviteService.claimPendingInvites for why a failure here must not lose
-    // the account.
-    const joinedWorkspaces = await invites.claimPendingInvites({
-      userId: result.user.id,
-      email: result.user.email,
-    });
+    const joined = await joinFromRegistrationLink(result.user, link);
 
     // No confirmation email — see authService.register. The account is
     // immediately usable; the browser signs in with the token below.
-    res.status(201).json({ ...result, joined_workspaces: joinedWorkspaces });
+    res.status(201).json({ ...result, ...joined });
   } catch (e) { next(e); }
 });
 
@@ -181,31 +266,34 @@ router.post('/login/2fa', credentialLimiter, async (req, res, next) => {
 });
 
 // ── SECTION 2 — 2FA management ──────────────────────────────────────────────
-// Owner role only. Not a permissions.js entry: that file's whole model is
-// "what may a role do inside a workspace's own data", and this is an
-// account property that happens to be gated to whichever role a caller
-// currently holds — checked here, inline, the same way PATCH /me's
-// current_password requirement is a check specific to this file rather
-// than a general permission.
-function requireOwnerForTwoFactor(req, res) {
-  if (normalizeRole(req.user.role) !== 'owner') {
-    res.status(403).json({ error: 'Two-factor authentication is available to the workspace owner only.' });
-    return false;
+// Audit C1-L15: open to every staff role (it used to be the owner's only). It is an
+// account property, not an action on a workspace's data, so it is not a permissions.js
+// entry. An owner can REQUIRE it for their workspace (PUT /settings/security,
+// middleware/twoFactor.js).
+
+// The workspaces this person is in that require 2FA (their own solo workspace included).
+// Turning 2FA off while one of them requires it would only lock them out of it.
+async function workspacesRequiringTwoFactor(user) {
+  const ids = [...new Set([user.id, ...(user.memberships || []).map((m) => m.team_id)].filter(Boolean))];
+  const required = [];
+  for (const id of ids) {
+    if (await workspaceRequiresTwoFactor(id)) required.push(id);
   }
-  return true;
+  return required;
 }
 
 router.post('/2fa/setup', authenticate, credentialLimiter, async (req, res, next) => {
   try {
-    if (!requireOwnerForTwoFactor(req, res)) return;
-    const result = await auth.setupTotp(req.user.id, req.user.email);
+    if (refuseWhileImpersonating(req, res, 'change two-factor sign-in')) return;
+    // The current password (audit C1-M1); refused while 2FA is already on.
+    const result = await auth.setupTotp(req.user.id, req.user.email, { currentPassword: req.body?.current_password });
     res.json(result);
   } catch (e) { next(e); }
 });
 
 router.post('/2fa/verify', authenticate, credentialLimiter, async (req, res, next) => {
   try {
-    if (!requireOwnerForTwoFactor(req, res)) return;
+    if (refuseWhileImpersonating(req, res, 'change two-factor sign-in')) return;
     const result = await auth.verifyTotpSetup(req.user.id, req.body?.code);
     await auditAccountAction(req.user, {
       action: 'user.2fa_enabled',
@@ -217,7 +305,14 @@ router.post('/2fa/verify', authenticate, credentialLimiter, async (req, res, nex
 
 router.post('/2fa/disable', authenticate, credentialLimiter, async (req, res, next) => {
   try {
-    if (!requireOwnerForTwoFactor(req, res)) return;
+    if (refuseWhileImpersonating(req, res, 'change two-factor sign-in')) return;
+    if ((await workspacesRequiringTwoFactor(req.user)).length) {
+      return res.status(409).json({
+        error: 'A workspace you belong to requires two-factor sign-in, so it cannot be turned off. '
+          + 'If you are its owner, stop requiring it first (Settings → Team → Security).',
+        code: 'TWO_FACTOR_REQUIRED_BY_WORKSPACE',
+      });
+    }
     await auth.disableTotp(req.user.id, {
       currentPassword: req.body?.current_password,
       code: req.body?.code,
@@ -233,16 +328,76 @@ router.post('/2fa/disable', authenticate, credentialLimiter, async (req, res, ne
 // Google Identity Services runs in the browser and hands it an ID token; the
 // browser posts that here. The token is verified against Google's published
 // keys server-side — see authService.verifyGoogleIdToken.
+//
+// Audit C1-H4: held to the password sign-in's rules — the lockout, 2FA (answers
+// requires_2fa + partial_token, finished at POST /login/2fa), Terms acceptance
+// for a new account (400 TERMS_REQUIRED until `accepted_terms: true` is sent),
+// the invitation rule for a new account, and never a link to an existing
+// account by email (409 GOOGLE_LINK_REQUIRED). `invite_token` is read only when
+// an account is created; an existing account accepts its link after sign-in.
 router.post('/google', credentialLimiter, async (req, res, next) => {
   try {
     const credential = req.body?.credential || req.body?.id_token;
-    const result = await auth.loginWithGoogle(credential);
+    let link = null;
+    let admitted = null;
+    const result = await auth.loginWithGoogle(credential, {
+      acceptedTerms: req.body?.accepted_terms,
+      beforeCreate: async (email) => {
+        link = await checkRegistrationLink(email, req.body?.invite_token);
+        admitted = await admitNewAccount(email, link, req.ip);
+        return admitted;
+      },
+    });
+    if (result.requires_2fa) {
+      return res.json({ requires_2fa: true, partial_token: result.partial_token });
+    }
+    let joined = {};
     if (result.created) {
       await supabaseAdmin
         .from('re_org_settings')
         .upsert({ organization_id: result.user.id }, { onConflict: 'organization_id' });
+      if (link) joined = await joinFromRegistrationLink(result.user, link);
+      await afterNewAccount(result.user, result.signup_status, req.ip, 'google', admitted && admitted.signupStatus);
     }
-    res.json({ token: result.token, user: result.user });
+    res.json({
+      token: result.token, user: result.user, created: Boolean(result.created),
+      ...(result.created ? { signup_status: result.signup_status } : {}),
+      ...joined,
+    });
+  } catch (e) { next(e); }
+});
+
+// Linking Google to the signed-in account: the current password and, with 2FA
+// on, a current code — see authService.linkGoogle. Same budget as a sign-in.
+router.post('/me/google', authenticate, credentialLimiter, async (req, res, next) => {
+  try {
+    if (refuseWhileImpersonating(req, res, 'link a Google account for sign-in')) return;
+    const result = await auth.linkGoogle(req.user.id, {
+      idToken: req.body?.credential,
+      currentPassword: req.body?.current_password,
+      code: req.body?.code,
+    });
+    if (!result.already_linked) {
+      await auditAccountAction(req.user, {
+        action: 'user.google_linked',
+        summary: `${req.user.email} linked a Google account for sign-in.`,
+      });
+    }
+    res.json(result);
+  } catch (e) { next(e); }
+});
+
+router.delete('/me/google', authenticate, credentialLimiter, async (req, res, next) => {
+  try {
+    if (refuseWhileImpersonating(req, res, 'unlink a Google account')) return;
+    const result = await auth.unlinkGoogle(req.user.id, { currentPassword: req.body?.current_password });
+    if (result.unlinked) {
+      await auditAccountAction(req.user, {
+        action: 'user.google_unlinked',
+        summary: `${req.user.email} unlinked their Google account.`,
+      });
+    }
+    res.json(result);
   } catch (e) { next(e); }
 });
 
@@ -273,7 +428,8 @@ router.post('/reset-password', credentialLimiter, async (req, res, next) => {
 router.get('/invite/:token', credentialLimiter, async (req, res, next) => {
   try {
     const row = await invites.findByToken(req.params.token);
-    res.json(invites.describeInvite(row));
+    const grant = row ? null : await findGrantByToken(req.params.token);
+    res.json(grant ? await describeGrant(grant) : invites.describeInvite(row));
   } catch (e) { next(e); }
 });
 
@@ -285,11 +441,14 @@ router.get('/me', authenticate, async (req, res, next) => {
   try {
     const { data, error } = await supabaseAdmin
       .from('users')
-      .select('id, email, full_name, company_name, avatar_url, created_at, last_login_at, email_verified_at, totp_enabled')
+      .select('id, email, full_name, company_name, avatar_url, created_at, last_login_at, email_verified_at, totp_enabled, google_sub')
       .eq('id', req.user.id)
       .maybeSingle();
     if (error) throw error;
     if (!data) return res.status(404).json({ error: 'User not found' });
+    // Whether Google is linked, never the Google identity itself.
+    const googleLinked = Boolean(data.google_sub);
+    delete data.google_sub;
 
     const role = normalizeRole(req.user.role);
 
@@ -347,6 +506,7 @@ router.get('/me', authenticate, async (req, res, next) => {
       // A password-less account signed up with Google and has nothing to
       // "change"; the Settings screen shows "Set a password" instead.
       has_password: Boolean((await auth.findUserByEmail(data.email))?.password_hash),
+      google_linked: googleLinked,
       // SECTION 1 — the PUBLIC half of the VAPID pair, safe to hand to the
       // browser (it's what PushManager.subscribe() signs against). Absent
       // → the frontend never shows the permission banner at all, the same
@@ -359,22 +519,50 @@ router.get('/me', authenticate, async (req, res, next) => {
       // upsert in middleware/auth.js has not landed this specific request's
       // row yet (a race that resolves itself on the very next request).
       current_session_id: await currentSessionId(req.tokenHash),
+      // The workspace's plan, status and which features are on — so the browser can draw a
+      // lock without a call of its own. Presentation only: every gate re-checks on the server
+      // (services/entitlements.js). Null if it could not be read; the app then shows no locks.
+      plan: await entitlements.summaryForMe(req.user.team_id || req.user.id),
+      // Audit C1-L15: whether the CURRENT workspace requires two-factor sign-in, and so
+      // whether this person is locked out of it until they switch theirs on (every
+      // /api/re request answers 403 TWO_FACTOR_REQUIRED meanwhile).
+      require_2fa: await workspaceRequiresTwoFactor(req.user.team_id || req.user.id).catch(() => false),
+      two_factor_required: !data.totp_enabled
+        && await workspaceRequiresTwoFactor(req.user.team_id || req.user.id).catch(() => false),
+      // Sign-up approval (migrations/134): signup_pending / signup_rejected are true only while
+      // the CURRENT workspace is this person's own and still waiting (or refused) — the app then
+      // shows the waiting screen instead of the workspace (every /api/re request is a 403).
+      ...signupStateFor(req.user),
+      // Audit C1-M13: drives the banner. Never true for the owner's own session.
+      impersonation: req.impersonation
+        ? { active: true, expires_at: req.impersonation.expires_at, owner_email: req.impersonation.owner_email }
+        : { active: false },
     });
   } catch (e) { next(e); }
 });
 
 // Accepting an invite requires an account — a not-yet-registered invitee is
-// routed to register first (frontend), and registration itself claims any
-// pending invite for that address (see POST /register above). This route
-// covers the rest: somebody who already has an account, signed in, clicking
-// the link. The invite's own email is deliberately NOT required to match the
-// signed-in account — see inviteService.acceptInvite for why.
+// routed to register first (frontend), and registering WITH the link joins in the
+// same request (see POST /register above). This route covers the rest: somebody
+// who already has an account, signed in, clicking the link. The signed-in account's
+// own address must be the one the invitation was sent to (audit C1-L14) — the link
+// alone is not a credential any account can spend; see inviteService.acceptInvite.
 router.post('/invite/accept', authenticate, async (req, res, next) => {
   try {
+    if (refuseWhileImpersonating(req, res, 'accept an invitation')) return;
+    const token = req.body?.token;
+    const grant = (await invites.findByToken(token)) ? null : await findGrantByToken(token);
+    if (grant) {
+      const used = await acceptGrantAndRecord(token, req.user);
+      // A branch access link is an invitation too (migrations/134): an applicant still waiting
+      // who uses one leaves the sign-up queue, or the branch they were given would stay shut.
+      if (req.user.signup_status === 'pending') await signups.markInvited(req.user.id);
+      return res.json(used);
+    }
+
     const result = await invites.acceptInvite({
       token: req.body?.token,
       userId: req.user.id,
-      userEmail: req.user.email,
     });
 
     // AUDIT FIX (C5) — routes/settings.js's POST /team/invite already logs
@@ -385,6 +573,10 @@ router.post('/invite/accept', authenticate, async (req, res, next) => {
     // header above), and skipped on an idempotent re-click of the same
     // link (already_member: true) — that click did not just add a new
     // member to log.
+    // Staff are never pending: an applicant still waiting who joins a workspace by invitation
+    // leaves the sign-up queue (migrations/134). A no-op for anyone else; never throws.
+    if (req.user.signup_status === 'pending') await signups.markInvited(req.user.id);
+
     if (!result.already_member) {
       await auditSystem({
         orgId: result.team_id,
@@ -404,11 +596,22 @@ router.post('/invite/accept', authenticate, async (req, res, next) => {
 router.patch('/me', authenticate, async (req, res, next) => {
   try {
     const { full_name, company_name, email, password, current_password } = req.body || {};
+    // Audit C1-M13: the owner's sign-in email and password are theirs alone. A name or
+    // company name may still be corrected (attributed to the administrator).
+    if ((email !== undefined || password !== undefined) && refuseWhileImpersonating(req, res, 'change the sign-in email or password')) return;
     const updates = {};
     if (full_name !== undefined) updates.full_name = full_name || null;
     if (company_name !== undefined) updates.company_name = company_name || null;
 
-    const wantsEmailChange = email !== undefined && auth.normalizeEmail(email) !== req.user.email;
+    // Audit C1-L14: keyed on the signed-in account's id, and compared with the address
+    // stored NOW. The token's email claim is the address it was minted under; after an
+    // email change in another session it names an address this account no longer has
+    // (or, later, another account's), so it is never used to find the account.
+    const account = (email !== undefined || password !== undefined) ? await auth.findUserById(req.user.id) : null;
+    if ((email !== undefined || password !== undefined) && !account) return res.status(404).json({ error: 'User not found' });
+    const currentEmail = account ? account.email : req.user.email;
+
+    const wantsEmailChange = email !== undefined && auth.normalizeEmail(email) !== currentEmail;
     const wantsPasswordChange = password !== undefined;
 
     // Changing the address you sign in with, or the password itself, requires
@@ -417,9 +620,8 @@ router.patch('/me', authenticate, async (req, res, next) => {
     // lock the owner out. Checked once, shared by both: an account with no
     // password yet (Google sign-up) is setting one, not changing one, and has
     // nothing to prove either way.
-    let existing = null;
+    const existing = account;
     if (wantsEmailChange || wantsPasswordChange) {
-      existing = await auth.findUserByEmail(req.user.email || '');
       if (existing?.password_hash) {
         if (!current_password) {
           return res.status(400).json({ error: 'Enter your current password to continue.' });
@@ -471,8 +673,8 @@ router.patch('/me', authenticate, async (req, res, next) => {
     if (wantsEmailChange) {
       await auditAccountAction(req.user, {
         action: 'user.email_changed',
-        summary: `Sign-in email changed from ${req.user.email} to ${data.email}.`,
-        metadata: { previous_email: req.user.email, new_email: data.email },
+        summary: `Sign-in email changed from ${currentEmail} to ${data.email}.`,
+        metadata: { previous_email: currentEmail, new_email: data.email },
       });
     }
     if (wantsPasswordChange) {
@@ -536,6 +738,10 @@ router.post('/me/avatar', authenticate, avatarLimiter, async (req, res, next) =>
       .single();
     if (error) throw error;
 
+    // Audit C2-L3: the photo this one replaced is deleted, not left at its public
+    // address. Best effort, after the save; never fails the upload.
+    await removeReplacedPublicAssets(`avatars/${req.user.id}`, stored.path, [data.avatar_url]);
+
     await auditAccountAction(req.user, {
       action: 'user.avatar_updated',
       summary: `${req.user.email} updated their profile photo.`,
@@ -555,6 +761,8 @@ router.post('/me/avatar', authenticate, avatarLimiter, async (req, res, next) =>
 // immediately logged out of the request they just made.
 router.post('/logout', authenticate, async (req, res, next) => {
   try {
+    // It would end the owner's own sessions and hand back an ordinary 30-day token.
+    if (refuseWhileImpersonating(req, res, 'sign the owner out of their devices')) return;
     const version = await auth.bumpTokenVersion(req.user.id);
     res.json({
       token: auth.issueToken({ id: req.user.id, email: req.user.email, token_version: version ?? 0 }),
@@ -593,6 +801,9 @@ router.get('/sessions', authenticate, async (req, res, next) => {
 // frontend/realestate.js.
 router.delete('/sessions/:id', authenticate, async (req, res, next) => {
   try {
+    // An administrator may end their own impersonation session (sign out), and no other.
+    if (req.impersonation && req.params.id !== await currentSessionId(req.tokenHash)
+      && refuseWhileImpersonating(req, res, 'end the owner\'s other sessions')) return;
     const { data, error } = await supabaseAdmin
       .from('re_sessions')
       .update({ revoked_at: new Date().toISOString() })
@@ -612,6 +823,7 @@ router.delete('/sessions/:id', authenticate, async (req, res, next) => {
 // the tab they clicked it from.
 router.delete('/sessions', authenticate, async (req, res, next) => {
   try {
+    if (refuseWhileImpersonating(req, res, 'end the owner\'s other sessions')) return;
     const currentId = await currentSessionId(req.tokenHash);
     let query = supabaseAdmin
       .from('re_sessions')

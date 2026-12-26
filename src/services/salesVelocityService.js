@@ -17,6 +17,7 @@ const env = require('../config/env');
 const cfg = require('../config/salesVelocity');
 const funnelCfg = require('../config/salesFunnel');
 const rules = require('./salesVelocityRules');
+const finance = require('./financeFigures');
 const inquiries = require('./inquiryService');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, isOwnRecordsOnly, salesRepIdsFor } = require('../middleware/rbac');
@@ -499,13 +500,15 @@ async function overview(req, query, now = new Date()) {
   const { data, model } = await modelFor(req, period, now);
   nameAgents(model, data.reps);
   const canAssess = can(req, 'salesVelocity.assess');
-  const [history, recommendations, settings] = await Promise.all([
+  const [money, history, recommendations, settings] = await Promise.all([
+    moneyFor(req, data, period, now),
     historyFor(req, data, now),
     canAssess ? listRecommendations(req, data.projects) : null,
     isOwnRecordsOnly(req.orgRole) ? { ai_narration: false, available: false } : getSettings(req.orgId),
   ]);
   return {
     ...model,
+    money,
     history,
     narrative: rules.ruleNarrative(rules.snapshotData(model), model.period),
     viewer: {
@@ -519,6 +522,35 @@ async function overview(req, query, now = new Date()) {
     classification_labels: rules.CLASSIFICATION_LABELS,
     minimum_evidence: { cohort: cfg.MIN_COHORT, agents: cfg.MIN_AGENTS, agent_inquiries: cfg.MIN_AGENT_INQUIRIES, maturity_days: cfg.MATURITY_DAYS },
     dashboard_differences: DASHBOARD_DIFFERENCES,
+  };
+}
+
+// Money and current unit counts, from financeFigures: the same figures as Payments,
+// Reports, Intelligence and the dashboard. The funnel's "paid" counts above are a cohort
+// (inquiry-linked reservations made in the app); this block is every payment, so a quiet
+// funnel is never read as "nothing was collected". A Sales Executive gets their own book.
+async function moneyFor(req, data, period, now) {
+  const book = await finance.loadBook(req.orgId, { now });
+  const scope = isOwnRecordsOnly(req.orgRole) ? { repIds: await salesRepIdsFor(req) } : {};
+  const all = finance.summarize(book, scope);
+  const inPeriod = finance.collectedBetween(book, period.from, period.to, scope);
+  const figures = can(req, 'financial.view') ? all : finance.redactSummary(all);
+  const funnelIds = new Set(data.reservations.filter((r) => r.inquiry_id && r.created_via !== 'import').map((r) => r.id));
+  const own = scope.repIds ? new Set(scope.repIds) : null;
+  const paidOutsideFunnel = book.rows.filter((row) => !row.cancelled && row.applied > 0
+    && (!own || own.has(row.sales_rep_id)) && !funnelIds.has(row.reservation_id)).length;
+  return {
+    as_of: all.as_of,
+    scope: own ? 'own_records' : 'workspace',
+    collected_in_period: can(req, 'financial.view') ? inPeriod.amount : null,
+    collected_in_period_count: inPeriod.count,
+    collected_all_time: figures.cash_received,
+    payments_count: all.payments_count,
+    undated_count: all.undated_count,
+    undated_amount: figures.undated_amount,
+    paid_reservations_outside_funnel: paidOutsideFunnel,
+    // The workspace's stock as it stands now, not only the units in this period's figures.
+    units: finance.unitsByStatus(book.units),
   };
 }
 
@@ -638,8 +670,12 @@ async function runDailySnapshots({ now = new Date(), concurrency = 4 } = {}) {
   const failed = [];
   let written = 0;
   let raised = 0;
+  let skippedByPlan = 0;
   await mapWithConcurrency(ids, concurrency, async (orgId) => {
     try {
+      // Plans: Sales Velocity is a Growth feature. A workspace without it (or lapsed) gets no
+      // snapshot and no recommendation — asked of the one entitlement check, per workspace.
+      if (!(await require('./entitlements').backgroundAllows(orgId, 'salesVelocity'))) { skippedByPlan += 1; return; }
       const snapshot = await snapshotOrg(orgId, { now });
       written += snapshot.written;
       const result = await raiseRecommendations(orgId, snapshot.model, { source: 'job', now });
@@ -651,7 +687,7 @@ async function runDailySnapshots({ now = new Date(), concurrency = 4 } = {}) {
   });
   const pruned = await prune(now);
   console.log(`[sales-velocity] ${ids.length - failed.length}/${ids.length} workspace(s), ${written} snapshot(s), ${raised} recommendation(s)`);
-  return { orgs: ids.length, written, raised, pruned, workspaces: { total: ids.length, succeeded: ids.length - failed.length, failed } };
+  return { orgs: ids.length, written, raised, pruned, skipped_by_plan: skippedByPlan, workspaces: { total: ids.length, succeeded: ids.length - failed.length, failed } };
 }
 
 module.exports = {

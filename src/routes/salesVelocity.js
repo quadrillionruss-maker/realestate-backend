@@ -18,6 +18,7 @@ const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission } = require('../middleware/rbac');
+const { requireFeature } = require('../middleware/entitlements');
 const velocity = require('../services/salesVelocityService');
 const cfg = require('../config/salesVelocity');
 
@@ -37,15 +38,15 @@ const readLimiter = rateLimit({
   message: { error: 'Too many requests for these figures. Wait a few minutes and try again.' },
 });
 
-router.get('/overview', requirePermission('salesVelocity.read'), readLimiter, async (req, res, next) => {
+router.get('/overview', requirePermission('salesVelocity.read'), requireFeature('salesVelocity'), readLimiter, async (req, res, next) => {
   try { res.json(await velocity.overview(req, req.query)); } catch (e) { next(e); }
 });
 
-router.get('/drilldown', requirePermission('salesVelocity.read'), readLimiter, async (req, res, next) => {
+router.get('/drilldown', requirePermission('salesVelocity.read'), requireFeature('salesVelocity'), readLimiter, async (req, res, next) => {
   try { res.json(await velocity.drilldown(req, req.query)); } catch (e) { next(e); }
 });
 
-router.get('/narration', requirePermission('salesVelocity.read'), readLimiter, async (req, res, next) => {
+router.get('/narration', requirePermission('salesVelocity.read'), requireFeature('salesVelocity'), readLimiter, async (req, res, next) => {
   try { res.json(await velocity.narration(req)); } catch (e) { next(e); }
 });
 
@@ -59,7 +60,7 @@ function tooSoon(res, remainingMs) {
   });
 }
 
-router.post('/assess', requirePermission('salesVelocity.assess'), async (req, res, next) => {
+router.post('/assess', requirePermission('salesVelocity.assess'), requireFeature('salesVelocity'), async (req, res, next) => {
   const orgId = req.orgId;
   if (running.has(orgId)) {
     return res.status(409).json({ error: 'An assessment is already running for this workspace.', code: 'ASSESS_RUNNING' });
@@ -82,11 +83,11 @@ router.post('/assess', requirePermission('salesVelocity.assess'), async (req, re
   } catch (e) { next(e); } finally { running.delete(orgId); }
 });
 
-router.post('/recommendations/:id/decision', requirePermission('salesVelocity.assess'), async (req, res, next) => {
+router.post('/recommendations/:id/decision', requirePermission('salesVelocity.assess'), requireFeature('salesVelocity'), async (req, res, next) => {
   try { res.status(201).json(await velocity.decide(req, req.params.id, req.body)); } catch (e) { next(e); }
 });
 
-router.put('/settings', requirePermission('funnel.configure'), async (req, res, next) => {
+router.put('/settings', requirePermission('funnel.configure'), requireFeature('salesVelocity'), async (req, res, next) => {
   try { res.json(await velocity.saveSettings(req, req.body)); } catch (e) { next(e); }
 });
 

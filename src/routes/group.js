@@ -8,6 +8,7 @@
 // what every handler here actually keys off.
 const express = require('express');
 const { requirePermission } = require('../middleware/rbac');
+const { requireFeature } = require('../middleware/entitlements');
 const group = require('../services/groupService');
 const invites = require('../services/inviteService');
 const auth = require('../services/authService');
@@ -33,6 +34,10 @@ function auditInBranch(req, teamId, entry) {
 // applies and the response's own is_group_owner/is_branch_viewer say which.
 router.get('/dashboard', async (req, res, next) => {
   try {
+    // The consolidated view is the enterprise feature, checked against each GROUP's plan inside
+    // getDashboard (audit C1-L3) — never the workspace this browser has selected. Asked AFTER the
+    // lookup so a person with no group (almost everybody) still gets the empty answer the sidebar
+    // relies on instead of a 403 — and so each branch's own data, which is never gated, is untouched.
     const dashboard = await group.getDashboard(req.userId);
     if (!dashboard) {
       return res.json({ is_group_owner: false, is_branch_viewer: false, groups: [], branches: [], totals: null });
@@ -44,13 +49,15 @@ router.get('/dashboard', async (req, res, next) => {
 // Creating and reshaping a group is owner-level by nature — the same person
 // who could turn their own solo workspace into a team is the one who may
 // fold that workspace into (or out of) a group above it.
-router.post('/', requirePermission('group.manage'), async (req, res, next) => {
+router.post('/', requirePermission('group.manage'), requireFeature('groupDashboards'), async (req, res, next) => {
   try {
     const created = await group.createGroup(req.userId, req.body?.name);
     res.status(201).json(created);
   } catch (e) { next(e); }
 });
 
+// Group-scoped writes below check the GROUP's plan inside groupService (audit C1-L3), after the
+// caller's control of the group and branch is established — not the selected workspace's plan.
 router.post('/branches', requirePermission('group.manage'), async (req, res, next) => {
   try {
     const { group_id: groupId, team_id: teamId } = req.body || {};
@@ -83,8 +90,24 @@ router.post('/branches/:teamId/access', requirePermission('group.manage'), async
   try {
     const { user_id: userId, email } = req.body || {};
     if (!userId && !email) return res.status(400).json({ error: 'user_id or email is required.' });
-    const grant = await group.grantBranchAccess(req.userId, req.params.teamId, { userId, email });
+    const grant = await group.grantBranchAccess(req.userId, req.params.teamId, { userId, email }, { orgId: req.orgId });
+    const invited = grant.status === 'invited';
+    auditInBranch(req, req.params.teamId, {
+      action: invited ? 'group.access_invited' : 'group.access_granted',
+      entityType: 're_branch_access_grants',
+      entityId: grant.id,
+      summary: invited
+        ? `Sent ${grant.invited_email} a link for read access to this branch's figures`
+        : "Gave an account read access to this branch's figures",
+      metadata: invited ? { email: grant.invited_email, emailed: grant.emailed } : { user_id: grant.user_id },
+    });
     res.status(201).json(grant);
+  } catch (e) { next(e); }
+});
+
+router.delete('/access/invitations/:grantId', requirePermission('group.manage'), async (req, res, next) => {
+  try {
+    res.json(await group.revokeInvitation(req.userId, req.params.grantId));
   } catch (e) { next(e); }
 });
 
@@ -104,6 +127,7 @@ router.delete('/branches/:teamId/access/:userId', requirePermission('group.manag
 router.post('/branches/:teamId/invite', requirePermission('group.manage'), async (req, res, next) => {
   try {
     const team = await group.assertOwnsBranch(req.userId, req.params.teamId);
+    await group.assertGroupFeature(team.parent_organization_id, req.userId, 'groupDashboards', { write: true });
     const email = auth.normalizeEmail(req.body?.email);
     if (!email) return res.status(400).json({ error: 'email is required' });
 
@@ -121,9 +145,8 @@ router.post('/branches/:teamId/invite', requirePermission('group.manage'), async
       action: 'team.invited',
       entityType: 'team_members',
       entityId: result.member.id,
-      summary: `Invited ${email} as ${ROLE_LABELS[result.invited_role] || result.invited_role} from the group dashboard`
-        + (result.joined_immediately ? ' — they already had an account and joined immediately' : ''),
-      metadata: { email, role: result.invited_role, existing_account: result.joined_immediately, emailed: result.emailed, via: 'group' },
+      summary: `Invited ${email} as ${ROLE_LABELS[result.invited_role] || result.invited_role} from the group dashboard`,
+      metadata: { email, role: result.invited_role, emailed: result.emailed, via: 'group' },
     });
     res.status(201).json(result);
   } catch (e) { next(e); }
@@ -139,6 +162,7 @@ router.get('/branches/:teamId/managers', requirePermission('group.manage'), asyn
 router.patch('/branches/:teamId/managers/:memberId', requirePermission('group.manage'), async (req, res, next) => {
   try {
     const team = await group.assertOwnsBranch(req.userId, req.params.teamId);
+    await group.assertGroupFeature(team.parent_organization_id, req.userId, 'groupDashboards', { write: true });
     const result = await group.setBranchManagerPermissions(team.id, req.params.memberId, req.body?.permissions);
     auditInBranch(req, team.id, {
       action: 'team.branch_permissions_updated',

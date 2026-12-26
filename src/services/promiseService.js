@@ -20,6 +20,7 @@
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { overdueThroughDate } = require('./overdueService');
 const { auditSystem } = require('./auditService');
+const { parseNaira } = require('../utils/amount');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const creditScore = require('./creditScoreService');
 const outcomes = require('./outcomeService');
@@ -65,6 +66,8 @@ async function logPromise(orgId, { scheduleId, promisedDate, promisedAmount, spo
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(promisedDate || ''))) {
     throw badRequest('promised_date must be YYYY-MM-DD');
   }
+  // The amount is optional ("she'll pay on Friday"), but if one is given it follows the one rule.
+  promisedAmount = parseNaira(promisedAmount, { field: 'promised_amount', required: false });
 
   const { data: schedule } = await supabaseAdmin
     .from('re_installment_schedule')

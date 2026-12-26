@@ -2,6 +2,7 @@ const express = require('express');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, requirePermission } = require('../middleware/rbac');
 const { audit } = require('../services/auditService');
+const { parsePercent } = require('../utils/amount');
 const router = express.Router();
 
 // AUDIT FIX (R2/R3) — salesReps.read is deliberately open to documentation
@@ -34,6 +35,8 @@ router.post('/', requirePermission('salesReps.write'), async (req, res, next) =>
   try {
     const { user_id, commission_rate } = req.body || {};
     if (!user_id) return res.status(400).json({ error: 'user_id is required' });
+    // A rate that was sent is judged first (utils/amount.js): a 400 that touches no table.
+    const explicitRate = commission_rate == null ? null : parsePercent(commission_rate, { field: 'commission_rate' });
 
     // Only real users can be reps — the FK would reject anything else anyway,
     // but a 404 explains it better than a constraint violation.
@@ -63,7 +66,7 @@ router.post('/', requirePermission('salesReps.write'), async (req, res, next) =>
 
     // Falls back to the workspace default, so a developer sets "our reps get
     // 2.5%" once in Settings rather than on every rep they add.
-    let rate = commission_rate;
+    let rate = explicitRate;
     if (rate == null) {
       const { data: settings } = await supabaseAdmin
         .from('re_org_settings').select('default_commission_rate')
@@ -106,11 +109,7 @@ router.patch('/:id', requirePermission('salesReps.write'), async (req, res, next
     // commissionService), so raising a rep's percentage does not quietly
     // rewrite what they were owed last quarter.
     if (commission_rate !== undefined) {
-      const rate = Number(commission_rate);
-      if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
-        return res.status(400).json({ error: 'commission_rate must be a percentage between 0 and 100' });
-      }
-      updates.commission_rate = rate;
+      updates.commission_rate = parsePercent(commission_rate, { field: 'commission_rate' });
     }
 
     if (!Object.keys(updates).length) {

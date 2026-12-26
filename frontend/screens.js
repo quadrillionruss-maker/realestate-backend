@@ -59,7 +59,22 @@
 
   var R = window.RE;
   var esc = R.esc, naira = R.naira, nairaShort = R.nairaShort, fmtDate = R.fmtDate;
+
+  // A money field's text, for a LIVE preview: the naira figure if what is typed so far is an amount,
+  // else null. Never throws and never reads an exponent ("5e26" is null) — the one judge is
+  // amount.js, the same one the server uses. Submitting uses window.AmountRule.parse instead,
+  // which says why.
+  function moneyOrNull(text) {
+    var r = window.AmountRule.inspect(text, { allowZero: true });
+    return r.ok ? r.kobo / 100 : null;
+  }
   var api = R.api, badge = R.badge, table = R.table, toast = R.toast;
+
+  // Audit C1-L6: a payment write (record, void, credit moved) is committed, but the
+  // installment's status could not be brought in line. The server retried once and
+  // reported it; the next payment on that installment re-applies it.
+  var SCHEDULE_LAG_MESSAGE = 'Saved — but this installment\'s status could not be updated yet. Do not record the payment again. '
+    + 'It updates with the next payment or void on it; if it still looks wrong, contact support.';
 
   // TASK 2.9/2.12 — "deed_of_assignment" read as-is once the underscores were
   // swapped for spaces. Proper title case, except linking words ("of", "and",
@@ -111,6 +126,42 @@
     return (d.status === 'generated' || d.status === 'sent') && !!d.expires_at && d.expires_at < new Date().toISOString();
   }
 
+  // #21 (audit C2-M4): after a signing link is made, say what actually reached the buyer
+  // (the email service may deliver to nobody but its own owner; WhatsApp may not be
+  // connected), and hand staff the link to send themselves.
+  function signingChannelLine(name, status, reason) {
+    if (status === 'sent') return name + ': sent.';
+    if (status === 'none' || !status) return name + ': nothing on file for this buyer.';
+    return name + ': not sent' + (reason ? ' (' + reason + ')' : '') + '.';
+  }
+
+  function signingLinkModal(result) {
+    var d = result.signing_delivery;
+    var reached = d && (d.email === 'sent' || d.whatsapp === 'sent');
+    var panel = R.modal({
+      title: 'Signing link',
+      cancelLabel: 'Close',
+      body:
+        (d
+          ? '<p class="mb-1">' + esc(signingChannelLine('Email', d.email, d.email_reason)) + '<br>' +
+              esc(signingChannelLine('WhatsApp', d.whatsapp, d.whatsapp_reason)) + '</p>' +
+            (reached
+              ? '<p class="field-hint mb-2">"Sent" means the message service accepted it; it is not proof the buyer opened it.</p>'
+              : '<div class="notice warn compact mb-2">The buyer has not been sent this link. Copy it and send it to them yourself.</div>')
+          : '') +
+        '<div class="field"><label for="sl-url">Link for the buyer</label>' +
+          '<input class="input" id="sl-url" readonly value="' + esc(result.signing_url) + '"></div>' +
+        '<p class="field-hint">Send it to the buyer only: whoever opens it can sign as them. It works for ' +
+          (result.expires_in_days || 14) + ' days, and stops working if the document is regenerated or signed.</p>' +
+        '<div class="btn-row"><button class="btn primary" type="button" id="sl-copy">Copy link</button></div>',
+      onSubmit: function () {},
+    });
+    R.onClick(panel.root, '#sl-copy', async function () {
+      await R.copyText(result.signing_url);
+      toast('Signing link copied.', 'ok');
+    });
+  }
+
   function documentRow(d) {
     var reservation = d.re_reservations || {};
     var unit = reservation.re_units || {};
@@ -132,6 +183,9 @@
         (d.status === 'generated' || d.status === 'signed'
           ? '<button class="btn-quiet" data-download="' + esc(d.id) + '">Preview</button>'
           : '<button class="btn-quiet" data-generate="' + esc(d.id) + '">Generate</button>') +
+        (signable && (d.status === 'generated' || d.status === 'sent')
+          ? ' <button class="btn-quiet" data-sign-link="' + esc(d.id) + '">Signing link</button>'
+          : '') +
         (signable && d.status === 'generated'
           ? ' <button class="btn-quiet" data-generate="' + esc(d.id) + '">Resend link</button>'
           : '') +
@@ -373,6 +427,9 @@
       frequency: ['frequency'],
       start_date: ['start_date', 'Start Date', 'first payment date'],
       amount_paid_to_date: ['amount_paid_to_date', 'Amount Paid', 'amount paid to date', 'paid to date'],
+      sale_type: ['sale_type', 'Sale Type', 'sale type', 'type of sale'],
+      pay_by_date: ['pay_by_date', 'Pay By', 'pay by', 'pay by date'],
+      paid_date: ['paid_date', 'Paid Date', 'date paid', 'paid on'],
     },
   };
 
@@ -381,6 +438,7 @@
     full_name: 'Full name', phone: 'Phone', email: 'Email', source: 'Source', project: 'Project',
     total_amount: 'Total amount', number_of_installments: 'Number of installments', frequency: 'Frequency',
     start_date: 'Start date', amount_paid_to_date: 'Amount paid to date',
+    sale_type: 'Sale type (off_plan / outright)', pay_by_date: 'Pay by (outright)', paid_date: 'Date the money was received',
   };
 
   var REQUIRED_IMPORT_FIELDS = { units: ['unit_number', 'list_price'], customers: ['full_name'] };
@@ -787,6 +845,11 @@
           }) +
           stat('Due in 7 days', kpiMoney(d.due_next_7_days), { sub: R.plural(d.due_next_7_days_count, 'installment') }) +
         '</div>' +
+        '<p class="page-sub mt-1 mb-0">' + esc(projectFilter ? 'One project' : 'All projects') +
+          (R.state.user.role === 'sales_rep' ? ', your own reservations' : '') + ', as of ' + esc(fmtDate(d.as_of)) +
+          '. Outstanding and overdue are all time; cancelled reservations are left out.' +
+          (d.unallocated_credit ? ' ' + esc(naira(d.unallocated_credit)) + ' of unallocated credit.' : '') +
+          (d.units ? ' Units: ' + d.units.available + ' available, ' + d.units.reserved + ' reserved, ' + d.units.sold + ' sold.' : '') + '</p>' +
 
         atRiskBanner +
 
@@ -822,7 +885,9 @@
               // at it more carefully or to try again.
               (brief && brief.payload && brief.payload.model_error
                 ? '<div class="notice info mt-1 mb-0">' +
-                    'The AI was unavailable this morning, so this brief was built from the rules. ' +
+                    (brief.payload.fallback_reason === 'daily_cap'
+                      ? 'This workspace has used today\'s AI allowance, so this brief was built from the rules. '
+                      : 'The AI was unavailable this morning, so this brief was built from the rules. ') +
                     'The figures are correct; only the wording is plainer.' +
                   '</div>'
                 : '') +
@@ -949,6 +1014,10 @@
               stat('Installment collections this month', naira(d.collected_installment_this_month)) +
             '</div>'
           : '') +
+
+        // Outright sales not yet paid in full, by status. "Past pay-by date" is a flag for the team
+        // (a task was filed), not an overdue installment, so it is kept out of At risk below.
+        outrightBookCard(d.outright) +
 
         // ZONE 3 — at risk, full width, the third and last thing this screen
         // leads with. Capped at 5 (not 6): "who to call" is a short list to
@@ -1264,15 +1333,17 @@
   async function openLegalCaseModal(reservationId, customerId, customerName) {
     var confirmed = await R.confirm({
       title: 'Open a legal case for ' + customerName + '?',
-      message: 'This generates a formal demand letter and sends ' + customerName +
-        ' a WhatsApp notice that their account has been escalated to legal recovery. This cannot be undone from here.',
+      message: 'This records the legal case and prepares a formal demand letter in the background. Nothing is sent to ' +
+        customerName + ': you get a task with a drafted message to review and send yourself if you decide to. ' +
+        'This cannot be undone from here.',
       confirmLabel: 'Open legal case',
       danger: true,
     });
     if (!confirmed) return;
 
+    // Audit C1-L12: no automatic message to the buyer, no rendering in the request.
     await api.post('/legal-cases', { customer_id: customerId, reservation_id: reservationId });
-    toast('Legal case opened. Demand letter generated.', 'ok');
+    toast('Legal case opened. The demand letter is being prepared, and a task with a drafted message is in your Tasks. Nothing was sent to the buyer.', 'ok');
     R.reload();
   }
 
@@ -1287,7 +1358,7 @@
           '<div class="field"><label for="p-date">Promised date</label>' +
             '<input class="input" id="p-date" name="promised_date" type="date" required min="' + R.todayISO() + '"></div>' +
           '<div class="field"><label for="p-amount">Amount promised</label>' +
-            '<div class="input-money"><input class="input" id="p-amount" name="promised_amount" type="number" min="1" step="1" placeholder="Optional"></div></div>' +
+            '<div class="input-money"><input class="input" id="p-amount" name="promised_amount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money placeholder="Optional"></div></div>' +
         '</div>' +
         '<div class="field"><label for="p-who">Who did you speak to?</label>' +
           '<input class="input" id="p-who" name="spoke_to" placeholder="The buyer, their spouse, their PA…"></div>' +
@@ -1299,7 +1370,8 @@
         await api.post('/promises', {
           schedule_id: scheduleId,
           promised_date: v.promised_date,
-          promised_amount: v.promised_amount || null,
+          // exactly what was typed, judged by the one amount rule (amount.js); blank = no amount promised
+          promised_amount: window.AmountRule.parse(v.promised_amount, { required: false }),
           spoke_to: v.spoke_to || null,
           notes: v.notes || null,
         });
@@ -1842,8 +1914,8 @@
         (events.length
           ? '<div>' + events.map(function (e) {
               var meta = PROJECT_EVENT_META[e.event_type] || ['•', e.event_type];
-              return '<div class="flex-row gap-10 mb-2" style="align-items:flex-start">' +
-                '<span style="flex-shrink:0">' + meta[0] + '</span>' +
+              return '<div class="flex-row gap-10 mb-2 align-start">' +
+                '<span class="shrink-0">' + meta[0] + '</span>' +
                 '<div><div>' + describeProjectEvent(e) + '</div>' +
                   '<div class="page-sub">' + esc(R.fmtDateTime(e.created_at)) + '</div></div>' +
               '</div>';
@@ -1916,7 +1988,7 @@
           '<div class="field"><label for="cp-contractor">Contractor</label><select class="select" id="cp-contractor" name="cp_contractor">' +
             options(contractorList, 'id', 'name') +
           '</select></div>' +
-          '<div class="field"><label for="cp-amount">Amount</label><div class="input-money"><input class="input" id="cp-amount" name="cp_amount" type="number" min="1" step="1"></div></div>' +
+          '<div class="field"><label for="cp-amount">Amount</label><div class="input-money"><input class="input" id="cp-amount" name="cp_amount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money></div></div>' +
         '</div>' +
         '<div class="field"><label for="cp-due">Due date</label><input class="input" id="cp-due" name="cp_due" type="date"></div>' +
         '<div class="field"><label for="cp-desc">Description</label><input class="input" id="cp-desc" name="cp_desc"></div>' +
@@ -1940,11 +2012,12 @@
     R.onClick(panel.root, '#btn-add-payment', async function () {
       var v = {
         contractor_id: R.qs('#cp-contractor', panel.root).value,
-        amount: Number(R.qs('#cp-amount', panel.root).value),
+        // exactly what was typed, judged by the one amount rule (amount.js)
+        amount: window.AmountRule.parse(R.qs('#cp-amount', panel.root).value, { blank: 'Amount and due date are required.' }),
         due_date: R.qs('#cp-due', panel.root).value,
         description: R.qs('#cp-desc', panel.root).value.trim() || null,
       };
-      if (!v.amount || !v.due_date) throw new Error('Amount and due date are required.');
+      if (!v.due_date) throw new Error('Amount and due date are required.');
       await api.post('/projects/' + projectId + '/contractor-payments', v);
       panel.close();
       toast('Payment scheduled.', 'ok');
@@ -2443,7 +2516,7 @@
           '<div class="field"><label for="u-size">Size (m²)</label>' +
             '<input class="input" id="u-size" name="size_sqm" type="number" min="0" step="0.1" placeholder="145"></div>' +
           '<div class="field"><label for="u-price">List price</label>' +
-            '<div class="input-money"><input class="input" id="u-price" name="list_price" type="number" min="1" step="1" required placeholder="45000000"></div></div>' +
+            '<div class="input-money"><input class="input" id="u-price" name="list_price" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money required placeholder="45000000"></div></div>' +
         '</div>' +
         '<div class="field"><label for="u-plan">Floor plan URL</label>' +
           '<input class="input" id="u-plan" name="floor_plan_url" type="url" placeholder="https://…">' +
@@ -2451,13 +2524,14 @@
       submitLabel: 'Add unit',
       onSubmit: async function (form, close) {
         var v = R.values(form);
-        if (!v.unit_number || v.list_price == null) throw new Error('Unit number and list price are required.');
+        if (!v.unit_number || v.list_price === '') throw new Error('Unit number and list price are required.');
+        var unitPrice = window.AmountRule.parse(v.list_price); // exactly as typed (amount.js)
         await api.post('/units', {
           project_id: v.project_id,
           unit_number: v.unit_number,
           unit_type: v.unit_type || null,
           size_sqm: v.size_sqm,
-          list_price: v.list_price,
+          list_price: unitPrice,
           metadata: v.floor_plan_url ? { floor_plan_url: v.floor_plan_url } : {},
         });
         close();
@@ -2487,7 +2561,7 @@
             '<input class="input" id="eu-size" name="size_sqm" type="number" min="0" step="0.1" value="' + esc(unit.size_sqm || '') + '"></div>' +
         '</div>' +
         '<div class="field"><label for="eu-price">List price</label>' +
-          '<div class="input-money"><input class="input" id="eu-price" name="list_price" type="number" min="1" step="1" required value="' + esc(unit.list_price || '') + '"></div></div>' +
+          '<div class="input-money"><input class="input" id="eu-price" name="list_price" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money required value="' + esc(unit.list_price || '') + '"></div></div>' +
         '<div class="field-row">' +
           '<div class="field"><label for="eu-bed">Bedrooms</label>' +
             '<input class="input" id="eu-bed" name="bedrooms" type="number" min="0" step="1" value="' + esc(unit.bedrooms ?? '') + '"></div>' +
@@ -2509,10 +2583,11 @@
       submitLabel: 'Save',
       onSubmit: async function (form, close) {
         var v = R.values(form);
+        var editedPrice = window.AmountRule.parse(v.list_price, { blank: 'Set a list price.' }); // exactly as typed (amount.js)
         await api.patch('/units/' + unit.id, {
           unit_type: v.unit_type || null,
           size_sqm: v.size_sqm,
-          list_price: v.list_price,
+          list_price: editedPrice,
           bedrooms: v.bedrooms,
           bathrooms: v.bathrooms,
           parking_spaces: v.parking_spaces,
@@ -2550,7 +2625,7 @@
           '<div class="field"><label for="b-type">Type (all)</label>' +
             '<input class="input" id="b-type" name="unit_type" placeholder="3-bed terrace"></div>' +
           '<div class="field"><label for="b-price">List price (all)</label>' +
-            '<div class="input-money"><input class="input" id="b-price" name="list_price" type="number" min="1" step="1" required placeholder="45000000"></div></div>' +
+            '<div class="input-money"><input class="input" id="b-price" name="list_price" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money required placeholder="45000000"></div></div>' +
         '</div>' +
         '<p class="field-hint" id="b-preview"></p>',
       submitLabel: 'Create units',
@@ -2559,14 +2634,14 @@
         var from = Number(v.from), to = Number(v.to);
         if (!(to >= from)) throw new Error('"To" must be the same as or higher than "From".');
         if (to - from + 1 > 500) throw new Error('That is more than 500 units. Split it into batches.');
-        if (v.list_price == null) throw new Error('Set a list price.');
+        var bulkPrice = window.AmountRule.parse(v.list_price, { blank: 'Set a list price.' }); // exactly as typed (amount.js)
 
         var units = [];
         for (var i = from; i <= to; i++) {
           units.push({
             unit_number: (v.prefix || '') + i,
             unit_type: v.unit_type || null,
-            list_price: v.list_price,
+            list_price: bulkPrice,
           });
         }
         units.sort(function (a, b) { return naturalSort(a.unit_number, b.unit_number); });
@@ -2654,11 +2729,15 @@
     return p.verified ? '' : '<p class="page-sub mt-2">International number, not verified.</p>';
   }
 
-  function wizardPrice(raw) {
-    var cleaned = String(raw == null ? '' : raw).trim().replace(/^(NGN|N|₦|\$)\s*/i, '').replace(/[₦$,\s]/g, '');
-    if (cleaned === '') return null;
-    var n = Number(cleaned);
-    return isFinite(n) ? n : null;
+  // The preview's verdict on a price cell is the server's: the same cell() in amount.js, so a row
+  // the preview calls valid is a row the import accepts, and the reverse. Zero is allowed, as it
+  // is for an import (a unit can be listed with a price still to be set).
+  function wizardPriceError(raw) {
+    var r = window.AmountRule.cell(raw, { allowZero: true });
+    if (r.ok) return null;
+    if (r.reason === 'too_large') return 'Price is too large (the most is ₦100,000,000,000)';
+    if (r.reason === 'too_many_decimals') return 'Invalid price: at most 2 decimal places';
+    return 'Invalid price: write it like 500000, 500,000 or ₦500,000.00 (no exponent, minus sign, $ or letters)';
   }
 
   function wizardValidate(kind, rec) {
@@ -2667,14 +2746,14 @@
       if (!t(rec.full_name)) return { error: 'Missing required field: name' };
       if (!t(rec.phone)) return { error: 'Missing required field: phone' };
       var phone = wizardPhone(rec.phone);
-      if (!phone.valid) return { error: 'Invalid phone number: ' + phone.message };
+      if (!phone.valid) return { error: 'Invalid phone number: ' + phone.message + (window.ArchtaPhone.droppedPlusHint(rec.phone) ? ' ' + window.ArchtaPhone.droppedPlusHint(rec.phone) : '') };
       if (t(rec.email) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t(rec.email))) return { error: 'Invalid email' };
       return { key: phone.digits, note: phone.verified ? null : 'International, not verified' };
     }
     if (!t(rec.unit_number)) return { error: 'Missing required field: unit number' };
     if (!t(rec.list_price)) return { error: 'Missing required field: price' };
-    var price = wizardPrice(rec.list_price);
-    if (price == null || price < 0 || price > 1e13) return { error: 'Invalid price' };
+    var priceError = wizardPriceError(rec.list_price);
+    if (priceError) return { error: priceError };
     return { key: t(rec.unit_number).toLowerCase() };
   }
 
@@ -2682,7 +2761,7 @@
     opts = opts || {};
     var fields = WIZARD_FIELDS[kind];
     var noun = kind === 'units' ? 'units' : 'buyers';
-    var state = { step: 1, fileName: '', headers: [], data: [], mapping: {}, projectId: projectFilter || '', checked: null, result: null };
+    var state = { step: 1, fileName: '', headers: [], data: [], mapping: {}, projectId: projectFilter || '', checked: null, result: null, preview: null };
     var STEPS = ['Upload', 'Map columns', 'Validate', 'Import'];
 
     var panel = R.modal({
@@ -2702,10 +2781,17 @@
           var unmapped = fields.filter(function (f) { return f.required && state.mapping[f.key] == null; });
           if (unmapped.length) throw new Error('Map the required fields first: ' + unmapped.map(function (f) { return f.label; }).join(', ') + '.');
           state.checked = validateAll();
+          // Plans: would these rows fit? Asked of the server (a dry run, nothing written) because
+          // only it knows which of them are buyers already here and so take no room. It re-checks
+          // on the import itself; this only lets the preview say so first.
+          state.preview = kind === 'customers'
+            ? await api.post('/customers/import', { rows: state.data.map(mappedRecord), dry_run: true }).catch(function () { return null; })
+            : null;
           return go(3);
         }
         if (state.step === 3) {
           if (!state.checked.validCount) throw new Error('No row in this file would import. Go back and check the column mapping.');
+          if (planBlock()) throw new Error(planBlock().message);
           go(4);
           return runImport();
         }
@@ -2723,6 +2809,18 @@
     backBtn.addEventListener('click', function () { if (state.step > 1 && state.step < 4) go(state.step - 1); });
 
     function go(step) { state.step = step; render(); }
+
+    // null when the file fits; otherwise { message } — nothing is imported partially.
+    function planBlock() {
+      var preview = state.preview;
+      var limit = preview && preview.plan_limit;
+      if (kind !== 'customers' || !limit || limit.allowed !== false) return null;
+      if (limit.reason === 'lapsed') return { message: 'Your subscription has lapsed, so new buyers cannot be added right now. Nothing will be imported. Your existing buyers, payments and receipts are unaffected — contact Archta to renew.' };
+      var fresh = preview.would_import;
+      return { message: 'This file has ' + R.plural(fresh, 'new buyer') + ' to add, but your ' + limit.plan_label + ' plan allows ' + limit.max +
+        ' buyers and you already have ' + limit.used + ', so there is room for ' + limit.room + ' more. Nothing will be imported — not even the rows that fit. ' +
+        'Remove at least ' + R.plural(fresh - limit.room, 'new row') + ' from the file, or contact Archta to move to a larger plan.' };
+    }
 
     function mappedRecord(row) {
       var rec = {};
@@ -2794,7 +2892,8 @@
 
       backBtn.classList.toggle('hidden', state.step === 1 || state.step === 4);
       submitBtn.classList.toggle('hidden', state.step === 4 && !state.result);
-      submitBtn.disabled = false;
+      submitBtn.dataset.locked = String(state.step === 3 && Boolean(planBlock()));
+      submitBtn.disabled = submitBtn.dataset.locked === 'true';
       submitBtn.textContent = state.step === 3
         ? 'Import ' + (state.checked ? state.checked.validCount : 0) + ' ' + noun
         : state.step === 4 ? 'Done' : 'Next';
@@ -2917,7 +3016,9 @@
       var total = c.results.length;
       var failPct = total ? (c.failCount / total) * 100 : 0;
       var reasons = Object.keys(c.reasons).sort(function (a, b) { return c.reasons[b] - c.reasons[a]; });
-      return '<div class="notice ' + (c.failCount ? (failPct > 20 ? '' : 'warn') : 'ok') + ' wz-summary">' +
+      var blocked = planBlock();
+      return (blocked ? '<div class="notice" role="alert" id="wz-plan-block"><b>This import will not fit your plan.</b> ' + esc(blocked.message) + '</div>' : '') +
+        '<div class="notice ' + (c.failCount ? (failPct > 20 ? '' : 'warn') : 'ok') + ' wz-summary">' +
           '<b>' + c.validCount + '</b> of ' + total + ' rows ready to import' +
           (c.failCount ? '; <b>' + c.failCount + '</b> will be skipped.' : '.') +
           (c.intlCount ? ' <b>' + c.intlCount + '</b> ' + (c.intlCount === 1 ? 'is an international number' : 'are international numbers') + ' (not verified).' : '') +
@@ -3062,37 +3163,47 @@
       // The id stays in the hash while the drawer is open — so the URL is
       // linkable/shareable and Back behaves — and is only rewritten to the
       // bare list route once the drawer actually closes (see openCustomer).
-      if (params[0]) { openCustomer(params[0]); return; }
+      // The list is drawn behind it as well: returning before it left a
+      // skeleton there for as long as the drawer stayed open (audit C3-L6).
+      var openId = params[0] || null;
 
       if (query.project) projectFilter = query.project;
 
       var search = query.q || '';
-      var customerQs = [];
-      if (search) customerQs.push('search=' + encodeURIComponent(search));
-      if (projectFilter) customerQs.push('project_id=' + encodeURIComponent(projectFilter));
-      var customerResults = await Promise.all([
-        api('/customers' + (customerQs.length ? '?' + customerQs.join('&') : '')),
-        api('/projects'),
-      ]);
-      var customers = customerResults[0];
-      var buyerProjects = customerResults[1];
-      // null for Documentation (server-side stripped, same as any amount) —
-      // the filter row only draws once there is a real score to filter by.
-      // Payment Stress replaced the credit-score column and its tier filter here.
-      // The filter row only draws once somebody has a category (a role without
-      // paymentStress.read gets none, and nothing is assessed before the first
-      // morning job).
-      var stressVisible = customers.some(function (c) { return c.payment_stress; });
       // A role without paymentStress.read (Documentation) gets no such column at all,
       // rather than a column of "Not assessed" it has no business seeing.
       var showStress = R.can('paymentStress.read');
-      var stressFilter = query.stress || '';
+      var stressFilter = showStress ? (query.stress || '') : '';
       var blacklistFilter = false;
       var page = 1;
-      // SECTION 4 — bulk actions. id -> true, so re-rendering (a filter
-      // click, a page change) doesn't lose a selection made on an earlier
-      // page — cleared only by leaving this screen entirely, same lifetime
-      // as projectFilter/leaderboardSort above.
+      // Audit C3-M4: the server sends one page of the columns this list draws, with
+      // every filter (search, project, stress category, blacklisted) applied BEFORE
+      // paging, and the total. The full record is read when the drawer opens.
+      function listUrl() {
+        var qs = ['view=list', 'page=' + page, 'per_page=' + CUSTOMERS_PER_PAGE];
+        if (search) qs.push('search=' + encodeURIComponent(search));
+        if (projectFilter) qs.push('project_id=' + encodeURIComponent(projectFilter));
+        if (stressFilter) qs.push('stress=' + encodeURIComponent(stressFilter));
+        if (blacklistFilter) qs.push('blacklisted=true');
+        return '/customers?' + qs.join('&');
+      }
+      async function fetchList() {
+        var result = await api(listUrl());
+        // A page past the end (the list shrank since it was drawn): go to the last one.
+        if (!result.rows.length && result.total > 0 && page > 1) {
+          page = Math.max(1, Math.ceil(result.total / CUSTOMERS_PER_PAGE));
+          result = await api(listUrl());
+        }
+        return result;
+      }
+      var customerResults = await Promise.all([fetchList(), api('/projects')]);
+      var list = customerResults[0];
+      var customers = list.rows;
+      var buyerProjects = customerResults[1];
+      // SECTION 4 — bulk actions. id -> the buyer's list row (name, phone), so a
+      // selection made on one page survives moving to another (the rows of the
+      // other page are no longer in memory) — cleared only by leaving this screen
+      // entirely, same lifetime as projectFilter/leaderboardSort above.
       var selected = {};
       var canExportSelected = R.can('reports.export');
       var canBulkWaive = R.can('payments.waive');
@@ -3102,33 +3213,45 @@
 
       function selectedIds() { return Object.keys(selected).filter(function (id) { return selected[id]; }); }
       function selectedCustomers() {
-        var ids = selectedIds();
-        return customers.filter(function (c) { return ids.indexOf(c.id) >= 0; });
+        return selectedIds().map(function (id) { return selected[id]; });
+      }
+      // Moves to another page or filter: ask the server, then draw.
+      async function reloadList() {
+        try {
+          list = await fetchList();
+          customers = list.rows;
+          renderPage();
+        } catch (err) {
+          toast(err.message, 'err');
+        }
       }
 
       function renderPage() {
-        var filtered = customers.filter(function (c) {
-          if (stressFilter) {
-            if (!c.payment_stress || c.payment_stress.category !== stressFilter) return false;
-          }
-          if (blacklistFilter && !c.blacklisted) return false;
-          return true;
-        });
-
-        var p = paginate(filtered, CUSTOMERS_PER_PAGE, page);
-        page = p.page;
+        // The filter row only draws once somebody in the workspace has a category
+        // (nothing is assessed before the first morning job).
+        var stressVisible = showStress && list.stress_assessed;
+        var pageCount = Math.max(1, Math.ceil(list.total / CUSTOMERS_PER_PAGE));
+        var start = (page - 1) * CUSTOMERS_PER_PAGE;
+        var p = {
+          page: page,
+          pageCount: pageCount,
+          slice: customers,
+          label: list.total ? 'Showing ' + (start + 1) + '-' + (start + customers.length) + ' of ' + list.total : '',
+        };
         var ids = selectedIds();
         var pageIds = p.slice.map(function (c) { return c.id; });
         var allOnPageSelected = pageIds.length > 0 && pageIds.every(function (id) { return selected[id]; });
 
         view.innerHTML =
-          head('Buyers', R.plural(filtered.length, 'buyer') + (search ? ' matching “' + search + '”' : ''),
+          head('Buyers', R.plural(list.total, 'buyer') + (search ? ' matching “' + search + '”' : ''),
             '<button class="btn" id="btn-export-buyers">Export CSV</button>' +
             (R.can('imports.write') ? '<button class="btn" id="btn-import-data-buyers">Import data</button>' : '') +
             // The full-history import (unit, plan, amount paid to date) —
             // kept alongside MW-1's simple wizard, and named for what it adds.
             '<button class="btn" id="btn-import-buyers">Import with payment history</button>' +
-            '<button class="btn primary" id="btn-new-buyer">Add buyer</button>') +
+            // Only for a role that may add one (audit C3-M3: it was offered to Collections and
+            // Documentation, and the form then answered that they cannot).
+            (R.can('customers.create') ? '<button class="btn primary" id="btn-new-buyer">Add buyer</button>' : '')) +
 
           projectFilterPills(buyerProjects) +
 
@@ -3136,7 +3259,7 @@
           // morning job has run, so a new pilot workspace would otherwise look at a
           // blank column. The button (owner and sales director) runs the same
           // assessment now; everyone else just reads when it happens.
-          (showStress && !stressVisible && customers.length
+          (showStress && !stressVisible && list.total
             ? '<div class="notice info mb-2" id="stress-empty"><b>Payment stress has not been assessed yet.</b> ' +
                 'It is assessed every morning for buyers with an open balance.' +
                 (R.can('paymentStress.assess')
@@ -3180,14 +3303,14 @@
           // below 640px each buyer restacks into a small card so the name, phone and Delete are all on
           // screen instead of scrolled off the right edge.
           '<div class="buyers-table">' + card(null, table(
-            [{ label: '<input type="checkbox" id="select-all-buyers"' + (allOnPageSelected ? ' checked' : '') + '>', raw: true },
+            [{ label: '<input type="checkbox" id="select-all-buyers" aria-label="Select every buyer on this page"' + (allOnPageSelected ? ' checked' : '') + '>', raw: true },
               { label: 'Name' }, { label: 'Phone' }, { label: 'Email', hideMobile: true },
               { label: 'Source', hideMobile: true }, { label: 'Added', hideMobile: true }]
               .concat(showStress ? [{ label: 'Payment stress', hideMobile: true }] : [], [{ label: '' }]),
             p.slice,
             function (c) {
               return '<tr class="is-clickable buyer-row" data-open="' + esc(c.id) + '">' +
-                '<td class="by-select" data-stop><input type="checkbox" class="row-select" data-select="' + esc(c.id) + '"' +
+                '<td class="by-select" data-stop><input type="checkbox" class="row-select" data-select="' + esc(c.id) + '" aria-label="Select ' + esc(c.full_name || 'this buyer') + '"' +
                   (selected[c.id] ? ' checked' : '') + '></td>' +
                 '<td class="cell-primary by-name">' + esc(c.full_name) +
                   (c.blacklisted ? ' ' + badge('blacklisted') : '') +
@@ -3249,7 +3372,7 @@
             // leaving the previous blacklist-only constraint in place.
             blacklistFilter = false;
             page = 1;
-            renderPage();
+            reloadList();
           });
         });
 
@@ -3258,7 +3381,7 @@
           blacklistPill.addEventListener('click', function () {
             blacklistFilter = !blacklistFilter;
             page = 1;
-            renderPage();
+            reloadList();
           });
         }
 
@@ -3271,19 +3394,21 @@
         R.qsa('[data-select]', view).forEach(function (box) {
           box.addEventListener('click', function (event) {
             event.stopPropagation();
-            selected[box.dataset.select] = box.checked;
+            var row = customers.filter(function (c) { return c.id === box.dataset.select; })[0];
+            selected[box.dataset.select] = box.checked && row ? row : false;
             renderPage();
           });
         });
         var selectAll = R.qs('#select-all-buyers', view);
         if (selectAll) {
           selectAll.addEventListener('click', function () {
-            pageIds.forEach(function (id) { selected[id] = selectAll.checked; });
+            customers.forEach(function (c) { selected[c.id] = selectAll.checked ? c : false; });
             renderPage();
           });
         }
 
-        R.qs('#btn-new-buyer', view).addEventListener('click', customerModal);
+        var newBuyer = R.qs('#btn-new-buyer', view);
+        if (newBuyer) newBuyer.addEventListener('click', customerModal);
         // importCustomersModal now fetches its own Project list before
         // opening — R.onClick gives that fetch a spinner and a toast if it
         // fails, which a bare addEventListener wouldn't for an async handler.
@@ -3318,8 +3443,11 @@
           });
           if (!confirmed) return;
           var result = await api.post('/customers/bulk-portal-link', { customer_ids: ids2 });
+          // #21: a send the email service refused is counted as not delivered, not as sent.
+          var notDelivered = Math.max(0, (result.total || 0) - (result.sent || 0) - (result.skipped_no_email || 0));
           toast(result.sent + ' portal link(s) sent' +
-            (result.skipped_no_email ? ', ' + result.skipped_no_email + ' skipped (no email)' : '') + '.', 'ok');
+            (notDelivered ? ', ' + notDelivered + ' not delivered (check Settings → Notifications → Email)' : '') +
+            (result.skipped_no_email ? ', ' + result.skipped_no_email + ' skipped (no email)' : '') + '.', notDelivered && !result.sent ? 'err' : 'ok');
         });
 
         R.onClick(view, '#btn-bulk-consent', async function () {
@@ -3337,12 +3465,13 @@
         });
 
         var prev = R.qs('[data-page-prev]', view);
-        if (prev) prev.addEventListener('click', function () { page -= 1; renderPage(); });
+        if (prev) prev.addEventListener('click', function () { page -= 1; reloadList(); });
         var next = R.qs('[data-page-next]', view);
-        if (next) next.addEventListener('click', function () { page += 1; renderPage(); });
+        if (next) next.addEventListener('click', function () { page += 1; reloadList(); });
       }
 
       renderPage();
+      if (openId) openCustomer(openId);
     },
   };
 
@@ -3469,6 +3598,7 @@
     buyer_only: 'buyer only',
     buyer_and_reservation: 'buyer + reservation',
     buyer_and_plan: 'buyer + reservation + payment plan',
+    outright_sale: 'outright sale',
   };
 
   async function importCustomersModal() {
@@ -3486,7 +3616,10 @@
         '<p class="muted mb-2">One row per buyer. A <code>unit_number</code> column reserves that unit for them ' +
         'automatically — add <code>total_amount</code>, <code>number_of_installments</code>, <code>frequency</code>, ' +
         '<code>start_date</code> and <code>amount_paid_to_date</code> too and the payment plan is created in the same ' +
-        'pass. Everything beyond the buyer\'s name is optional; a <code>unit_number</code> with no plan columns just ' +
+        'pass. For an <b>outright sale</b> write <code>outright</code> in <code>sale_type</code>, put the price in ' +
+        '<code>total_amount</code>, leave the installment columns empty, and give <code>pay_by_date</code> (still owing) ' +
+        'or <code>paid_date</code> (paid in full that day). On an installment row <code>paid_date</code> is when the amount paid was received; ' +
+        'leave it out and the money is kept as <b>date unknown</b> (never guessed), and you can add the date later. Everything beyond the buyer\'s name is optional; a <code>unit_number</code> with no plan columns just ' +
         'reserves the unit with no schedule attached. Map your own column headings below. ' +
         '<button type="button" class="link-quiet" data-import-template="customers">Download the template</button></p>' +
         '<div class="notice info compact">' +
@@ -3518,14 +3651,23 @@
         });
 
         if (!previewed) {
-          form.dataset.previewed = 'true';
+          // Plans: a file that would take the workspace past its buyer limit is refused whole.
+          // The preview says so now; nothing has been written, and the Import button never appears.
+          var planLimit = result.plan_limit;
+          var planBlocked = Boolean(planLimit && planLimit.allowed === false);
+          form.dataset.previewed = planBlocked ? 'false' : 'true';
           R.el('ic-result').innerHTML =
+            (planBlocked ? '<div class="notice" role="alert" id="ic-plan-block"><b>This import will not fit your plan.</b> ' + esc(planLimit.message) + '</div>' : '') +
             '<div class="notice ' + (result.errors.length ? '' : 'ok') + '">' +
               esc(result.rows + ' rows ready' + (result.errors.length ? ', ' + result.errors.length + ' with problems' : '') + '.') +
             '</div>' +
             (result.errors.length
               ? '<div class="mt-1 import-errors">' +
                   result.errors.map(function (e) { return 'Row ' + e.row + ': ' + esc(e.error); }).join('<br>') + '</div>'
+              : '') +
+            ((result.warnings || []).length
+              ? '<div class="notice warn compact mt-1">' +
+                  (result.warnings || []).slice(0, 25).map(function (w) { return 'Row ' + w.row + ': ' + esc(w.warning); }).join('<br>') + '</div>'
               : '') +
             '<div class="mt-1 import-preview">' +
               result.preview.slice(0, 25).map(function (p) {
@@ -3535,7 +3677,8 @@
                   ' — ' + esc(p.actions.join('; '));
               }).join('<br>') +
             '</div>';
-          R.qs('[type="submit"]', form.closest('.modal')).textContent = 'Import ' + result.rows + ' buyers';
+          R.qs('[type="submit"]', form.closest('.modal')).textContent = planBlocked ? 'Preview import' : 'Import ' + result.rows + ' buyers';
+          if (planBlocked) R.qs('[type="submit"]', form.closest('.modal')).classList.add('hidden');
           return;
         }
 
@@ -3627,18 +3770,33 @@
       panel.root.querySelector('.drawer-head .eyebrow').textContent =
         [c.phone, c.email].filter(Boolean).join(' · ') || 'No contact details';
 
-      var totalPlan = 0, totalPaid = 0, overdue = 0;
+      var totalPlan = 0, totalPaid = 0, overdue = 0, rowsAll = 0, rowsPaid = 0;
       reservations.forEach(function (r) {
         asArray(r.re_installment_plans).forEach(function (plan) {
           totalPlan += Number(plan.total_amount || 0);
           asArray(plan.re_installment_schedule).forEach(function (s) {
-            if (s.status === 'paid') totalPaid += Number(s.amount_due || 0);
+            if (s.status !== 'waived') rowsAll += 1;
+            if (s.status === 'paid') { totalPaid += Number(s.amount_due || 0); rowsPaid += 1; }
             if (s.status === 'overdue') overdue += Number(s.amount_due || 0);
           });
         });
       });
 
-      var pct = totalPlan ? Math.round((totalPaid / totalPlan) * 100) : 0;
+      // The money figures are the server's (financeFigures), the same as every page.
+      var fig = c.figures;
+      if (fig && fig.contracted !== null) {
+        totalPlan = fig.contracted;
+        totalPaid = fig.collected + fig.credit;
+        overdue = fig.overdue;
+      }
+
+      // Without financial.view every amount here is null, so a share of naira
+      // would read "0% settled" (audit C3-L2); the share of installments paid
+      // is true and carries no figure.
+      var hideMoney = R.moneyHidden();
+      var pct = hideMoney
+        ? (rowsAll ? Math.round((rowsPaid / rowsAll) * 100) : 0)
+        : (totalPlan ? Math.round((totalPaid / totalPlan) * 100) : 0);
       var credit = c.unallocated_credit;
 
       panel.body.innerHTML =
@@ -3692,8 +3850,19 @@
           stat('Paid', nairaShort(totalPaid), { tone: 'moss' }) +
           stat('Overdue', nairaShort(overdue), { tone: overdue ? 'clay' : null }) +
         '</div>' +
+        (fig && !hideMoney && (fig.outstanding || fig.waived || fig.credit || fig.unallocated_credit || fig.retained)
+          ? '<p class="page-sub mb-0 mt-1">' + [
+              'Outstanding ' + naira(fig.outstanding),
+              fig.waived ? 'waived ' + naira(fig.waived) : '',
+              fig.credit ? 'credit ' + naira(fig.credit) : '',
+              fig.unallocated_credit ? naira(fig.unallocated_credit) + ' unallocated credit' : '',
+              fig.retained ? 'retained from cancelled ' + naira(fig.retained) : '',
+            ].filter(Boolean).join(' · ') + ' · as of ' + esc(fmtDate(fig.as_of)) + '</p>'
+          : '') +
         '<div class="mt-2"><div class="meter"><i data-w="' + pct + '"></i></div>' +
-        '<div class="page-sub">' + pct + '% of the plan settled</div></div>' +
+        '<div class="page-sub">' + (hideMoney
+          ? rowsPaid + ' of ' + R.plural(rowsAll, 'installment') + ' paid · amounts are hidden for your role'
+          : pct + '% of the plan settled') + '</div></div>' +
 
         phoneNotice(c.phone) +
         '<div class="btn-row mt-2">' +
@@ -3724,6 +3893,12 @@
           // opens a request for the OWNER to decide; nothing is erased by this click.
           (R.can('erasure.request')
             ? '<button class="btn-quiet" id="d-erasure-request">Request data erasure</button>'
+            : '') +
+          // Audit C1-L15 — everything held about this buyer, for a data access request.
+          // Owner and sales director; recorded in the activity log.
+          (R.can('customers.exportData')
+            ? '<button class="btn-quiet" id="d-export-json">Export data (JSON)</button>' +
+              '<button class="btn-quiet" id="d-export-csv">Export data (CSV)</button>'
             : '') +
         '</div>' +
 
@@ -3794,7 +3969,8 @@
               // for a buyer eighteen months into a real schedule) have
               // nothing to summarize here, so this is just the row itself.
               ? '<div class="page-sub mt-1">Outright sale · ' + naira(plan.total_amount) + '</div>' +
-                '<div class="mt-1">' + schedule.map(scheduleRow).join('') + '</div>'
+                '<div class="mt-1">' + schedule.map(function (row) { return scheduleRow(row, r.outright_status || null); }).join('') + '</div>' +
+                outrightRecord(r, plan)
               : plan
               ? '<div class="page-sub mt-1">' + plan.number_of_installments + ' ' + esc(plan.frequency) +
                 ' installments · ' + naira(plan.total_amount) + ' · from ' + esc(fmtDate(plan.start_date)) + '</div>' +
@@ -3882,7 +4058,7 @@
                     }).join('')
                   : '<p class="page-sub">No messages yet.</p>') +
               '</div>' +
-              '<div class="field mt-2"><textarea class="input" id="d-message-input" rows="2" placeholder="Reply to ' + esc(c.full_name) + '"></textarea></div>' +
+              '<div class="field mt-2"><textarea class="input" id="d-message-input" rows="2" aria-label="Reply to ' + esc(c.full_name) + '" placeholder="Reply to ' + esc(c.full_name) + '"></textarea></div>' +
               '<button class="btn-quiet" id="d-send-message">Send</button>' +
             '</div>'
           : '');
@@ -3963,6 +4139,18 @@
         toast(c.full_name + ' unblacklisted.', 'ok');
         openCustomer(id);
       });
+
+      function exportBuyer(format) {
+        return async function () {
+          try {
+            await R.downloadCsv('/customers/' + c.id + '/export?format=' + format,
+              'buyer-' + String(c.id).slice(0, 8) + '-' + R.todayISO() + '.' + format);
+            toast('Export downloaded. It is recorded in the activity log.', 'ok');
+          } catch (err) { toast(err.message, 'err'); }
+        };
+      }
+      R.onClick(panel.body, '#d-export-json', exportBuyer('json'));
+      R.onClick(panel.body, '#d-export-csv', exportBuyer('csv'));
 
       R.onClick(panel.body, '#d-erasure-request', async function () {
         var confirmed = await R.confirm({
@@ -4216,7 +4404,9 @@
         '<div class="field"><label for="sm-message">Message</label>' +
           '<textarea class="textarea" id="sm-message" name="message" rows="4" required placeholder="Hi, just a reminder about..."></textarea></div>' +
         '<div class="field"><label for="sm-when">Send at</label>' +
-          '<input class="input" id="sm-when" name="scheduled_for" type="datetime-local" required></div>',
+          '<input class="input" id="sm-when" name="scheduled_for" type="datetime-local" required>' +
+          '<p class="field-hint">Sent over WhatsApp within the hour after this time. A time inside your quiet hours ' +
+            '(Settings → Notifications) waits until they end.</p></div>',
       submitLabel: 'Schedule',
       onSubmit: async function (form, close) {
         var v = R.values(form);
@@ -4335,6 +4525,22 @@
     '</span>';
   }
 
+  // What Paystack reported after a card payment (migrations/127, audit C3-M2).
+  // A flag for a person: Archta never voids on it. The owner has a task saying
+  // what to check. A won dispute is not a warning, so it is not in red.
+  var PROVIDER_STATUS_TEXT = {
+    refunded: 'Refunded at Paystack: check and void if the money left',
+    partially_refunded: 'Partly refunded at Paystack: check the amount',
+    disputed: 'Disputed at Paystack: respond in your Paystack dashboard',
+    dispute_lost: 'Dispute lost at Paystack: money returned to the buyer',
+    dispute_won: 'Dispute won at Paystack',
+    dispute_resolved: 'Dispute resolved at Paystack: check the outcome',
+  };
+  function providerStatusHtml(status) {
+    if (!status || !PROVIDER_STATUS_TEXT[status]) return '';
+    return '<div class="cell-meta' + (status === 'dispute_won' ? '' : ' clay') + '">' + esc(PROVIDER_STATUS_TEXT[status]) + '</div>';
+  }
+
   // "Needs review" — a payment carrying a review_reason (migrations/104: today,
   // a Paystack charge settled in a currency other than NGN). One badge per
   // flagged payment: tap or hover shows the reason (a real <button>, so touch
@@ -4375,7 +4581,62 @@
     });
   }
 
-  function scheduleRow(s) {
+  // Dashboard: open outright sales by status. Nothing is drawn when there are none.
+  function outrightBookCard(book) {
+    if (!book) return '';
+    var keys = ['awaiting_payment', 'part_paid', 'past_pay_by'];
+    var total = keys.reduce(function (n, k) { return n + ((book[k] && book[k].count) || 0); }, 0);
+    if (!total) return '';
+    return '<div class="mt-2">' + card('Outright sales awaiting payment',
+      '<div class="grid cols-3 outright-card">' + keys.map(function (k) {
+        var e = book[k] || { label: k, count: 0, balance: null };
+        var st = { key: k, label: e.label };
+        return '<div class="stat"><div class="stat-label">' + R.outrightBadge(st) + '</div>' +
+          '<div class="stat-value">' + e.count + '</div>' +
+          (e.balance !== null && e.balance !== undefined && e.count ? '<span class="stat-sub page-sub">' + naira(e.balance) + ' to collect</span>' : '') +
+        '</div>';
+      }).join('') + '</div>' +
+      (book.past_pay_by && book.past_pay_by.count
+        ? '<p class="page-sub mt-1">' + R.plural(book.past_pay_by.count, 'sale') + ' past the pay-by date. Each has a task for the rep and for collections; the buyer has not been messaged and the unit is still held.</p>'
+        : ''),
+      { flush: false }) + '</div>';
+  }
+
+  // An outright sale's record under its row: amount, pay-by date, paid, balance — and, when it was
+  // sold below list, the discount and who approved it. Money fields are null without financial.view.
+  function outrightRecord(r, plan) {
+    var st = r.outright_status;
+    if (!st) return '';
+    var d = r.outright_discount;
+    var line = function (label, value) { return value === null || value === undefined || value === '' ? '' : '<dt>' + esc(label) + '</dt><dd>' + value + '</dd>'; };
+    return '<div class="sale-record">' +
+      '<div class="flex-row justify-between gap-10"><b>Outright sale</b>' + R.outrightBadge(st) + '</div>' +
+      '<dl>' +
+        line('Amount to pay', st.amount_due !== null && st.amount_due !== undefined ? '<span class="mono">' + naira(st.amount_due) + '</span>' : '') +
+        line('Pay by', st.pay_by ? esc(fmtDate(st.pay_by)) : '') +
+        line('Paid so far', st.amount_paid !== null && st.amount_paid !== undefined ? '<span class="mono">' + naira(st.amount_paid) + '</span>' : '') +
+        line('Balance', st.balance !== null && st.balance !== undefined && st.key !== 'paid' ? '<span class="mono">' + naira(st.balance) + '</span>' : '') +
+      '</dl>' +
+      (st.key === 'past_pay_by'
+        ? '<div class="page-sub mt-1">The pay-by date has passed with a balance. Nothing has been sent to the buyer and the unit is still held — your team has a task to follow up.</div>'
+        : '') +
+      (d
+        ? '<div class="label mt-2">Sold below list price</div><dl>' +
+            line('List price', '<span class="mono">' + naira(d.list_price) + '</span>') +
+            line('Agreed price', '<span class="mono">' + naira(d.agreed_price) + '</span>') +
+            line('Discount', '<span class="mono">' + naira(d.discount_amount) + '</span> (' + esc(String(Number(d.discount_percent))) + '%)') +
+            line('Reason', esc(d.reason_label || d.reason_code)) +
+            line('Note', d.reason_text ? esc(d.reason_text) : '') +
+            line('Approved by', d.approved_by_name ? esc(d.approved_by_name) : '') +
+            line('Approved on', d.approved_at ? esc(fmtDate(d.approved_at)) : '') +
+          '</dl>'
+        : '') +
+    '</div>';
+  }
+
+  // saleStatus (optional): an outright sale's status, which replaces the generic status badge and
+  // the word "due" — one amount owed by a pay-by date is neither installment nor overdue.
+  function scheduleRow(s, saleStatus) {
     // Waiving only ever applies to money still owed — a paid row has nothing
     // left to write off, and an already-waived one has been through this once.
     var waivable = (s.status === 'pending' || s.status === 'overdue') && R.can('payments.waive');
@@ -4391,17 +4652,17 @@
       ? (s.amount_outstanding != null ? Number(s.amount_outstanding) : Math.max(0, Number(s.amount_due) - paid))
       : s.amount_due;
     var recordable = !fullyPaid && (s.status === 'pending' || s.status === 'overdue') && R.can('payments.record');
-    return '<div class="sched ' + esc(fullyPaid ? 'paid' : s.status) + '">' +
+    return '<div class="sched ' + esc(saleStatus ? 'sale-' + saleStatus.key : (fullyPaid ? 'paid' : s.status)) + '">' +
       '<span class="sched-n">' + s.installment_number + '</span>' +
       '<span class="sched-main"><span class="mono">' + naira(s.amount_due) + '</span>' +
-        '<span class="page-sub">due <span class="nowrap">' + esc(fmtDate(s.due_date)) + '</span>' +
+        '<span class="page-sub">' + (saleStatus ? 'pay by' : 'due') + ' <span class="nowrap">' + esc(fmtDate(s.due_date)) + '</span>' +
           (s.paid_at ? ' · paid <span class="nowrap">' + esc(fmtDate(s.paid_at)) + '</span>' : '') + '</span>' +
         (hasAmounts && paid > 0
           ? '<span class="page-sub" data-paid-line>Paid: ' + naira(paid) + ' of ' + naira(s.amount_due) + '</span>'
           : '') +
         reviewFlagHtml(s.flagged_payments) +
       '</span>' +
-      badge(fullyPaid ? 'paid' : s.status) +
+      (saleStatus ? R.outrightBadge(saleStatus) : badge(fullyPaid ? 'paid' : s.status)) +
       (recordable
         ? '<button class="btn-quiet" data-pay="' + esc(s.id) + '" data-outstanding="' + esc(remaining) + '">Record</button>'
         : (fullyPaid && R.can('payments.record') ? paidRecordButton() : '')) +
@@ -4485,6 +4746,8 @@
             var unit = r.re_units || {};
             var plan = asArray(r.re_installment_plans)[0];
             var rental = r.property_type === 'rental';
+            var outright = r.property_type === 'outright';
+            var sale = outright ? r.outright_status : null;
             var customer = r.re_customers;
             return '<tr>' +
               '<td class="cell-primary">' +
@@ -4498,13 +4761,19 @@
                 (rental
                   ? (plan ? plan.number_of_installments + '-month lease' : 'Rental') +
                     (r.tenancy_end_date ? '<div class="cell-meta">ends ' + esc(fmtDate(r.tenancy_end_date)) + '</div>' : '')
-                  : (plan ? plan.number_of_installments + ' installments' : 'Outright')) +
+                  : (outright
+                    ? 'Outright sale' + (sale && sale.pay_by ? '<div class="cell-meta">pay by ' + esc(fmtDate(sale.pay_by)) + '</div>' : '')
+                    : (plan ? plan.number_of_installments + ' installments' : 'Outright'))) +
               '</td>' +
               '<td class="num">' + naira(plan ? (rental ? plan.total_amount / plan.number_of_installments : plan.total_amount) : unit.list_price) +
                 (rental && plan ? '<div class="cell-meta">/month</div>' : '') +
               '</td>' +
               '<td class="muted hide-mobile">' + esc(fmtDate(r.reserved_at)) + '</td>' +
               '<td>' + badge(r.status) + (r.escalation_stage && r.escalation_stage !== 'none' ? ' ' + badge(r.escalation_stage) : '') +
+                // An outright sale carries its own status — never "overdue" — and, part paid, the balance.
+                (sale && r.status !== 'cancelled' ? ' ' + R.outrightBadge(sale) +
+                  (sale.key === 'part_paid' && sale.balance !== null && sale.balance !== undefined
+                    ? '<div class="cell-meta">balance ' + naira(sale.balance) + '</div>' : '') : '') +
                 // FEATURE — joint sales.
                 (asArray(r.re_joint_sales).length ? ' <span class="badge joint-sale">Joint sale</span>' : '') +
                 ' <span data-escrow-slot="' + esc(r.id) + '"></span>' +
@@ -4515,7 +4784,7 @@
                     ? '<button class="btn-quiet" data-renew="' + esc(r.id) + '" data-buyer-name="' +
                       esc((r.re_customers && r.re_customers.full_name) || '') + '">Renew tenancy</button> '
                     : '')
-                  : asArray(r.re_installment_plans).length && canRestructure
+                  : asArray(r.re_installment_plans).length && canRestructure && !outright
                     ? '<button class="btn-quiet" data-restructure="' + esc(r.id) + '" data-buyer-name="' +
                       esc((r.re_customers && r.re_customers.full_name) || '') + '">Restructure</button> '
                     : '') +
@@ -4610,7 +4879,7 @@
       // 3 and 5 did not, which used to leave the remove button orphaned
       // alone on its own row.
       '<div class="field flex-row align-end">' +
-        '<div class="field" style="flex:1;margin-bottom:0"><label>Split %</label><input class="input js-party-pct" type="number" min="0.01" max="100" step="0.01" value="' + esc(party.commission_split_percentage || '') + '"></div>' +
+        '<div class="field flex-1 mb-0"><label>Split %</label><input class="input js-party-pct" type="number" min="0.01" max="100" step="0.01" value="' + esc(party.commission_split_percentage || '') + '"></div>' +
         '<button type="button" class="icon-btn js-remove-party" aria-label="Remove">×</button>' +
       '</div>' +
     '</div>';
@@ -4798,6 +5067,10 @@
 
   async function newCampaignModal() {
     var projects = await api('/projects');
+    // #19: SMS only with the workspace's own Termii key; one campaign reaches at most
+    // max_recipients buyers. The server refuses both anyway; this says so up front.
+    var channels = await api('/campaigns/channels');
+    var smsReady = channels.sms && channels.sms.available;
     var panel = R.modal({
       title: 'New campaign',
       wide: true,
@@ -4806,8 +5079,12 @@
           '<input class="input" id="cmp-name" name="name" required placeholder="March overdue reminder"></div>' +
         '<div class="field"><label for="cmp-type">Channel</label>' +
           '<select class="select" id="cmp-type" name="type">' +
-            '<option value="email">Email</option><option value="sms">SMS</option><option value="whatsapp">WhatsApp</option>' +
-          '</select></div>' +
+            '<option value="email">Email</option>' +
+            '<option value="sms"' + (smsReady ? '' : ' disabled') + '>' + (smsReady ? 'SMS' : 'SMS (needs your Termii key)') + '</option>' +
+            '<option value="whatsapp">WhatsApp</option>' +
+          '</select>' +
+          (smsReady ? '' : '<p class="field-hint">' + esc((channels.sms && channels.sms.reason) || 'Add your Termii key in Settings to send SMS') + ' (Settings → Notifications → SMS).</p>') +
+          '</div>' +
         '<div class="field"><label for="cmp-audience">Audience</label>' +
           '<select class="select" id="cmp-audience" name="audience">' +
             CAMPAIGN_AUDIENCES.map(function (a) { return '<option value="' + a[0] + '">' + a[1] + '</option>'; }).join('') +
@@ -4860,7 +5137,10 @@
         var v = R.values(panel.form);
         var result = await api.post('/campaigns/preview-audience', { target_filter: buildTargetFilter(v) });
         R.el('cmp-preview-result').textContent = R.plural(result.count, 'buyer') + ' would receive this' +
-          (result.sample.length ? ' — e.g. ' + result.sample.slice(0, 3).map(function (s) { return s.full_name; }).join(', ') : '');
+          (result.sample.length ? ' — e.g. ' + result.sample.slice(0, 3).map(function (s) { return s.full_name; }).join(', ') : '') +
+          (result.over_limit
+            ? '. That is more than ' + result.max_recipients + ', the most one campaign can reach: narrow the audience (a project, or payment stress) and send it in parts.'
+            : '');
       } catch (err) {
         toast(err.message, 'err');
       } finally {
@@ -4997,7 +5277,7 @@
 
         '<div class="field-row">' +
           '<div class="field"><label for="rn-rent">Monthly rent</label>' +
-            '<div class="input-money"><input class="input" id="rn-rent" name="monthly_rent" type="number" min="1" step="10000" value="' +
+            '<div class="input-money"><input class="input" id="rn-rent" name="monthly_rent" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money value="' +
               (state.current_monthly_rent || '') + '"></div></div>' +
           '<div class="field"><label for="rn-duration">Renewal duration (months)</label>' +
             '<input class="input" id="rn-duration" name="duration_months" type="number" min="1" max="120" value="12"></div>' +
@@ -5014,11 +5294,12 @@
       submitLabel: 'Renew the tenancy',
       onSubmit: async function (form, close) {
         var v = R.values(form);
-        if (!v.monthly_rent || !v.duration_months) {
+        var renewalRent = window.AmountRule.parse(v.monthly_rent, { blank: 'Set the monthly rent and the renewal duration.' });
+        if (!v.duration_months) {
           throw new Error('Set the monthly rent and the renewal duration.');
         }
         var result = await api.post('/reservations/' + reservationId + '/renew-tenancy', {
-          monthly_rent: v.monthly_rent,
+          monthly_rent: renewalRent,
           duration_months: v.duration_months,
           start_date: v.start_date || null,
           reason: v.reason || null,
@@ -5032,9 +5313,10 @@
     var updateRenewalPreview = function () {
       var v = R.values(panel.form);
       var months = Number(v.duration_months);
-      if (v.monthly_rent && months > 0 && v.start_date) {
+      var rentNow = moneyOrNull(v.monthly_rent);
+      if (rentNow && months > 0 && v.start_date) {
         var endDate = addMonthsClamped(v.start_date, months);
-        R.el('rn-preview').textContent = months + ' × ' + naira(v.monthly_rent) +
+        R.el('rn-preview').textContent = months + ' × ' + naira(rentNow) +
           ' per month, from ' + fmtDate(v.start_date) + ' — new tenancy end date ' + fmtDate(endDate);
       } else {
         R.el('rn-preview').textContent = '';
@@ -5073,6 +5355,7 @@
           'Current terms: ' + state.current.number_of_installments + ' ' + esc(state.current.frequency) +
           ' installments from ' + esc(fmtDate(state.current.start_date)) + '. ' +
           state.paid_rows + ' paid, ' + state.unpaid_rows + ' unpaid.' +
+          (state.waived ? ' ' + naira(state.waived) + ' was waived and is not rescheduled.' : '') +
         '</p>' +
 
         '<div class="notice info compact">' +
@@ -5160,6 +5443,70 @@
   // awaits it directly — spinner on the triggering button, and errors
   // (including "no available units" / "add a buyer first" below) toasted
   // automatically instead of each site needing its own .catch().
+  // ── #20 (audit C2-M3) — the buyer picker ─────────────────────────────────
+  // A placeholder first (nothing is chosen for the person), a name with its phone so two
+  // buyers of one name can be told apart, and the selected buyer kept in the list whatever
+  // the search shows.
+  var BUYER_PICKER_FIRST_PAGE = 200;
+  var BUYER_PICKER_SEARCH_LIMIT = 50;
+
+  function buyerPickerOptions(list, selected) {
+    var chosen = selected ? String(selected) : '';
+    return '<option value=""' + (chosen ? '' : ' selected') + '>Choose a buyer…</option>' +
+      list.map(function (c) {
+        return '<option value="' + esc(c.id) + '"' + (String(c.id) === chosen ? ' selected' : '') + '>' +
+          esc(c.full_name || 'Unnamed buyer') + (c.phone ? ' — ' + esc(c.phone) : '') + '</option>';
+      }).join('');
+  }
+
+  function wireBuyerPickerSearch(firstPage, initialHint) {
+    var search = R.el('r-customer-search');
+    var select = R.el('r-customer');
+    var hint = R.el('r-customer-hint');
+    if (!search || !select) return;
+    var known = {};
+    var remember = function (list) { list.forEach(function (c) { known[String(c.id)] = c; }); };
+    remember(firstPage);
+    var timer = null;
+    var seq = 0;
+    var redraw = function (list, text) {
+      var current = select.value;
+      var shown = list;
+      if (current && !list.some(function (c) { return String(c.id) === current; }) && known[current]) shown = [known[current]].concat(list);
+      select.innerHTML = buyerPickerOptions(shown, current);
+      hint.textContent = text;
+      // One match and nothing chosen yet: choose it, and tell the form it changed.
+      if (!current && list.length === 1) {
+        select.value = String(list[0].id);
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    };
+    // Enter in the search box searches; it must not submit the reservation.
+    search.addEventListener('keydown', function (e) { if (e.key === 'Enter') e.preventDefault(); });
+    search.addEventListener('input', function () {
+      clearTimeout(timer);
+      var term = search.value.trim();
+      if (term.length < 2) { seq += 1; redraw(firstPage, initialHint); return; }
+      timer = setTimeout(async function () {
+        var mine = ++seq;
+        hint.textContent = 'Searching…';
+        try {
+          // Audit C3-M4: the slim list (id, name, phone… — all the picker shows), not every column.
+          var found = (await api('/customers?view=list&per_page=' + BUYER_PICKER_SEARCH_LIMIT + '&search=' + encodeURIComponent(term))).rows;
+          if (mine !== seq) return; // a newer search is on its way
+          remember(found);
+          redraw(found, !found.length
+            ? 'No buyer matches "' + term + '".'
+            : found.length >= BUYER_PICKER_SEARCH_LIMIT
+              ? 'The first ' + BUYER_PICKER_SEARCH_LIMIT + ' matches. Type more to narrow it.'
+              : R.plural(found.length, 'buyer') + ' match. Pick one below.');
+        } catch (err) {
+          if (mine === seq) hint.textContent = 'The search did not work: ' + err.message;
+        }
+      }, 300);
+    });
+  }
+
   async function reservationModal(preset) {
     // SECTION 7 — the id of the last recommendation shown (if any) and
     // whether the rep clicked "Use this" on it, so onSubmit below can log
@@ -5169,10 +5516,19 @@
 
     var results = await Promise.all([
       api('/units?status=available'),
-      api('/customers'),
+      // #20 (audit C2-M3): a first page only. Anyone else is found with the search box,
+      // which asks the server, so a workspace past this size loses nobody.
+      api('/customers?view=list&per_page=' + BUYER_PICKER_FIRST_PAGE).then(function (r) { return r.rows; }),
       api('/sales-reps'),
+      // The outright pay-by default and the discount reasons. If this cannot be read (offline, or
+      // an older server) the form still works: the server applies its own default date, and a
+      // price below list is refused there with its own message.
+      api('/reservations/outright-defaults').catch(function () { return null; }),
     ]);
     var units = results[0], customers = results[1], reps = results[2];
+    var outrightDefaults = results[3] || {
+      pay_by_date: '', pay_by_days: 14, today: R.todayISO(), discount_reasons: [], can_discount: false, min_reason_text_length: 10,
+    };
 
     if (!units.length) {
       return toast('No available units. Add units before reserving one.', 'err');
@@ -5180,6 +5536,18 @@
     if (!customers.length) {
       return toast('Add a buyer first.', 'err');
     }
+    var firstPageFull = customers.length >= BUYER_PICKER_FIRST_PAGE;
+    // The buyer this form was opened from is always in the list and selected, even when
+    // they are not among the newest (before #20 the form silently preselected someone else).
+    if (preset.customerId && !customers.some(function (c) { return String(c.id) === String(preset.customerId); })) {
+      try {
+        var presetBuyer = await api('/customers/' + encodeURIComponent(preset.customerId));
+        if (presetBuyer && presetBuyer.id) customers = [presetBuyer].concat(customers);
+      } catch (err) { /* not readable here: the list and the search still work */ }
+    }
+    var initialBuyerHint = firstPageFull
+      ? 'Showing the ' + BUYER_PICKER_FIRST_PAGE + ' newest buyers. Search to find anyone else.'
+      : 'Search, or pick from the list.';
 
     units = sortUnitsNaturally(units);
     var unitList = units.map(function (u) {
@@ -5196,8 +5564,10 @@
       body:
         formSection('Buyer',
           '<div class="field"><label for="r-customer">Buyer</label>' +
+            '<input class="input mb-1" id="r-customer-search" type="search" autocomplete="off" aria-label="Search buyers" placeholder="Search by name, phone or email">' +
             '<select class="select" id="r-customer" name="customer_id" required>' +
-              options(customers, 'id', 'full_name', preset.customerId) + '</select></div>' +
+              buyerPickerOptions(customers, preset.customerId) + '</select>' +
+            '<p class="field-hint" id="r-customer-hint">' + esc(initialBuyerHint) + '</p></div>' +
           // Which inquiry this reservation came from (Sales Velocity). Only drawn for
           // someone who can see inquiries; the choices are filled in once a buyer is picked.
           (R.can('inquiries.read')
@@ -5243,7 +5613,7 @@
           '<div id="r-plan">' +
             '<div class="field-row">' +
               '<div class="field"><label for="r-total">Total amount</label>' +
-                '<div class="input-money"><input class="input" id="r-total" name="total_amount" type="number" min="1" step="1"></div></div>' +
+                '<div class="input-money"><input class="input" id="r-total" name="total_amount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money></div></div>' +
               '<div class="field"><label for="r-count">Number of installments</label>' +
                 '<input class="input" id="r-count" name="number_of_installments" type="number" min="1" max="120" value="12"></div>' +
             '</div>' +
@@ -5273,7 +5643,7 @@
           '<div id="r-plan-rental" class="hidden">' +
             '<div class="field-row">' +
               '<div class="field"><label for="r-rent">Monthly rent amount</label>' +
-                '<div class="input-money"><input class="input" id="r-rent" name="monthly_rent" type="number" min="1" step="10000"></div></div>' +
+                '<div class="input-money"><input class="input" id="r-rent" name="monthly_rent" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money></div></div>' +
               '<div class="field"><label for="r-duration">Initial lease period</label>' +
                 '<select class="select" id="r-duration" name="duration_months">' +
                   '<option value="6">6 months</option>' +
@@ -5294,8 +5664,29 @@
           // gets for its own reason.
           '<div id="r-plan-outright" class="hidden">' +
             '<div class="field"><label for="r-outright-amount">Full sale amount</label>' +
-              '<div class="input-money"><input class="input" id="r-outright-amount" name="outright_amount" type="number" min="1" step="1"></div></div>' +
-            '<p class="field-hint">Due immediately. Allocation letter generates automatically the moment this is paid in full.</p>' +
+              '<div class="input-money"><input class="input" id="r-outright-amount" name="outright_amount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money></div>' +
+              '<p class="field-hint" id="r-outright-list"></p></div>' +
+            // Below the list price: who may, and why. Drawn only while the amount is below list.
+            '<div id="r-discount" class="hidden">' +
+              '<div class="notice warn compact" id="r-discount-refused" hidden></div>' +
+              '<div id="r-discount-fields">' +
+                '<div class="field"><label for="r-discount-reason">Why is this below the list price?</label>' +
+                  '<select class="select" id="r-discount-reason" name="discount_reason">' +
+                    '<option value="">Choose a reason…</option>' +
+                    (outrightDefaults.discount_reasons || []).map(function (r) {
+                      return '<option value="' + esc(r.code) + '">' + esc(r.label) + '</option>';
+                    }).join('') +
+                  '</select></div>' +
+                '<div class="field hidden" id="r-discount-text-field"><label for="r-discount-text">Explain (at least ' + esc(outrightDefaults.min_reason_text_length || 10) + ' characters)</label>' +
+                  '<textarea class="textarea" id="r-discount-text" name="discount_reason_text" rows="2" maxlength="500"></textarea></div>' +
+                '<p class="field-hint">The list price, the agreed price, the discount and who approved it are recorded on this sale and cannot be edited afterwards.</p>' +
+              '</div>' +
+            '</div>' +
+            '<div class="field"><label for="r-pay-by">Pay by</label>' +
+              '<input class="input" id="r-pay-by" name="pay_by" type="date" min="' + esc(outrightDefaults.today || R.todayISO()) + '" value="' + esc(outrightDefaults.pay_by_date || '') + '">' +
+              '<p class="field-hint">The date the buyer is expected to pay by (' + esc(outrightDefaults.pay_by_days || 14) + ' days is this workspace\'s default — change it under Settings). ' +
+                'If it passes unpaid, your team gets a task; the buyer is not messaged and the unit is not released. ' +
+                'Allocation letter generates automatically the moment this is paid in full.</p></div>' +
           '</div>'
         ),
       submitLabel: 'Create reservation',
@@ -5311,32 +5702,47 @@
         else if (v.inquiry_id && v.inquiry_id !== 'auto') payload.inquiry_id = v.inquiry_id;
 
         if (v.property_type === 'rental') {
-          if (!v.monthly_rent || !v.duration_months || !v.tenancy_start_date) {
+          var rentAmount = window.AmountRule.parse(v.monthly_rent, { blank: 'A rental needs a monthly rent amount, a duration and a tenancy start date.' });
+          if (!v.duration_months || !v.tenancy_start_date) {
             throw new Error('A rental needs a monthly rent amount, a duration and a tenancy start date.');
           }
           var months = Number(v.duration_months);
           payload.tenancy_start_date = v.tenancy_start_date;
           payload.tenancy_end_date = addMonthsClamped(v.tenancy_start_date, months);
           payload.plan = {
-            total_amount: Number(v.monthly_rent) * months,
+            // rent × months in whole kobo, so the total is exact (1234.56 × 3 is not 3703.6800000000003)
+            total_amount: Math.round(rentAmount * 100) * months / 100,
             number_of_installments: months,
             frequency: 'monthly',
             start_date: v.tenancy_start_date,
           };
         } else if (v.property_type === 'outright') {
-          if (!v.outright_amount) {
-            throw new Error('An outright sale needs a full sale amount.');
-          }
+          var outrightValue = window.AmountRule.parse(v.outright_amount, { blank: 'An outright sale needs a full sale amount.' });
           // number_of_installments/frequency/start_date are set server-side
           // (routes/reservations.js) for an outright sale regardless of what
           // travels here — total_amount is the one real input.
-          payload.plan = { total_amount: Number(v.outright_amount) };
+          payload.plan = { total_amount: outrightValue };
+          if (v.pay_by) payload.pay_by = v.pay_by;
+          var listPrice = unitPriceOf(v.unit_id);
+          if (listPrice !== null && outrightValue < listPrice) {
+            if (!outrightDefaults.can_discount) {
+              throw new Error('Only the owner or a sales director can sell below the list price (' + naira(listPrice) + ').');
+            }
+            if (!v.discount_reason) throw new Error('Choose why this sale is below the list price.');
+            var chosenReason = (outrightDefaults.discount_reasons || []).filter(function (r) { return r.code === v.discount_reason; })[0];
+            if (chosenReason && chosenReason.requires_text && String(v.discount_reason_text || '').trim().length < (outrightDefaults.min_reason_text_length || 10)) {
+              throw new Error('Explain the discount in at least ' + (outrightDefaults.min_reason_text_length || 10) + ' characters.');
+            }
+            payload.discount_reason = v.discount_reason;
+            if (v.discount_reason_text) payload.discount_reason_text = v.discount_reason_text;
+          }
         } else if (v.has_plan) {
-          if (!v.total_amount || !v.number_of_installments || !v.start_date) {
+          var planTotal = window.AmountRule.parse(v.total_amount, { blank: 'A plan needs a total, a count and a start date.' });
+          if (!v.number_of_installments || !v.start_date) {
             throw new Error('A plan needs a total, a count and a start date.');
           }
           payload.plan = {
-            total_amount: v.total_amount,
+            total_amount: planTotal,
             number_of_installments: v.number_of_installments,
             frequency: v.frequency,
             start_date: v.start_date,
@@ -5381,17 +5787,47 @@
     var unitSelect = R.el('r-unit');
     var total = R.el('r-total');
 
+    var unitPriceOf = function (unitId) {
+      var chosen = unitList.find(function (u) { return u.id === unitId; });
+      return chosen && chosen.price !== null && chosen.price !== undefined && chosen.price !== '' ? Number(chosen.price) : null;
+    };
+
+    // Outright: the amount starts at the unit's list price; once it is lower the discount reason
+    // appears (or, for someone who may not discount, the refusal — said before they submit).
+    var outrightAmount = R.el('r-outright-amount');
+    var syncOutright = function (resetAmount) {
+      var list = unitPriceOf(unitSelect.value);
+      if (resetAmount && list !== null) outrightAmount.value = list;
+      R.el('r-outright-list').textContent = list !== null ? 'List price ' + naira(list) + '.' : '';
+      var typedOutright = moneyOrNull(outrightAmount.value);
+      var below = list !== null && typedOutright !== null && typedOutright < list;
+      R.el('r-discount').classList.toggle('hidden', !below);
+      var refused = R.el('r-discount-refused');
+      refused.hidden = !(below && !outrightDefaults.can_discount);
+      refused.textContent = below && !outrightDefaults.can_discount
+        ? 'Only the owner or a sales director can sell below the list price. Set the amount to ' + naira(list) + ' or ask one of them to create this sale.'
+        : '';
+      R.el('r-discount-fields').classList.toggle('hidden', !(below && outrightDefaults.can_discount));
+    };
+    var syncDiscountText = function () {
+      var code = R.el('r-discount-reason').value;
+      var reason = (outrightDefaults.discount_reasons || []).filter(function (r) { return r.code === code; })[0];
+      R.el('r-discount-text-field').classList.toggle('hidden', !(reason && reason.requires_text));
+    };
+
     var setPrice = function () {
       var chosen = unitList.find(function (u) { return u.id === unitSelect.value; });
       if (chosen && !total.value) total.value = chosen.price;
+      syncOutright(true);
       updatePreview();
     };
 
     var updatePreview = function () {
       var v = R.values(form);
       var count = Number(v.number_of_installments);
-      R.el('r-preview').textContent = (v.total_amount && count > 0)
-        ? count + ' × approximately ' + naira(v.total_amount / count) + ', ' + v.frequency +
+      var totalNow = moneyOrNull(v.total_amount);
+      R.el('r-preview').textContent = (totalNow && count > 0)
+        ? count + ' × approximately ' + naira(totalNow / count) + ', ' + v.frequency +
           ', starting ' + fmtDate(v.start_date)
         : '';
     };
@@ -5399,14 +5835,17 @@
     var updateRentalPreview = function () {
       var v = R.values(form);
       var months = Number(v.duration_months);
-      if (v.monthly_rent && months > 0 && v.tenancy_start_date) {
+      var rentTyped = moneyOrNull(v.monthly_rent);
+      if (rentTyped && months > 0 && v.tenancy_start_date) {
         var endDate = addMonthsClamped(v.tenancy_start_date, months);
-        R.el('r-rental-preview').textContent = months + ' × ' + naira(v.monthly_rent) +
+        R.el('r-rental-preview').textContent = months + ' × ' + naira(rentTyped) +
           ' per month, from ' + fmtDate(v.tenancy_start_date) + ' — tenancy ends ' + fmtDate(endDate);
       } else {
         R.el('r-rental-preview').textContent = '';
       }
     };
+
+    wireBuyerPickerSearch(customers, initialBuyerHint);
 
     // Fill the "Linked inquiry" choices from the picked buyer's open inquiries. A failure
     // (no migration yet, no access) just leaves the two fixed choices.
@@ -5456,7 +5895,10 @@
       R.el('r-has-plan-row').classList.toggle('hidden', rental || outright);
       R.el('r-plan').classList.toggle('hidden', rental || outright || !R.el('r-has-plan').checked);
       if (rental) updateRentalPreview();
+      if (outright) syncOutright(!outrightAmount.value);
     });
+    outrightAmount.addEventListener('input', function () { syncOutright(false); });
+    R.el('r-discount-reason').addEventListener('change', syncDiscountText);
 
     // SECTION 7 — needs a real unit AND a real buyer picked first (the
     // recommendation is built from this unit's price and this buyer's own
@@ -5489,7 +5931,13 @@
                 '<b>' + rec.recommended_installments + ' ' + esc(rec.recommended_frequency) + ' installments, ' +
                   rec.recommended_deposit_percent + '% deposit</b>' +
                 '<div class="page-sub mt-1">' + esc(rec.reasoning) + '</div>' +
-                (rec.generated_by === 'fallback' ? '<div class="page-sub mt-1">Rule-based suggestion — AI is not configured for this workspace.</div>' : '') +
+                (rec.generated_by === 'fallback'
+                  ? '<div class="page-sub mt-1">' + (rec.fallback_reason === 'daily_cap'
+                      ? 'Rule-based suggestion: this workspace has used today\'s AI allowance.'
+                      : rec.fallback_reason === 'not_configured'
+                        ? 'Rule-based suggestion — AI is not configured for this workspace.'
+                        : 'Rule-based suggestion: the AI did not answer this time.') + '</div>'
+                  : '') +
               '</div>' +
               '<button class="icon-btn" type="button" id="r-ai-dismiss" aria-label="Dismiss">×</button>' +
             '</div>' +
@@ -5537,7 +5985,19 @@
     ];
   }
 
+  // Audit C1-M8 — once money is recorded on a reservation, cancelling or
+  // completing it (or re-opening it) is the owner's or a sales director's, with
+  // an outcome (cancelling only) and a reason. The dialog asks the server first
+  // (GET /reservations/:id/closure-check) so a Sales Executive is told before
+  // pressing anything; the server re-checks under the reservation lock either way.
+  function isClosingMove(from, to) { return to !== from && (to === 'cancelled' || to === 'completed'); }
+  function isReopeningMove(from, to) {
+    return to !== from && (from === 'cancelled' || from === 'completed') && (to === 'reserved' || to === 'confirmed');
+  }
+
   function reservationStatusModal(id, current, buyerName, isRental) {
+    var check = null;       // the pre-check's answer, once it arrives
+    var checkFailed = false;
     var panel = R.modal({
       title: 'Change reservation status',
       body:
@@ -5550,6 +6010,16 @@
             }).join('') +
           '</select></div>' +
         '<div id="rs-warn"></div>' +
+        '<div id="rs-money"></div>' +
+        '<div id="rs-close-fields" hidden>' +
+          '<div class="field" id="rs-outcome-field"><label for="rs-outcome">What happened to the money?</label>' +
+            '<select class="select" id="rs-outcome" name="outcome"><option value="">Choose…</option></select>' +
+            '<div class="page-sub mt-1" id="rs-outcome-hint"></div></div>' +
+          '<div class="field"><label for="rs-reason">Reason</label>' +
+            '<textarea class="textarea" id="rs-reason" name="reason" rows="3" maxlength="1000" ' +
+              'placeholder="Why this reservation is being closed, in a sentence or two"></textarea></div>' +
+          '<p class="page-sub">Archta records this; it does not move or refund any money.</p>' +
+        '</div>' +
         '<dl class="status-legend mt-2">' +
           reservationStatusMeanings(isRental).map(function (pair) {
             return '<dt>' + esc(pair[0]) + '</dt><dd>' + esc(pair[1]) + '</dd>';
@@ -5557,7 +6027,19 @@
         '</dl>',
       submitLabel: 'Update',
       onSubmit: async function (form, close) {
-        var next = R.values(form).status;
+        var v = R.values(form);
+        var next = v.status;
+        var needsDetails = check && check.has_money && check.may_close_with_money && isClosingMove(current, next);
+        var extra = {};
+        if (needsDetails) {
+          var reason = (v.reason || '').trim();
+          if (next === 'cancelled' && !v.outcome) throw new Error('Choose what happened to the money: refunded, forfeited or transferred.');
+          if (reason.length < (check.reason_min || 10)) {
+            throw new Error('Give a reason of at least ' + (check.reason_min || 10) + ' characters.');
+          }
+          extra.reason = reason;
+          if (next === 'cancelled') extra.outcome = v.outcome;
+        }
 
         // Cancelling is the one transition that cannot be undone by picking a
         // different option afterwards: it frees the unit, so somebody else can
@@ -5567,10 +6049,10 @@
         // "are you sure" nobody reads.
         if (next === 'cancelled' && current !== 'cancelled') {
           close();
-          return confirmCancellation(id, buyerName);
+          return confirmCancellation(id, buyerName, extra);
         }
 
-        await api.patch('/reservations/' + id + '/status', { status: next });
+        await api.patch('/reservations/' + id + '/status', Object.assign({ status: next }, extra));
         close();
         toast('Reservation updated.', 'ok');
 
@@ -5596,6 +6078,12 @@
     // button is pressed.
     var select = R.qs('#rs-status', panel.form);
     var warn = R.qs('#rs-warn', panel.form);
+    var moneyBox = R.qs('#rs-money', panel.form);
+    var closeFields = R.qs('#rs-close-fields', panel.form);
+    var outcomeField = R.qs('#rs-outcome-field', panel.form);
+    var outcomeSelect = R.qs('#rs-outcome', panel.form);
+    var outcomeHint = R.qs('#rs-outcome-hint', panel.form);
+    var submit = R.qs('[type="submit"]', panel.root);
     var describe = function () {
       var next = select.value;
       warn.innerHTML =
@@ -5607,14 +6095,49 @@
                 ? '<div class="notice info mt-1">The tenancy ends and the unit returns to <b>available</b> to let again.</div>'
                 : '<div class="notice info mt-1">The unit is marked <b>sold</b> and taken off the market permanently.</div>')
             : '';
+
+      var closing = isClosingMove(current, next);
+      var reopening = isReopeningMove(current, next);
+      var guarded = (closing || reopening) && check && check.has_money;
+      var figures = check && check.money_recorded != null
+        ? ' (' + naira(check.money_recorded) + ' paid' + (check.escrow_held > 0 ? ', ' + naira(check.escrow_held) + ' held in escrow' : '') + ')'
+        : '';
+      var blocked = guarded && !check.may_close_with_money;
+      moneyBox.innerHTML = blocked
+        ? '<div class="notice warn mt-1">Money has been recorded on this reservation' + esc(figures) + '. ' +
+          'Only an owner or a sales director can ' + (reopening ? 're-open' : next === 'completed' ? 'complete' : 'cancel') + ' it.</div>'
+        : guarded
+          ? '<div class="notice info mt-1">Money has been recorded on this reservation' + esc(figures) + '. ' +
+            (reopening ? 'Re-opening it is recorded against your name.' : 'Say what happened to it and why.') + '</div>'
+          : (closing || reopening) && checkFailed
+            ? '<div class="notice mt-1">Could not check whether money is recorded on this reservation; the server will.</div>'
+            : '';
+      closeFields.hidden = !(guarded && closing && check.may_close_with_money);
+      outcomeField.hidden = next !== 'cancelled';
+      if (submit) submit.disabled = Boolean(blocked);
     };
     select.addEventListener('change', describe);
+    outcomeSelect.addEventListener('change', function () {
+      var chosen = (check && check.outcomes || []).filter(function (o) { return o.code === outcomeSelect.value; })[0];
+      outcomeHint.textContent = chosen ? chosen.hint : '';
+    });
     describe();
+
+    api('/reservations/' + id + '/closure-check').then(function (answer) {
+      check = answer && answer.available ? answer : null;
+      if (check) {
+        outcomeSelect.innerHTML = '<option value="">Choose…</option>' + (check.outcomes || []).map(function (o) {
+          return '<option value="' + esc(o.code) + '">' + esc(o.label) + '</option>';
+        }).join('');
+      }
+      describe();
+    }).catch(function () { checkFailed = true; describe(); });
   }
 
   // Typing the word is the point. A confirm dialog with a button is dismissed
-  // reflexively; a word has to be read first.
-  function confirmCancellation(id, buyerName) {
+  // reflexively; a word has to be read first. extra carries the outcome and
+  // reason when money is recorded (C1-M8).
+  function confirmCancellation(id, buyerName, extra) {
     var panel = R.modal({
       title: 'Cancel this reservation?',
       body:
@@ -5629,7 +6152,7 @@
         if (R.values(form).word.toUpperCase() !== 'CANCEL') {
           throw new Error('Type CANCEL exactly to confirm, or close this box to leave it alone.');
         }
-        await api.patch('/reservations/' + id + '/status', { status: 'cancelled' });
+        await api.patch('/reservations/' + id + '/status', Object.assign({ status: 'cancelled' }, extra || {}));
         close();
         toast('Reservation cancelled. The unit is available again.', 'ok');
         R.reload();
@@ -5721,7 +6244,13 @@
                 // "Payments → History"): below 640px each payment restacks into a
                 // small card so Receipt and Void are on screen, not scrolled off.
                 return '<tr class="pay-history-row' + (row.voided_at ? ' is-voided' : '') + '">' +
-                  '<td class="muted pay-date">' + esc(fmtDate(row.paid_at)) + '</td>' +
+                  // paid_at is the date received; when it was typed in on a later
+                  // day (C1-M9, migrations/126), say when, and why if over 30 days.
+                  '<td class="muted pay-date">' + esc(fmtDate(row.paid_at)) +
+                    (row.received_on && row.created_at && fmtDate(row.created_at) !== fmtDate(row.paid_at)
+                      ? '<div class="cell-meta">recorded ' + esc(fmtDate(row.created_at)) +
+                          (row.received_reason ? ' — ' + esc(row.received_reason) : '') + '</div>'
+                      : '') + '</td>' +
                   '<td class="cell-primary pay-buyer">' + esc(buyerName || '—') + '</td>' +
                   '<td class="muted hide-mobile">' + esc(unit.unit_number || '—') +
                     '<div class="cell-meta">' + esc((unit.re_projects && unit.re_projects.name) || '') + '</div></td>' +
@@ -5733,7 +6262,9 @@
                     (row.review_reason && !row.voided_at
                       ? '<div class="cell-meta review-cell">' +
                           reviewFlagHtml([{ id: row.id, reason: row.review_reason, reviewed_at: row.reviewed_at }]) + '</div>'
-                      : '') + '</td>' +
+                      : '') +
+                    // Absent until migration 127 is applied.
+                    providerStatusHtml(row.provider_status) + '</td>' +
                   '<td class="right nowrap pay-actions">' + (row.voided_at
                     ? '<span class="muted">Voided</span>'
                     : '<button class="btn-quiet" data-receipt="' + esc(row.id) + '">Receipt</button> ' +
@@ -5793,12 +6324,14 @@
       // whichever slice the active tab cares about, so grouping and tab
       // filtering both happen client-side against this one fetch.
       var scheduleResults = await Promise.all([
-        api('/payments/schedule?limit=1000' + (projectFilter ? '&project_id=' + encodeURIComponent(projectFilter) : '')),
+        api('/payments/schedule?limit=all' + (projectFilter ? '&project_id=' + encodeURIComponent(projectFilter) : '')),
         api('/projects'),
+        api('/payments/summary' + (projectFilter ? '?project_id=' + encodeURIComponent(projectFilter) : '')),
       ]);
       var schedule = scheduleResults[0];
       var scheduleProjects = scheduleResults[1];
-      var buyers = groupScheduleByBuyer(schedule);
+      var summary = scheduleResults[2];
+      var buyers = groupScheduleByBuyer(schedule, summary.by_reservation);
       var filtered = filterBuyersForTab(buyers, tab).sort(function (a, b) {
         // Most urgent first: earliest still-open due date, buyers with
         // nothing open (shouldn't happen once filtered, but guarded anyway)
@@ -5832,6 +6365,11 @@
             stat('Outstanding', naira(totalOutstanding), { tone: tab === 'overdue' ? 'clay' : null }) +
             stat(thirdStatLabel, String(openRowCount)) +
           '</div>' +
+          '<p class="page-sub mb-2">' + esc(projectFilter ? 'One project' : 'All projects') + ', as of ' + esc(fmtDate(summary.figures.as_of)) + '. ' +
+            (summary.figures.outstanding === null ? '' :
+              'Outstanding is what these buyers still owe after all money received' +
+              (summary.figures.unallocated_credit ? ' (' + naira(summary.figures.unallocated_credit) + ' unallocated credit not yet put on an installment)' : '') +
+              '. Cancelled reservations are left out.') + '</p>' +
 
           '<div class="sched-buyer-table">' + card(null, table(
             [{ label: 'Buyer' }, { label: 'Unit' }, { label: 'Paid', hideMobile: true }, { label: 'Remaining', num: true }],
@@ -5878,7 +6416,7 @@
   // restructured reservation's superseded plan server-side, so grouping by
   // plan_id here can never mix two different "number_of_installments"
   // totals for the same buyer together.
-  function groupScheduleByBuyer(schedule) {
+  function groupScheduleByBuyer(schedule, byReservation) {
     var byPlan = {};
     var todayStr = localDateStr(new Date());
     var weekAheadStr = localDateStr(new Date(Date.now() + 6 * 86400000));
@@ -5910,6 +6448,13 @@
       b.remaining = b.rows.reduce(function (sum, r) {
         return sum + (r.status === 'waived' ? 0 : Number(r.amount_outstanding || 0));
       }, 0);
+      // The server's figure, when it was asked for: net of credit not yet on an installment.
+      var book = byReservation && byReservation[b.reservationId];
+      if (book && book.outstanding !== null) {
+        b.remaining = book.outstanding;
+        b.unallocated = book.unallocated_credit;
+        b.credit = book.credit;
+      }
       b.hasOverdue = b.rows.some(function (r) { return r.status === 'overdue'; });
       b.dueThisWeekRows = b.rows.filter(function (r) {
         return r.status === 'pending' && r.due_date >= todayStr && r.due_date <= weekAheadStr;
@@ -5940,6 +6485,8 @@
         '<div class="cell-meta">' + esc(b.project.name || '') + '</div></td>' +
       '<td class="muted hide-mobile">' + b.paidCount + ' of ' + b.numberOfInstallments + ' paid</td>' +
       '<td class="num">' + naira(b.remaining) +
+        (b.credit ? '<div class="page-sub">credit ' + naira(b.credit) + '</div>' : '') +
+        (b.unallocated ? '<div class="page-sub">' + naira(b.unallocated) + ' unallocated credit</div>' : '') +
         '<button class="btn-quiet ml-1" data-open-schedule="' + esc(b.reservationId) + '">View / record</button></td>' +
     '</tr>';
   }
@@ -5956,8 +6503,11 @@
     var panel = R.drawer({ eyebrow: 'Payments', title: 'Loading…' });
 
     async function load() {
-      var schedule = await api('/payments/schedule?limit=1000&reservation_id=' + encodeURIComponent(reservationId));
-      var b = groupScheduleByBuyer(schedule)[0];
+      var fetched = await Promise.all([
+        api('/payments/schedule?limit=all&reservation_id=' + encodeURIComponent(reservationId)),
+        api('/payments/summary'),
+      ]);
+      var b = groupScheduleByBuyer(fetched[0], fetched[1].by_reservation)[0];
       if (!b) { panel.close(); return; }
 
       panel.root.querySelector('.page-title').textContent = b.customer.full_name || 'Buyer';
@@ -6051,6 +6601,18 @@
     });
   }
 
+  // 'YYYY-MM-DD' for today in Lagos (the product's calendar), whatever the
+  // device's own timezone, and calendar arithmetic on such a date.
+  function lagosTodayIso() {
+    try {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    } catch (e) { return new Date().toISOString().slice(0, 10); }
+  }
+  function isoAddDays(iso, days) {
+    var p = String(iso).split('-');
+    return new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2]) + days)).toISOString().slice(0, 10);
+  }
+
   function recordPaymentModal(scheduleId, outstanding, customerName, customerId, onRecorded) {
     // Rounded to kobo before it pre-fills the field. An unrounded float
     // (1083333.2300000002) fails step="0.01", and the browser then blocks
@@ -6064,6 +6626,15 @@
       ? crypto.randomUUID()
       : 'pay-' + Date.now() + '-' + Math.random().toString(36).slice(2);
 
+    // Audit C1-M9 — the date the money arrived, not the day it is typed in.
+    // Today (Lagos) by default; the browser refuses a future date; more than
+    // 30 days back asks a director for a reason and tells anyone else who can
+    // record it. The server checks all of it again. Sent explicitly every time,
+    // so a submission replayed later by the offline queue keeps its own date.
+    var receivedToday = lagosTodayIso();
+    var receivedEarliest = isoAddDays(receivedToday, -30);
+    var mayBackdate = R.can('payments.backdate');
+
     var panel = R.modal({
       title: 'Record a payment',
       body:
@@ -6072,16 +6643,24 @@
         formSection('Amount',
           '<div class="field"><label for="pay-amount">Amount received</label>' +
             // Installments can carry kobo-level remainders when a contract
-            // total does not divide evenly. `step=1` made the browser reject
-            // the displayed default (for example 2,083,333.33) before the
-            // submit handler could run, which looked like a silent payment
-            // failure to the operator.
-            '<div class="input-money"><input class="input" id="pay-amount" name="amount" type="number" min="0.01" step="0.01" required value="' + esc(prefill) + '"></div>' +
+            // total does not divide evenly (for example 2,083,333.33).
+            // A TEXT field, not type="number" (cleanup item 1): a number input accepts "e", so
+            // "5e26" was a valid entry and Number("5e26") a finite amount. amount.js blocks
+            // e, +, -, spaces and commas as they are typed and judges the text as typed on submit.
+            '<div class="input-money"><input class="input" id="pay-amount" name="amount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money required value="' + esc(prefill) + '"></div>' +
             '<p class="field-hint">Part payments are fine. The installment settles once it is fully covered.</p>' +
             '<div id="pay-warn"></div></div>'
         ) +
 
         formSection('Transaction Details',
+          '<div class="field"><label for="pay-received">Date received</label>' +
+            '<input class="input" id="pay-received" name="received_on" type="date" required value="' + esc(receivedToday) + '" max="' + esc(receivedToday) + '"' +
+              (mayBackdate ? '' : ' min="' + esc(receivedEarliest) + '"') + '>' +
+            '<p class="field-hint">The day the money reached the account. Up to 30 days back' +
+              (mayBackdate ? '; earlier needs a reason.' : '; earlier needs an owner or a sales director.') + '</p>' +
+            '<div id="pay-received-note"></div></div>' +
+          '<div class="field" id="pay-received-reason-field" hidden><label for="pay-received-reason">Why this date is more than 30 days ago</label>' +
+            '<textarea class="textarea" id="pay-received-reason" name="received_reason" rows="2" maxlength="500" placeholder="e.g. found on the March bank statement during reconciliation"></textarea></div>' +
           '<div class="field"><label for="pay-method">Method</label>' +
             '<select class="select" id="pay-method" name="method">' +
               '<option value="bank_transfer">Bank transfer</option>' +
@@ -6097,18 +6676,26 @@
       submitLabel: 'Record payment',
       onSubmit: async function (form, close) {
         var v = R.values(form);
-        var amountValue = Number(v.amount);
-        if (!v.amount || !isFinite(amountValue) || amountValue <= 0) {
-          throw new Error('Enter the amount received.');
+        // The text exactly as typed, judged by the one amount rule (amount.js — the server judges
+        // again with the same code). A number rounded out of "5e26" is never sent.
+        var amountValue = window.AmountRule.parse(v.amount, { blank: 'Enter the amount received.' });
+        var receivedOn = v.received_on || receivedToday;
+        if (receivedOn > receivedToday) throw new Error('The date received can\'t be in the future.');
+        var receivedReason = (v.received_reason || '').trim();
+        if (receivedOn < receivedEarliest) {
+          if (!mayBackdate) throw new Error('A payment received before ' + fmtDate(receivedEarliest) + ' can only be recorded by an owner or a sales director.');
+          if (receivedReason.length < 10) throw new Error('Say why this payment is being recorded more than 30 days after it arrived (at least 10 characters).');
         }
 
         var result;
         try {
           result = await api.post('/payments/' + scheduleId + '/record', {
-            amount: Math.round(amountValue * 100) / 100,
+            amount: amountValue,
             method: v.method,
             reference: v.reference || null,
             payer_name: v.payer_name || null,
+            received_on: receivedOn,
+            received_reason: receivedOn < receivedEarliest ? receivedReason : null,
           }, { 'X-Idempotency-Key': idempotencyKey });
         } catch (err) {
           // A toast as well as the in-form notice R.modal adds: the notice
@@ -6125,8 +6712,10 @@
         var effects = result.effects || {};
         var notes = [];
         if (effects.receipt === 'generated') notes.push('receipt generated');
+        else if (String(effects.receipt).indexOf('pending') === 0) notes.push('receipt still being generated');
         if (effects.buyer_email === 'sent') notes.push('buyer emailed');
         else if (effects.buyer_email === 'skipped') notes.push('no email sent');
+        else if (effects.buyer_email === 'failed') notes.push('the buyer email was not delivered');
         if (String(effects.commission).indexOf('accrued') === 0) notes.push(effects.commission);
 
         toast('Payment recorded' + (notes.length ? ' — ' + notes.join(', ') : '') + '.', 'ok');
@@ -6138,6 +6727,9 @@
         if (result.possible_duplicate) {
           toast('A payment of the same amount was already recorded on this installment in the last 24 hours. Check this isn\'t a duplicate entry.', 'err');
         }
+        // Audit C1-L6: the payment IS recorded; only the installment's status lagged.
+        // Never record it again for this — that would be a second payment.
+        if (result.schedule_update_failed) toast(SCHEDULE_LAG_MESSAGE, 'err');
 
         // An overpayment gets its own message, not a clause in a list. It is
         // the thing the buyer will phone about — and immediately after it, a
@@ -6168,8 +6760,24 @@
     var amount = R.qs('#pay-amount', panel.form);
     var warn = R.qs('#pay-warn', panel.form);
 
+    var receivedInput = R.qs('#pay-received', panel.form);
+    var receivedNote = R.qs('#pay-received-note', panel.form);
+    var reasonField = R.qs('#pay-received-reason-field', panel.form);
+    var describeReceived = function () {
+      var value = receivedInput.value;
+      var old = Boolean(value) && value < receivedEarliest;
+      reasonField.hidden = !(old && mayBackdate);
+      receivedNote.innerHTML = !value || value === receivedToday ? ''
+        : value > receivedToday ? '<div class="notice warn mt-1">That date is in the future.</div>'
+          : old && !mayBackdate
+            ? '<div class="notice warn mt-1">More than 30 days ago. Ask an owner or a sales director to record this one.</div>'
+            : '<div class="notice info mt-1">Recorded as received on ' + esc(fmtDate(value)) + '. Today\'s date is kept as when it was recorded.</div>';
+    };
+    receivedInput.addEventListener('input', describeReceived);
+    receivedInput.addEventListener('change', describeReceived);
+
     amount.addEventListener('input', function () {
-      var value = Number(amount.value || 0);
+      var value = moneyOrNull(amount.value) || 0;
       if (due > 0 && value > due) {
         warn.innerHTML = '<div class="notice mt-1">' +
           esc(naira(value - due)) + ' more than the ' + esc(naira(due)) + ' outstanding on this installment. ' +
@@ -6241,7 +6849,8 @@
       (!on && state.automation_disabled_reason
         ? '<div class="notice mb-2" role="status">Switched off: ' + esc(state.automation_disabled_reason) + '</div>' : '') +
       '<p class="field-hint">' + (on
-        ? 'Reminders, agents, receipts and scheduled messages are sent automatically, only to buyers whose consent is recorded.'
+        ? 'Reminders, agents, receipts and scheduled messages are sent automatically, only to buyers whose consent is recorded. ' +
+          'Outside receipts and replies, nothing automatic goes out in your quiet hours (Settings → Notifications).'
         : 'While this is off, Archta sends no WhatsApp message by itself: no agents, reminders, receipts or scheduled messages.') + '</p>' +
       '<div class="field mt-2"><label for="wa-test-to">Test message</label>' +
         '<div class="flex-row gap-10">' +
@@ -6519,9 +7128,10 @@
         onSubmit: async function (form, close) {
           var v = R.values(form);
           if (!v.reason) throw new Error('A reason is required.');
-          await api.post('/payments/' + paymentId + '/void', { reason: v.reason });
+          var voided = await api.post('/payments/' + paymentId + '/void', { reason: v.reason });
           close();
           toast('Payment voided.', 'ok');
+          if (voided && voided.schedule_update_failed) toast(SCHEDULE_LAG_MESSAGE, 'err');
           resolve(true);
         },
       });
@@ -6657,7 +7267,7 @@
             formSection('Funds',
               '<div class="grid cols-2">' +
                 '<div class="field"><label for="esc-amount">Amount held (₦)</label>' +
-                  '<div class="input-money"><input class="input" id="esc-amount" name="amount_held" type="number" min="0.01" step="0.01" required></div></div>' +
+                  '<div class="input-money"><input class="input" id="esc-amount" name="amount_held" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money required></div></div>' +
                 '<div class="field"><label for="esc-date">Date received by custodian</label>' +
                   '<input class="input" id="esc-date" name="received_on" type="date" required max="' + R.todayISO() + '"></div>' +
                 '<div class="field"><label for="esc-ref">Transaction reference</label>' +
@@ -6669,6 +7279,7 @@
           onSubmit: async function (form, close) {
             var v = R.values(form);
             if (!v.reservation_id) throw new Error('Choose the reservation this money is held for.');
+            v.amount_held = window.AmountRule.parse(v.amount_held, { blank: 'Enter the amount held.' }); // as typed (amount.js)
             var created = await api.post('/escrow', v);
             close();
             toast('Escrow holding recorded.', 'ok');
@@ -6690,8 +7301,7 @@
             (holding.outstanding != null ? 'Still held: ' + esc(naira(holding.outstanding)) + '.' : '') + '</p>' +
           '<div class="grid cols-2">' +
             '<div class="field"><label for="rel-amount">Amount (₦)</label>' +
-              '<div class="input-money"><input class="input" id="rel-amount" name="amount" type="number" min="0.01" step="0.01" required' +
-                (holding.outstanding != null ? ' max="' + esc(holding.outstanding) + '"' : '') + '></div></div>' +
+              '<div class="input-money"><input class="input" id="rel-amount" name="amount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money required></div></div>' +
             '<div class="field"><label for="rel-date">Date released</label>' +
               '<input class="input" id="rel-date" name="released_on" type="date" required max="' + R.todayISO() + '"></div>' +
             '<div class="field"><label for="rel-to">Recipient</label>' +
@@ -6704,7 +7314,12 @@
             '<p class="field-hint">A recorded release cannot be edited. A mistake is voided with a reason.</p></div>',
         submitLabel: 'Record release',
         onSubmit: async function (form, close) {
-          await api.post('/escrow/' + holding.id + '/releases', R.values(form));
+          var releaseValues = R.values(form);
+          releaseValues.amount = window.AmountRule.parse(releaseValues.amount, { blank: 'Enter the amount released.' }); // as typed (amount.js)
+          if (holding.outstanding != null && releaseValues.amount > holding.outstanding) {
+            throw new Error('That is more than the ' + naira(holding.outstanding) + ' still held.');
+          }
+          await api.post('/escrow/' + holding.id + '/releases', releaseValues);
           close();
           toast('Release recorded.', 'ok');
           resolve(true);
@@ -6929,7 +7544,8 @@
       var t = data.totals;
       view.innerHTML =
         head('Escrow', 'Money held by a lawyer or other custodian, and what they have released.',
-          (canManage ? '<button class="btn primary" id="btn-new-escrow">Record holding</button>' : '')) +
+          (canManage && R.hasFeature('escrow') ? '<button class="btn primary" id="btn-new-escrow">Record holding</button>' : '')) +
+        (!R.planIncludes('escrow') ? '<div class="notice plan-note warn mb-2">' + R.lockLine('escrow', 'Escrow tracking') + ' What you already recorded stays readable; recording new holdings is paused.</div>' : '') +
         escrowDisclaimer() +
         (t
           ? '<div class="grid cols-3 mb-2">' +
@@ -7045,11 +7661,12 @@
           // Moves the existing credit — it is not a second transfer, so this
           // does not go through /record a second time (that was the bug: a
           // brand-new payment row for money that never arrived twice).
-          await api.post('/payments/' + paymentId + '/reallocate', {
+          var moved = await api.post('/payments/' + paymentId + '/reallocate', {
             to_schedule_id: button.dataset.allocate,
           });
           panel.close();
           toast('Credit allocated.', 'ok');
+          if (moved && moved.schedule_update_failed) toast(SCHEDULE_LAG_MESSAGE, 'err');
           if (onResolved) onResolved(true);
         } catch (err) {
           button.disabled = false;
@@ -7130,8 +7747,12 @@
       R.onClick(view, '[data-generate]', async function (button) {
         var result = await api.post('/documents/' + button.dataset.generate + '/generate');
         await R.openRemoteFile(result.download_url);
-        toast(result.signing_url ? 'Signing link sent to the buyer.' : 'Document generated.', 'ok');
+        if (result.signing_url) signingLinkModal(result); else toast('Document generated.', 'ok');
         R.reload();
+      });
+
+      R.onClick(view, '[data-sign-link]', async function (button) {
+        signingLinkModal(await api.post('/documents/' + button.dataset.signLink + '/signing-link', {}));
       });
 
       R.onClick(view, '[data-download]', async function (button) {
@@ -7250,12 +7871,7 @@
             try {
               var result = await api.post('/documents/' + created.id + '/generate');
               await R.openRemoteFile(result.download_url);
-              toast(
-                result.signing_url
-                  ? 'Document ready — a signing link has been sent to the buyer.'
-                  : 'Document ready.',
-                'ok'
-              );
+              if (result.signing_url) signingLinkModal(result); else toast('Document ready.', 'ok');
             } catch (err) {
               // Puppeteer is absent on some runtimes. The document row still
               // exists, so say what happened rather than pretending it worked.
@@ -7268,7 +7884,7 @@
         R.qs('#doc-type', panel.root).addEventListener('change', function (e) {
           var signable = e.target.value !== 'allocation_letter';
           R.el('doc-type-hint').textContent = signable
-            ? 'The buyer will automatically be sent a link by email/WhatsApp to review and sign this document.'
+            ? 'Archta will try to send the buyer a signing link by email and WhatsApp, then show you whether it reached them and let you copy the link to send yourself.'
             : 'The letter uses the letterhead from Settings. Set your company name and logo there first if you have not.';
         });
 
@@ -7375,10 +7991,14 @@
           card(null, R.emptyState(
             'You do not own a group yet',
             'A group rolls up collections, buyers, overdue and GDV across several branch workspaces you own — Mshel Abuja, Mshel Lagos, Mshel Kano under one Mshel Homes Group, for example.',
-            '<button class="btn primary" id="btn-create-group">Create a group</button>'
+            R.hasFeature('groupDashboards')
+              ? '<button class="btn primary" id="btn-create-group">Create a group</button>'
+              : '<span class="plan-lock-line">' + R.lockLine('groupDashboards', 'Group and multi-company dashboards') + '</span>'
           ));
 
-        R.qs('#btn-create-group', view).addEventListener('click', function () {
+        var createGroupButton = R.qs('#btn-create-group', view);
+        if (!createGroupButton) return;
+        createGroupButton.addEventListener('click', function () {
           R.modal({
             title: 'Create a group',
             body: '<div class="field"><label for="grp-name">Group name</label>' +
@@ -7458,9 +8078,12 @@
             grants,
             function (g) {
               return '<tr>' +
-                '<td class="cell-primary">' + esc(g.user_name || g.user_email || g.user_id) + '</td>' +
-                '<td>' + esc(g.branch_name || '') + '</td>' +
-                '<td class="right"><button class="btn-quiet" data-revoke-access="' + esc(g.team_id) + '" data-user="' + esc(g.user_id) + '" data-person="' + esc(g.user_name || g.user_email || '') + '">Revoke</button></td>' +
+                '<td class="cell-primary wrap-any">' + esc(g.user_name || g.user_email || g.user_id) + '</td>' +
+                '<td>' + esc(g.branch_name || '') +
+                  (g.status === 'invited' ? '<div class="page-sub">' + (g.invitation_expired ? 'Link expired — send a new one' : 'Waiting for them to open the link') + '</div>' : '') + '</td>' +
+                '<td class="right">' + (g.status === 'invited'
+                  ? '<button class="btn-quiet" data-withdraw-access="' + esc(g.id) + '" data-person="' + esc(g.user_email || '') + '">Withdraw</button>'
+                  : '<button class="btn-quiet" data-revoke-access="' + esc(g.team_id) + '" data-user="' + esc(g.user_id) + '" data-person="' + esc(g.user_name || g.user_email || '') + '">Revoke</button>') + '</td>' +
               '</tr>';
             },
             { emptyTitle: 'Nobody has been granted branch access', emptyHint: 'Everyone else sees only the branch they already belong to.' }
@@ -7508,14 +8131,14 @@
                 }).join('') +
               '</select></div>' +
             '<p class="field-hint">They join this branch only — never the group dashboard or any other branch. ' +
-              'Someone without an account yet gets a seven-day link and joins when they sign up with this address. ' +
+              'They join by opening a seven-day invitation link, which we email and also show you to send yourself. ' +
               'A Branch Manager starts with buyers, reservations and collections switched on; change that under Managers.</p>',
           submitLabel: 'Send invite',
           onSubmit: async function (form, close) {
             var values = R.values(form);
             var result = await api.post('/group/branches/' + teamId + '/invite', { email: values.email, role: values.role });
             close();
-            toast(result.joined_immediately ? 'Added — they already had an account.' : 'Invitation sent.', 'ok');
+            showInviteLink(values.email, result);
           },
         });
       });
@@ -7574,16 +8197,29 @@
             '</select></div>' +
             '<div class="field"><label for="grp-access-email">Person’s email</label>' +
             '<input class="input" id="grp-access-email" name="email" type="email" required placeholder="name@example.com"></div>' +
-            '<p class="field-hint">They must already have an Archta account. This gives them no role and no ability to act inside the branch — only its numbers on this dashboard.</p>',
-          submitLabel: 'Grant',
+            '<p class="field-hint">They get access only by opening an invitation link, which we email and also show you to send yourself. ' +
+              'It works once and expires in 7 days. It gives them no role and no ability to act inside the branch — only its numbers on this dashboard.</p>',
+          submitLabel: 'Send link',
           onSubmit: async function (form, close) {
             var values = R.values(form);
-            await api.post('/group/branches/' + values.team_id + '/access', { email: values.email });
+            var result = await api.post('/group/branches/' + values.team_id + '/access', { email: values.email });
             close();
-            toast('Access granted.', 'ok');
             R.reload();
+            showInviteLink(values.email, result);
           },
         });
+      });
+
+      R.onClick(view, '[data-withdraw-access]', async function (button) {
+        var ok = await R.confirm({
+          title: 'Withdraw the invitation?',
+          message: 'The link sent to ' + button.dataset.person + ' will stop working.',
+          confirmLabel: 'Withdraw',
+        });
+        if (!ok) return;
+        await api('/group/access/invitations/' + button.dataset.withdrawAccess, { method: 'DELETE' });
+        toast('Invitation withdrawn.', 'ok');
+        R.reload();
       });
 
       R.onClick(view, '[data-revoke-access]', async function (button) {
@@ -7829,7 +8465,10 @@
                   esc(fmtDate(d.generated_at)) + ')</button>';
               }).join(' ') +
             '</p>'
-          : '<p class="field-hint">No demand letter was generated for this case.</p>') +
+          // The letter is prepared after the case is opened (audit C1-L12), so "none
+          // yet" can mean "still being prepared" as well as "failed".
+          : '<p class="field-hint">No demand letter yet. It may still be being prepared; if it does not appear, generate it here. ' +
+              '<button type="button" class="btn-quiet" data-generate-demand-letter>Generate demand letter</button></p>') +
         '<div class="field"><label for="lc-status">Status</label>' +
           '<select class="select" id="lc-status" name="status">' +
             options(LEGAL_CASE_STATUSES.map(function (s) { return { id: s[0], name: s[1] }; }), 'id', 'name', legalCase.status) +
@@ -7844,7 +8483,7 @@
           '<input class="input" id="lc-lawyer-email" name="lawyer_email" type="email" value="' + esc(legalCase.lawyer_email || '') + '"></div>' +
         '<div class="field-row">' +
           '<div class="field"><label for="lc-settlement-amount">Settlement amount</label>' +
-            '<div class="input-money"><input class="input" id="lc-settlement-amount" name="settlement_amount" type="number" min="0" step="1" value="' + esc(legalCase.settlement_amount || '') + '"></div></div>' +
+            '<div class="input-money"><input class="input" id="lc-settlement-amount" name="settlement_amount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money value="' + esc(legalCase.settlement_amount || '') + '"></div></div>' +
           '<div class="field"><label for="lc-settlement-date">Settlement date</label>' +
             '<input class="input" id="lc-settlement-date" name="settlement_date" type="date" value="' + esc((legalCase.settlement_date || '').slice(0, 10)) + '"></div>' +
         '</div>' +
@@ -7858,7 +8497,8 @@
           lawyer_name: v.lawyer_name || null,
           lawyer_phone: v.lawyer_phone || null,
           lawyer_email: v.lawyer_email || null,
-          settlement_amount: v.settlement_amount,
+          // blank clears it; zero is a real settlement; anything else is judged as typed (amount.js)
+          settlement_amount: window.AmountRule.parse(v.settlement_amount, { required: false, allowZero: true }),
           settlement_date: v.settlement_date || null,
           notes: v.notes || null,
         });
@@ -7870,6 +8510,10 @@
     R.onClick(R.el('overlay'), '[data-download-doc]', async function (button) {
       var result = await api('/documents/' + button.dataset.downloadDoc + '/download');
       await R.openRemoteFile(result.download_url);
+    });
+    R.onClick(R.el('overlay'), '[data-generate-demand-letter]', async function (button) {
+      await api.post('/legal-cases/' + caseId + '/demand-letter', {});
+      button.parentNode.textContent = 'The demand letter is being prepared. Reopen this case in a minute or two to download it.';
     });
   }
 
@@ -8045,7 +8689,7 @@
     ['unit_number', 'Unit number'], ['project_name', 'Project name'],
     ['total_contracted', 'Total contracted'], ['total_paid', 'Total paid'],
     ['balance', 'Balance'], ['overdue_amount', 'Overdue amount'],
-    ['payment_stress', 'Payment stress'], ['sales_rep_name', 'Sales rep name'],
+    ['payment_status', 'Outright status'], ['payment_stress', 'Payment stress'], ['sales_rep_name', 'Sales rep name'],
     ['reservation_date', 'Reservation date'], ['last_payment_date', 'Last payment date'],
     ['next_due_date', 'Next due date'], ['escalation_stage', 'Escalation stage'],
     ['referral_code', 'Referral code'],
@@ -8374,6 +9018,22 @@
       ' with enough history (' + f.reliability.coverage_percent + '% of buyers). ' +
       'These are estimates from past behaviour, not guaranteed income.' +
     '</div>';
+  }
+
+  // The book itself, from the same figures as Payments and Reports: what is owed, not a prediction.
+  function revBookCard(f) {
+    var b = f.figures;
+    if (!b || b.contracted === null || b.contracted === undefined) return '';
+    return '<div class="mb-2">' + card('Your book today',
+      '<div class="grid cols-4">' +
+        stat('Contracted', nairaShort(b.contracted)) +
+        stat('Cash received to date', nairaShort(b.cash_received), { tone: 'moss', sub: R.plural(b.payments_count, 'payment') }) +
+        stat('Outstanding', nairaShort(b.outstanding), { sub: b.waived ? nairaShort(b.waived) + ' waived' : '' }) +
+        stat('Overdue', nairaShort(b.overdue), { tone: b.overdue ? 'clay' : null }) +
+      '</div>' +
+      '<p class="page-sub mb-0 mt-1">All time, ' + (revProject ? 'this project' : 'your whole book') + ', as of ' + esc(fmtDate(b.as_of)) + '.' +
+        (b.undated_count ? ' Includes ' + R.plural(b.undated_count, 'undated imported payment') + '.' : '') + '</p>',
+      { flush: false }) + '</div>';
   }
 
   function revTiles(f) {
@@ -8749,6 +9409,7 @@
         controls +
         revBasisNotice(f) +
         revTiles(f) +
+        revBookCard(f) +
         card('Scheduled, expected and collected', '<div class="rev-scenario-row">' + scenarioPills + '</div>' + revChart(f)) +
         '<div class="mt-2">' + card('Month by month', revMonthsTable(f), { flush: true }) + '</div>' +
         '<div class="mt-2">' + card('Where it comes from', revBreakdown(f)) + '</div>' +
@@ -8880,13 +9541,13 @@
       view.innerHTML =
         head('Inquiries', 'People who have shown interest, and how far each has got.',
           (R.can('funnel.configure') ? '<button class="btn" id="btn-funnel-config">Funnel settings</button>' : '') +
-          (canWrite ? '<button class="btn primary" id="btn-log-inquiry">Log inquiry</button>' : '')) +
+          (canWrite && R.hasFeature('inquiries') ? '<button class="btn primary" id="btn-log-inquiry">Log inquiry</button>' : '')) +
         '<div class="filter-row">' +
           ['open', 'lost', 'all'].map(function (s) {
             return '<a class="pill' + (status === s ? ' is-on' : '') + '" href="#/inquiries?status=' + s +
               (projectId ? '&project_id=' + encodeURIComponent(projectId) : '') + '">' + humanCode(s) + '</a>';
           }).join('') +
-          '<select class="select" id="inq-project" aria-label="Project" style="max-width:220px"><option value="">All projects</option>' +
+          '<select class="select inq-project-select" id="inq-project" aria-label="Project"><option value="">All projects</option>' +
             options(projects, 'id', 'name', projectId) + '</select>' +
         '</div>' +
         '<p class="page-sub mb-2">Reservation, ' + esc(inquiryStageLabel('initial_payment')) + ' and ' + esc(inquiryStageLabel('completed')) +
@@ -8957,7 +9618,7 @@
           '<div class="field" id="iq-type-other" hidden><label for="iq-type-text">Which type?</label>' +
             '<input class="input" id="iq-type-text" name="interest_unit_type" maxlength="60" placeholder="Duplex, flat, land…"></div>' +
           '<div class="field"><label for="iq-budget">Budget in ₦ (optional)</label>' +
-            '<input class="input" id="iq-budget" name="budget" type="number" min="1" step="0.01" inputmode="decimal" data-label="Budget"></div>' +
+            '<input class="input" id="iq-budget" name="budget" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money data-label="Budget"></div>' +
           (reps.length
             ? '<div class="field"><label for="iq-rep">Assign to</label>' +
                 '<select class="select" id="iq-rep" name="assigned_rep_id"><option value="">Unassigned</option>' +
@@ -8985,7 +9646,7 @@
           interest_unit_type_key: v.interest_unit_type_key || null,
           // The typed text belongs to "Other"; a listed type carries its own name.
           interest_unit_type: v.interest_unit_type_key === 'other' ? v.interest_unit_type || null : null,
-          budget: v.budget,
+          budget: window.AmountRule.parse(v.budget, { required: false }), // as typed (amount.js)
           assigned_rep_id: v.assigned_rep_id || null,
           inquired_at: v.entered_at || undefined,
           notice_given: true,
@@ -9151,7 +9812,7 @@
             '</select></div>' +
           '<div class="field" id="fc-min-field"' + (minimum.type === 'none' ? ' hidden' : '') + '>' +
             '<label for="fc-min-value" id="fc-min-label">' + (minimum.type === 'percent' ? 'Percent of unit price' : 'Amount in ₦') + '</label>' +
-            '<input class="input" id="fc-min-value" name="min_value" type="number" min="0.01" step="0.01" inputmode="decimal" data-label="Minimum initial payment"' +
+            '<input class="input" id="fc-min-value" name="min_value" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money data-label="Minimum initial payment"' +
               ' value="' + esc(minimum.value == null ? '' : minimum.value) + '"></div>'
         ),
       submitLabel: 'Save',
@@ -9163,10 +9824,17 @@
           if (typed && typed !== s.default_label) labels[s.key] = typed;
           if (s.optional && !v['on__' + s.key]) disabled.push(s.key);
         });
-        if (v.min_type !== 'none' && v.min_value == null) throw new Error('Enter the minimum initial payment, or choose "Any payment".');
+        var minValue = null;
+        if (v.min_type !== 'none') {
+          // an amount in naira, or a percent of the unit price (never more than 100) — as typed (amount.js)
+          minValue = window.AmountRule.parse(v.min_value, {
+            blank: 'Enter the minimum initial payment, or choose "Any payment".',
+            max: v.min_type === 'percent' ? 100 : undefined, maxText: '100',
+          });
+        }
         await api.put('/inquiries/config', {
           labels: labels, disabled: disabled,
-          minimum_initial_payment: { type: v.min_type, value: v.min_type === 'none' ? null : v.min_value },
+          minimum_initial_payment: { type: v.min_type, value: minValue },
         });
         close();
         toast('Saved.', 'ok');
@@ -9265,6 +9933,80 @@
     },
   };
 
+  // How the headline money figures add up (financeFigures). Contracted is always
+  // collected + waived + outstanding; credit and retained money sit outside that line.
+  function moneyBridge(f, projectId, projects) {
+    var project = (projects || []).filter(function (p) { return p.id === projectId; })[0];
+    var line = function (label, amount, note) {
+      return '<div class="flex-row justify-between gap-10 mb-1"><span>' + esc(label) +
+        (note ? ' <span class="page-sub">' + esc(note) + '</span>' : '') + '</span><span class="mono">' + naira(amount) + '</span></div>';
+    };
+    return '<div class="mt-2 mb-2">' + card('How the money adds up',
+      '<p class="page-sub mb-2">' + esc(project ? project.name : 'All projects') + ', all time, as of ' + esc(fmtDate(f.as_of)) +
+        '. Cancelled reservations are not in contracted, outstanding or overdue.</p>' +
+      line('Contracted', f.contracted) +
+      line('Collected against contracts', f.collected) +
+      line('Waived', f.waived) +
+      line('Outstanding', f.outstanding) +
+      (f.contracted === null ? '' :
+        '<p class="page-sub mb-2">Collected + waived + outstanding = ' + naira((Math.round(f.collected * 100) + Math.round(f.waived * 100) + Math.round(f.outstanding * 100)) / 100) + '</p>') +
+      line('of which overdue', f.overdue) +
+      (f.unallocated_credit ? line('Unallocated credit', f.unallocated_credit, 'received, not yet on an installment') : '') +
+      '<div class="card-section">' +
+        '<p class="page-sub mb-1">What makes up cash received</p>' +
+        line('Collected against contracts', f.collected) +
+        line('Credit', f.credit, 'paid beyond what is contracted') +
+        line('Retained from cancelled', f.retained) +
+        (f.unlinked ? line('Not linked to a reservation', f.unlinked) : '') +
+        line('Cash received', f.cash_received) +
+      '</div>' +
+      (f.undated_count ? '<p class="page-sub mb-0">Includes ' + R.plural(f.undated_count, 'undated imported payment') + ' (' + naira(f.undated_amount) + '), left out of monthly figures.</p>' : '') +
+      (f.refunds_without_amount ? '<p class="page-sub mb-0">' + R.plural(f.refunds_without_amount, 'refund') + ' reported without an amount could not be subtracted.</p>' : '') +
+      (f.holds_without_plan ? '<p class="page-sub mb-0">' + R.plural(f.holds_without_plan, 'reservation') + ' without a payment plan is not in contracted.</p>' : ''),
+      { flush: false }) + '</div>';
+  }
+
+  // Under the 12-month chart: what the window leaves out.
+  function collectionsNote(c) {
+    return '<div class="page-sub mt-1">The chart covers the last 12 months, as of ' + esc(fmtDate(c.as_of)) + '. All time: ' +
+      naira(c.all_time.amount) + ' from ' + R.plural(c.all_time.count, 'payment') + '.' +
+      (c.first_payment_date ? ' Earliest dated payment ' + esc(fmtDate(c.first_payment_date)) + '.' : '') +
+      (c.undated.count
+        ? '<div class="mt-1">' + R.plural(c.undated.count, 'undated imported payment') + ' (' + naira(c.undated.amount) + ') not shown in any month.' +
+            (R.can('payments.backdate') ? ' <button type="button" class="btn-quiet" id="btn-undated">Add the dates</button>' : '') + '</div>'
+        : '') +
+      '</div>';
+  }
+
+  // Give imported payments the date they were actually received. One date per save:
+  // tick the payments it applies to. A payment that has a date is never changed.
+  async function undatedPaymentsModal() {
+    var rows = await api('/payments/undated');
+    R.modal({
+      title: 'Undated imported payments',
+      wide: true,
+      submitLabel: rows.length ? 'Save date' : null,
+      body: rows.length
+        ? '<p class="muted mb-2">Choose the date the money was received, then tick the payments received on that date.</p>' +
+          '<label class="field"><span>Date received</span><input class="input" type="date" name="paid_on" max="' + esc(lagosTodayIso()) + '" required></label>' +
+          '<div id="undated-list">' + rows.map(function (p) {
+            return '<label class="check mb-1"><input type="checkbox" value="' + esc(p.id) + '"> <span>' +
+              esc((p.buyer || 'Buyer') + ' · ' + (p.unit_number ? 'unit ' + p.unit_number + ' · ' : '') + (p.project || '') +
+                (p.installment_number ? ' · installment ' + p.installment_number : '')) + ' — <span class="mono">' + naira(p.amount) + '</span></span></label>';
+          }).join('') + '</div>'
+        : '<p class="muted">Every payment has a date.</p>',
+      onSubmit: async function (form, close) {
+        var values = R.values(form);
+        var ids = R.qsa('#undated-list input:checked').map(function (box) { return box.value; });
+        if (!ids.length) throw new Error('Tick at least one payment.');
+        var result = await api.post('/payments/undated/dates', { ids: ids.slice(0, 500), paid_on: values.paid_on });
+        toast(R.plural(result.updated, 'payment') + ' dated.', 'ok');
+        close();
+        R.reload();
+      },
+    });
+  }
+
   R.screens.reports = {
     render: async function (view, params, query) {
       if (query.project) projectFilter = query.project;
@@ -9310,6 +10052,11 @@
       // owner-only tier as reports.forecast beside it — both are a
       // workspace-wide operating pattern, not any one director's own book.
       var canCommEffectiveness = R.can('analytics.outcomes');
+      // Plans: the collections report and the outcome analytics are Growth features, and the
+      // CSV exports too. The server refuses them on a plan without; asking would only fail the
+      // whole screen, so a locked card stands in for each (the role check above still applies).
+      var planCollections = R.planIncludes('collectionsDashboard');
+      var planExports = R.planIncludes('exports');
       // PROMPT 7 — Financial Reconciliation. Owner-only (permissions.js),
       // same tier as reports.investor/reports.forecast beside it.
       var canReconciliation = R.can('reports.reconciliation');
@@ -9317,7 +10064,7 @@
 
       var results = await Promise.all([
         canInvestor ? api('/reports/investor' + scope) : Promise.resolve(null),
-        canCollections ? api('/reports/collections?months=12' + scopeAnd) : Promise.resolve(null),
+        canCollections && planCollections ? api('/reports/collections?months=12' + scopeAnd) : Promise.resolve(null),
         canRental ? api('/reports/rental') : Promise.resolve(null),
         canReferrals ? api('/reports/referrals') : Promise.resolve(null),
         canForecast ? api('/reports/forecast') : Promise.resolve(null),
@@ -9328,10 +10075,10 @@
         canHeatmap ? api('/reports/payment-heatmap' + scope) : Promise.resolve(null),
         canSatisfaction ? api('/reports/satisfaction') : Promise.resolve(null),
         canVat ? api('/reports/vat' + scope) : Promise.resolve(null),
-        canCommEffectiveness ? api('/analytics/communication-effectiveness') : Promise.resolve(null),
+        canCommEffectiveness && planCollections ? api('/analytics/communication-effectiveness') : Promise.resolve(null),
         // SECTION 4 (feature expansion) — recovery playbook. Same
         // analytics.outcomes gate as communication effectiveness beside it.
-        canCommEffectiveness ? api('/analytics/recovery-playbook') : Promise.resolve(null),
+        canCommEffectiveness && planCollections ? api('/analytics/recovery-playbook') : Promise.resolve(null),
         // SECTION 5 (feature expansion) — developer DNA profile. Its own
         // permission (analytics.developerDna) — a different data domain
         // than the outcome-database routes above, same owner-only tier.
@@ -9359,17 +10106,20 @@
       // bar-height denominator and always keeps the +1 divide-by-zero guard
       // — a brand-new workspace with zero collections must not display a
       // literal "Peak month ₦1", but the bars still need a safe divisor.
+      var months = collections ? collections.months : [];
       var peakAmount = collections
-        ? Math.max.apply(null, collections.map(function (m) { return m.amount; }).concat([0]))
+        ? Math.max.apply(null, months.map(function (m) { return m.amount; }).concat([0]))
         : 0;
       var peakScale = Math.max(peakAmount, 1);
-      var hasCollectionsData = Boolean(collections && collections.length && peakAmount > 0);
+      var hasCollectionsData = Boolean(months.length && peakAmount > 0);
       var MONTH_ABBR = { '01': 'Jan', '02': 'Feb', '03': 'Mar', '04': 'Apr', '05': 'May', '06': 'Jun',
         '07': 'Jul', '08': 'Aug', '09': 'Sep', '10': 'Oct', '11': 'Nov', '12': 'Dec' };
 
       view.innerHTML =
         head('Reports', 'The summary you send to investors, without rebuilding it in PowerPoint.',
-          canExport
+          canExport && !planExports
+            ? '<span class="plan-lock-line">' + R.lockLine('exports', 'CSV export') + '</span>'
+            : canExport
             ? '<button class="btn" data-export="customers">Export buyers</button>' +
               '<button class="btn" data-export="schedule">Export schedule</button>' +
               '<button class="btn" data-export="payments">Export payments</button>' +
@@ -9488,13 +10238,15 @@
           ? '<div class="grid cols-4 mb-2">' +
               stat('Gross development value', nairaShort(t.gross_development_value)) +
               stat('Contracted', nairaShort(t.contracted_value), { tone: 'gold' }) +
-              stat('Collected to date', nairaShort(t.collected_total), { tone: 'moss', notes: escrowNotes(t.collected_total_in_escrow, t.in_escrow_unmatched, null, nairaShort) }) +
+              stat('Cash received to date', nairaShort(t.collected_total), { tone: 'moss', notes: escrowNotes(t.collected_total_in_escrow, t.in_escrow_unmatched, null, nairaShort) }) +
               stat('Receivables outstanding', nairaShort(t.receivables_outstanding), {
                 sub: t.receivables_overdue ? nairaShort(t.receivables_overdue) + ' overdue' : 'none overdue',
                 tone: t.receivables_overdue ? 'clay' : null,
               }) +
             '</div>'
           : '') +
+
+        (canInvestor && report.figures ? moneyBridge(report.figures, projectFilter, reportsProjects) : '') +
 
         // SECTION 12 — the other side of the ledger: money going OUT to
         // contractors, on the same investor-only screen as money coming in.
@@ -9509,10 +10261,16 @@
             '</div>'
           : '') +
 
-        (canCollections
+        (canCollections && !planCollections
           ? card('Collections, last 12 months',
-              hasCollectionsData
-                ? '<div class="bars">' + collections.map(function (m) {
+              R.emptyState('Unlocked on ' + (R.planRequired('collectionsDashboard') || 'a higher plan'),
+                'The collections report and its history are part of the ' + (R.planRequired('collectionsDashboard') || 'next') + ' plan and above. Your payments, receipts and overdue list are unaffected.'))
+          : '') +
+
+        (canCollections && planCollections
+          ? card('Collections, last 12 months',
+              (hasCollectionsData
+                ? '<div class="bars">' + months.map(function (m) {
                     var height = Math.max(2, Math.round((m.amount / peakScale) * 100));
                     // The amount is a visible label, not just a title tooltip —
                     // hover does nothing on the touch/mobile devices this app
@@ -9526,12 +10284,16 @@
                       '<div class="bar-label">' + esc(MONTH_ABBR[m.month.slice(5)] || m.month.slice(5)) + '</div></div>';
                   }).join('') + '</div>' +
                   '<div class="page-sub mt-1">Peak month ' + naira(peakAmount) + '</div>'
-                : R.emptyState('No collections recorded yet'))
+                : R.emptyState(collections.all_time.count
+                    ? 'No dated payments in the last 12 months'
+                    : 'No collections recorded yet')) +
+              collectionsNote(collections))
           : '') +
 
         (canInvestor
           ? card('By project', table(
-              [{ label: 'Project' }, { label: 'Units', hideMobile: true }, { label: 'Sold', num: true, hideMobile: true },
+              [{ label: 'Project' }, { label: 'Units', hideMobile: true }, { label: 'Available', num: true, hideMobile: true },
+                { label: 'Reserved', num: true, hideMobile: true }, { label: 'Sold', num: true, hideMobile: true },
                 { label: 'Sell-through', num: true, hideMobile: true },
                 { label: 'Contracted', num: true, hideMobile: true }, { label: 'Collected', num: true },
                 { label: 'Collection rate', num: true, hideMobile: true },
@@ -9539,8 +10301,13 @@
               report.projects,
               function (p) {
                 return '<tr>' +
-                  '<td class="cell-primary">' + esc(p.name) + '<div class="cell-meta">' + esc(p.location || '') + '</div></td>' +
-                  '<td class="muted hide-mobile">' + p.units.total + '</td>' +
+                  '<td class="cell-primary">' + esc(p.name) + '<div class="cell-meta">' + esc(p.location || '') + '</div>' +
+                    // The phone layout hides the unit columns: say it here instead.
+                    '<div class="cell-meta show-mobile">' + p.units.available + ' available · ' + p.units.reserved + ' reserved · ' + p.units.sold + ' sold</div></td>' +
+                  '<td class="muted hide-mobile">' + p.units.total +
+                    (p.units.planned && p.units.planned !== p.units.total ? '<div class="cell-meta">' + p.units.planned + ' planned</div>' : '') + '</td>' +
+                  '<td class="num hide-mobile">' + p.units.available + '</td>' +
+                  '<td class="num hide-mobile">' + p.units.reserved + '</td>' +
                   '<td class="num hide-mobile">' + p.units.sold + '</td>' +
                   '<td class="num muted hide-mobile">' + p.sell_through_rate + '%</td>' +
                   '<td class="num hide-mobile">' + nairaShort(p.contracted_value) + '</td>' +
@@ -9624,7 +10391,11 @@
         // SECTION 12 — custom report builder. No preview fetch: the field
         // list is static (CUSTOM_REPORT_FIELDS on the server), so the whole
         // card is just a checklist and an Export button.
-        (canCustomExport
+        (canCustomExport && !planExports
+          ? card('Custom report builder', R.emptyState('Unlocked on ' + (R.planRequired('exports') || 'a higher plan'),
+              'CSV exports are part of the ' + (R.planRequired('exports') || 'next') + ' plan and above.'))
+          : '') +
+        (canCustomExport && planExports
           ? card('Custom report builder',
               '<p class="page-sub mb-2">Choose the columns you want, then export a CSV with only those.</p>' +
               '<div class="grid cols-3 mb-2" id="custom-report-fields">' +
@@ -9848,6 +10619,8 @@
       // enforces (buildCustomReportColumns) — checked here first so a click
       // with nothing selected gets an immediate answer instead of a 400
       // round trip.
+      R.onClick(view, '#btn-undated', undatedPaymentsModal);
+
       R.onClick(view, '#btn-custom-export', async function () {
         var checked = R.qsa('#custom-report-fields input[type="checkbox"]:checked', view)
           .map(function (input) { return input.value; });
@@ -9870,11 +10643,21 @@
       if (R.state.user && R.state.user.role === 'branch_manager') {
         return teamTab(view, '<div class="filter-row"><a class="pill is-on" href="#/settings?tab=team">Team &amp; reps</a></div>');
       }
+      // Sales Executives, Collections and Documentation have no Settings at all (their nav hides
+      // it). A typed or bookmarked address gets a plain answer, not a failed request.
+      if (!R.can('settings.read')) {
+        view.innerHTML = head('Settings', '') +
+          card(null, R.emptyState('Not available', 'Workspace settings are for the owner and Head of Sales. Your own profile and password are under your name, bottom left of the sidebar.'));
+        return;
+      }
       var tab = query.tab || 'workspace';
 
       var tabs = '<div class="filter-row">' +
         [['workspace', 'Workspace'], ['team', 'Team & reps'], ['attendance', 'Attendance'], ['notifications', 'Notifications'], ['templates', 'Document templates'],
-          ['activity', 'Activity log'], ['bin', 'Bin']].map(function (t) {
+          ['brand', 'Portal brand'], ['activity', 'Activity log'], ['bin', 'Bin']].filter(function (t) {
+          // The brand tab belongs to whoever holds brand.manage (owner, sales director).
+          return t[0] !== 'brand' || R.can('brand.manage');
+        }).map(function (t) {
           return '<a class="pill' + (tab === t[0] ? ' is-on' : '') + '" href="#/settings?tab=' + t[0] + '">' + t[1] + '</a>';
         }).join('') + '</div>';
 
@@ -9883,10 +10666,192 @@
       if (tab === 'attendance') return attendanceTab(view, tabs, query.month);
       if (tab === 'notifications') return notificationsTab(view, tabs);
       if (tab === 'templates') return templatesTab(view, tabs);
+      if (tab === 'brand' && R.can('brand.manage')) return brandTab(view, tabs);
       if (tab === 'bin') return binTab(view, tabs, query.of || 'customers');
       return workspaceTab(view, tabs);
     },
   };
+
+  // The workspace logo picker, shared by the Team tab and the Portal brand tab: one widget, one
+  // set of client-side checks (the server re-checks type, content and size), two endpoints.
+  function wireLogoUpload(view, path) {
+    var logoUpload = R.qs('#logo-upload', view);
+    if (!logoUpload) return;
+    var logoFile = R.qs('#logo-file', view);
+    var openLogoPicker = function () { logoFile.click(); };
+    logoUpload.addEventListener('click', openLogoPicker);
+    logoUpload.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openLogoPicker(); }
+    });
+
+    logoFile.addEventListener('change', async function () {
+      var file = logoFile.files && logoFile.files[0];
+      if (!file) return;
+
+      // Checked here too, not just via the file input's accept/the server's
+      // own validation — an early, specific message beats waiting on a
+      // round trip to be told the same thing.
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+        toast('Use a JPEG, PNG or WebP image.', 'err');
+        logoFile.value = '';
+        return;
+      }
+      if (file.size > 2 * 1024 * 1024) {
+        toast('That image is larger than 2MB.', 'err');
+        logoFile.value = '';
+        return;
+      }
+
+      logoUpload.classList.add('is-working');
+      try {
+        var base64 = await new Promise(function (resolve, reject) {
+          var reader = new FileReader();
+          reader.onload = function () { resolve(String(reader.result).split(',')[1]); };
+          reader.onerror = function () { reject(new Error('could not be read')); };
+          reader.readAsDataURL(file);
+        });
+
+        await api.post(path, { content: base64, content_type: file.type });
+        toast('Logo updated.', 'ok');
+        R.reload();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        logoUpload.classList.remove('is-working');
+        logoFile.value = '';
+      }
+    });
+  }
+
+  // ── Portal brand ─────────────────────────────────────────────────────────
+  // What a buyer sees on the portal and the signing page, in place of Archta's. The rules for
+  // the name and colour are frontend/brand.js — the same file the API validates with — so the
+  // preview below can never accept what the server will refuse. "Powered by Archta" is shown
+  // here read-only: the platform operator alone changes it.
+  async function brandTab(view, tabs) {
+    var BR = window.ArchtaBrand;
+    var brand = await api('/settings/brand');
+
+    var logoBlock =
+      '<div class="flex-row gap-16">' +
+        '<div class="logo-upload" id="logo-upload" tabindex="0" role="button" aria-label="' + (brand.logo_url ? 'Change logo' : 'Add logo') + '">' +
+          (brand.logo_url ? '<img src="' + esc(brand.logo_url) + '" alt="Logo">' : '<div class="logo-upload-empty">Add logo</div>') +
+          '<div class="logo-upload-overlay">' + (brand.logo_url ? 'Change' : 'Add logo') + '</div>' +
+        '</div>' +
+        '<input type="file" id="logo-file" accept="image/jpeg,image/png,image/webp" class="hidden">' +
+        '<div><div class="cell-primary mb-3px">Logo</div>' +
+          '<p class="page-sub mt-0">JPEG, PNG or WebP, up to 2MB. This is your workspace logo, so it also appears on allocation letters and receipts.</p></div>' +
+      '</div>';
+
+    view.innerHTML = head('Settings', 'What your buyers see on their portal and signing pages: your name, your logo, your colour.') + tabs +
+      '<div class="grid cols-2">' +
+        '<div>' +
+          card('Portal brand', '<form id="form-brand" novalidate>' +
+            '<div class="field"><label for="b-name">Display name</label>' +
+              '<input class="input" id="b-name" maxlength="80" autocomplete="off" value="' + esc(brand.display_name || '') + '" placeholder="' + esc(brand.effective_name || 'Adron Homes') + '">' +
+              '<p class="field-hint">Shown in the portal header. Leave blank to use your company name from Workspace settings.</p>' +
+              '<p class="field-error hidden" id="b-name-error" role="alert"></p></div>' +
+            '<div class="field"><label for="b-color">Accent colour</label>' +
+              '<div class="flex-row gap-10">' +
+                '<input type="color" id="b-picker" aria-label="Pick an accent colour" value="' + esc(brand.accent_color || '#1e4f63') + '">' +
+                '<input class="input mono-input" id="b-color" maxlength="7" autocomplete="off" value="' + esc(brand.accent_color || '') + '" placeholder="#1E4F63">' +
+              '</div>' +
+              '<p class="field-hint">Used for buttons and links. Text on it turns black or white automatically. A colour too light to read as a link is refused. Leave blank for the default.</p>' +
+              '<p class="field-error hidden" id="b-color-error" role="alert"></p></div>' +
+            '<button class="btn primary mt-1" type="submit">Save brand</button>' +
+          '</form>') +
+          '<div class="mt-2">' + card('Logo', logoBlock) + '</div>' +
+          '<div class="mt-2">' + card('"Powered by" line',
+            '<p class="fs-13-5 lh-loose">' + (brand.show_powered_by
+              ? 'A small “Powered by Archta” line is shown at the bottom of your buyers’ portal and signing pages.'
+              : 'The “Powered by Archta” line is hidden on your buyers’ pages.') +
+            '</p><p class="page-sub mt-1">This is not a setting you can change here. To change it, contact Archta support.</p>') + '</div>' +
+        '</div>' +
+        '<div>' +
+          card('Preview — what a buyer sees',
+            '<div id="brand-preview" class="brand-preview">' +
+              '<div class="portal-header"><span class="portal-mark" id="bp-mark" hidden></span>' +
+                '<img class="portal-logo" id="bp-logo" alt="" hidden><span class="portal-brand" id="bp-name"></span></div>' +
+              '<div class="stat-label">Balance</div><div class="stat-value gold">₦4,500,000</div>' +
+              // The same classes the buyer pages use: "Pay now" is the tinted button there, and the
+              // solid one is what they see to continue or to sign.
+              '<div class="mt-1"><button type="button" class="btn brass" id="bp-pay">Pay now</button> ' +
+                '<button type="button" class="btn primary" id="bp-btn">Sign document</button> ' +
+                '<button type="button" class="drill ml-1" id="bp-link">View receipt</button></div>' +
+              '<div class="mt-1"><span class="badge low">Next payment 30 Jan by 6pm</span></div>' +
+              '<div class="portal-footer-line mt-2" id="bp-powered"' + (brand.show_powered_by ? '' : ' hidden') + '>Powered by Archta</div>' +
+            '</div>') +
+        '</div>' +
+      '</div>';
+
+    var nameInput = R.el('b-name');
+    var colorInput = R.el('b-color');
+    var picker = R.el('b-picker');
+    var preview = R.el('brand-preview');
+
+    // Redraws the preview from what is typed. The name and logo go in through textContent / an
+    // <img> property, never HTML, same as the portal itself.
+    function update() {
+      var typed = nameInput.value.replace(/\s+/g, ' ').trim();
+      var nameError = '';
+      var shownName = brand.effective_name || 'Your company';
+      if (typed) {
+        var n = BR.validateDisplayName(typed);
+        if (n.ok) shownName = n.value; else nameError = n.error;
+      }
+      R.el('b-name-error').textContent = nameError;
+      R.el('b-name-error').classList.toggle('hidden', !nameError);
+
+      var hex = colorInput.value.trim();
+      var colorError = '';
+      var theme = null;
+      if (hex) {
+        var t = BR.themeFor(hex);
+        if (t.ok) theme = t; else colorError = t.error;
+      }
+      R.el('b-color-error').textContent = colorError;
+      R.el('b-color-error').classList.toggle('hidden', !colorError);
+      BR.setThemeVars(preview.style, theme);
+
+      R.el('bp-name').textContent = shownName;
+      var mark = R.el('bp-mark');
+      var logo = R.el('bp-logo');
+      if (brand.logo_url && /^https:\/\//.test(brand.logo_url)) {
+        logo.src = brand.logo_url;
+        logo.alt = shownName;
+        logo.hidden = false;
+        mark.hidden = true;
+        logo.onerror = function () { logo.hidden = true; mark.hidden = false; };
+      } else {
+        logo.hidden = true;
+      }
+      var letter = BR.monogramFor(shownName);
+      mark.textContent = letter || '◆';
+      mark.classList.toggle('is-monogram', Boolean(letter));
+      mark.hidden = !logo.hidden;
+    }
+
+    nameInput.addEventListener('input', update);
+    colorInput.addEventListener('input', function () {
+      if (/^#[0-9a-fA-F]{6}$/.test(colorInput.value.trim())) picker.value = colorInput.value.trim().toLowerCase();
+      update();
+    });
+    picker.addEventListener('input', function () { colorInput.value = picker.value; update(); });
+    update();
+
+    guardedSubmit(R.qs('#form-brand', view), async function () {
+      var name = nameInput.value.replace(/\s+/g, ' ').trim();
+      var hex = colorInput.value.trim();
+      // Refuse here with the same rules and message the server would give; the server checks again.
+      if (name) { var nv = BR.validateDisplayName(name); if (!nv.ok) throw new Error(nv.error); }
+      if (hex) { var tv = BR.themeFor(hex); if (!tv.ok) throw new Error(tv.error); }
+      await api.put('/settings/brand', { display_name: name || null, accent_color: hex || null });
+      toast('Portal brand saved.', 'ok');
+      R.reload();
+    });
+
+    wireLogoUpload(view, '/settings/brand/logo');
+  }
 
   // Item 13 — every placeholder documentService actually substitutes into a
   // document template, spelled out once in plain language rather than a
@@ -10116,7 +11081,7 @@
                   }).join('') +
                 '</select></div>' +
               '<div class="field"><label for="s-ref-amount">Reward amount (₦)</label>' +
-                '<input class="input" id="s-ref-amount" name="referral_reward_amount" type="number" min="0" step="0.01" value="' + esc(settings.referral_reward_amount || 0) + '"></div>' +
+                '<input class="input" id="s-ref-amount" name="referral_reward_amount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money value="' + esc(settings.referral_reward_amount || 0) + '"></div>' +
               '<button class="btn primary mt-1" type="submit">Save reward</button>' +
             '</form>') +
         '</div>' +
@@ -10146,7 +11111,8 @@
                 '</div>' +
                 '<form id="form-whatsapp">' +
                   '<div class="field"><label for="s-wa-phone">Phone number ID</label>' +
-                    '<input class="input" id="s-wa-phone" name="whatsapp_phone_number_id" value="' + esc(settings.whatsapp_phone_number_id || '') + '"></div>' +
+                    '<input class="input" id="s-wa-phone" name="whatsapp_phone_number_id" inputmode="numeric" value="' + esc(settings.whatsapp_phone_number_id || '') + '">' +
+                    '<p class="field-hint">Digits only, from WhatsApp → API Setup. One number can be connected to one Archta workspace.</p></div>' +
                   '<div class="field"><label for="s-wa-business">Business account ID</label>' +
                     '<input class="input" id="s-wa-business" name="whatsapp_business_account_id" value="' + esc(settings.whatsapp_business_account_id || '') + '"></div>' +
                   '<div class="field"><label for="s-wa-token">Access token</label>' +
@@ -10156,7 +11122,7 @@
                   '<div class="field"><label for="s-wa-app-secret">App secret</label>' +
                     '<input class="input" id="s-wa-app-secret" name="whatsapp_app_secret" type="password" autocomplete="off" placeholder="' +
                       (settings.whatsapp_app_secret_configured ? 'Configured, ending in ' + esc(settings.whatsapp_app_secret_last4) + ' — leave blank to keep' : 'From the Meta App dashboard') + '">' +
-                    '<p class="field-hint">From App settings → Basic on the Meta App dashboard — lets us verify an incoming message really came from Meta before acting on it. Optional, but strongly recommended: without it, anyone who knows your Phone number ID above could forge a message. Never shown again once saved.</p></div>' +
+                    '<p class="field-hint">From App settings → Basic on the Meta App dashboard. Needed to receive replies: a message sent to your number is accepted only when Meta signed it with this secret, so without it buyers\' replies (STOP included) are refused and automatic sending cannot be switched on. Never shown again once saved.</p></div>' +
                   '<button class="btn primary mt-1" type="submit">Save</button>' +
                 '</form>'
               : '<p class="muted">' +
@@ -10231,7 +11197,10 @@
     }
 
     guardedSubmit(R.qs('#form-referrals', view), async function (form) {
-      await api.put('/settings', R.values(form));
+      var v = R.values(form);
+      // zero is a real setting ("no reward"); anything else is judged as typed (amount.js)
+      v.referral_reward_amount = window.AmountRule.parse(v.referral_reward_amount, { allowZero: true, blank: 'Enter the reward amount (0 for none).' });
+      await api.put('/settings', v);
       toast('Referral reward saved.', 'ok');
     });
 
@@ -10363,6 +11332,14 @@
             '<div class="field mt-2"><label for="s-rate">Default commission rate</label>' +
               '<input class="input" id="s-rate" name="default_commission_rate" type="number" min="0" max="100" step="0.1" value="' + esc(settings.default_commission_rate || 0) + '">' +
               '<p class="field-hint">Percent. Applied to a new sales rep unless you set theirs individually.</p></div>' +
+            '<div class="field"><label for="s-payby">Outright sales: days to pay</label>' +
+              '<select class="select" id="s-payby" name="outright_pay_by_days">' +
+                (settings.outright_pay_by_options || [7, 14, 30]).map(function (n) {
+                  return '<option value="' + n + '"' + (Number(settings.outright_pay_by_days || 14) === n ? ' selected' : '') + '>' + n + ' days</option>';
+                }).join('') +
+              '</select>' +
+              '<p class="field-hint">Pre-fills the "Pay by" date when someone creates an outright sale; it can still be changed for each sale. ' +
+                'Changing this does not move the pay-by date of a sale that already exists.</p></div>' +
             '<button class="btn primary mt-1" type="submit">Save preferences</button>' +
           '</form>') +
 
@@ -10401,7 +11378,7 @@
 
           card('SMS — Termii',
             (R.can('settings.write')
-              ? '<p class="field-hint mb-2">Optional. Without this, payment reminders and overdue texts still send — they just arrive from Archta\'s registered sender ID rather than your own.</p>' +
+              ? '<p class="field-hint mb-2">SMS is sent only through your own Termii account. Without a key and sender ID here, no text goes out: not payment confirmations, not due-date reminders, not SMS campaigns. Email and WhatsApp are not affected.</p>' +
                 '<form id="form-termii">' +
                   '<div class="field"><label for="s-termii-sender">Sender ID</label>' +
                     '<input class="input" id="s-termii-sender" name="termii_sender_id" value="' + esc(settings.termii_sender_id || '') + '" placeholder="AdronHomes" maxlength="11">' +
@@ -10421,7 +11398,7 @@
               : '<p class="muted">' +
                 (settings.termii_configured
                   ? 'Configured, sender ID ' + esc(settings.termii_sender_id || '—') + '.'
-                  : 'Not configured — texts send from Archta\'s default sender ID.') +
+                  : 'Not configured — no SMS is sent until the owner adds a Termii key and sender ID.') +
                 ' Only the workspace owner can change this.</p>')) +
         '</div>' +
       '</div>';
@@ -10509,6 +11486,60 @@
       toast('Reset to the default.', 'ok');
       R.reload();
     });
+
+    await quietHoursCard(view);
+  }
+
+  // Audit C2-L1 — quiet hours. Automated buyer messages (reminders, agents, scheduled
+  // messages, campaigns) are held inside the window and go when it ends; receipts and
+  // replies to a buyer's own message are never held. Editable by settings.write only.
+  async function quietHoursCard(view) {
+    var q;
+    try { q = await api('/settings/quiet-hours'); } catch (e) { return; }
+    var canEdit = R.can('settings.write') && q.available;
+    function hourOptions(selected) {
+      var out = '';
+      for (var h = 0; h < 24; h++) {
+        out += '<option value="' + h + '"' + (h === Number(selected) ? ' selected' : '') + '>' + (h < 10 ? '0' : '') + h + ':00</option>';
+      }
+      return out;
+    }
+    var dis = canEdit ? '' : ' disabled';
+    var html = card('Quiet hours',
+      '<form id="form-quiet-hours">' +
+        '<label class="check"><input type="checkbox" name="enabled"' + (q.enabled ? ' checked' : '') + dis + '>' +
+          '<span>Hold automated messages to buyers overnight (Lagos time)</span></label>' +
+        '<div class="grid cols-2 mt-1">' +
+          '<div class="field"><label for="qh-start">From</label><select class="select" id="qh-start" name="start"' + dis + '>' + hourOptions(q.start) + '</select></div>' +
+          '<div class="field"><label for="qh-end">Until</label><select class="select" id="qh-end" name="end"' + dis + '>' + hourOptions(q.end) + '</select></div>' +
+        '</div>' +
+        '<p class="field-hint">Reminders, follow-ups, scheduled messages and the referral and construction notices that would go out in this window wait and go when it ends. ' +
+          'Campaigns cannot be sent in it. Receipts, and replies to a buyer who has just written to you, are never held. ' +
+          'Separately, a buyer gets at most ' + esc(q.daily_cap) + ' automated reminders or follow-ups a day.</p>' +
+        (q.available ? '' : '<p class="field-hint">Quiet hours need a database update that has not been applied yet.</p>') +
+        (canEdit ? '<button class="btn primary mt-1" type="submit">Save quiet hours</button>' : '') +
+      '</form>');
+    view.insertAdjacentHTML('beforeend', html);
+    var form = R.qs('#form-quiet-hours', view);
+    if (!form || !canEdit) return;
+    form.addEventListener('submit', async function (event) {
+      event.preventDefault();
+      var button = form.querySelector('button[type=submit]');
+      button.disabled = true;
+      try {
+        await api.put('/settings/quiet-hours', {
+          enabled: form.elements.enabled.checked,
+          start: Number(form.elements.start.value),
+          end: Number(form.elements.end.value),
+        });
+        toast('Quiet hours saved.', 'ok');
+        R.reload();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        button.disabled = false;
+      }
+    });
   }
 
   // Same disable-and-spin protection R.onClick already gives every button —
@@ -10553,6 +11584,72 @@
   // POST /settings/team/invite reject it (inviteService.js already throws
   // the identical message), and the modal's own error display shows it.
 
+  // Shown once, to the person who just created the invitation: the email may never arrive,
+  // and nothing can read the link back afterwards.
+  function showInviteLink(email, result) {
+    var link = result.invite_url.charAt(0) === '/' ? window.location.origin + result.invite_url : result.invite_url;
+    R.modal({
+      title: 'Invitation link',
+      body:
+        '<p>' + (result.emailed === 'sent' ? 'We emailed this link to ' : 'The email was not sent. Send this link yourself to ') +
+          '<b>' + esc(email) + '</b>. It works once and expires in 7 days.</p>' +
+        '<div class="field"><label for="invite-link">Link</label>' +
+          '<input class="input" id="invite-link" readonly value="' + esc(link) + '"></div>' +
+        '<p class="field-hint">Only an account signed in with ' + esc(email) + ' can use it. It is not shown again: send a new invitation if it is lost.</p>',
+      submitLabel: 'Copy link',
+      onSubmit: async function (form, close) {
+        try {
+          await navigator.clipboard.writeText(link);
+          toast('Link copied.', 'ok');
+          close();
+        } catch (err) {
+          toast('Could not copy. Select the link instead.', 'err');
+        }
+      },
+    });
+  }
+
+  // Audit C1-L15 — the owner can require two-factor sign-in of everyone in the workspace
+  // (PUT /settings/security). Their own must be on first; the server refuses otherwise.
+  async function securityCard(view) {
+    var sec;
+    try { sec = await api('/settings/security'); } catch (e) { return; }
+    var missing = Number(sec.members_without_2fa || 0);
+    var html = card('Security',
+      '<div class="field"><label><input type="checkbox" id="sec-require-2fa"' + (sec.require_2fa ? ' checked' : '') +
+        (!sec.require_2fa && !sec.your_2fa_enabled ? ' disabled' : '') + '> Require two-factor sign-in for everyone in this workspace</label>' +
+      '<p class="field-hint">' +
+        (sec.require_2fa
+          ? 'Required. Anyone without it switched on can sign in but cannot open anything in this workspace until they set it up from their account.'
+          : (sec.your_2fa_enabled
+            ? 'Optional at the moment. When required, people without it are asked to set it up before they can work.'
+            : 'Switch on two-factor sign-in for your own account first (your name, bottom left).')) +
+        (missing ? ' ' + missing + (missing === 1 ? ' person here does' : ' people here do') + ' not have it on yet.' : '') +
+      '</p></div>');
+    view.insertAdjacentHTML('beforeend', html);
+    var box = R.qs('#sec-require-2fa', view);
+    if (!box) return;
+    box.addEventListener('change', async function () {
+      var want = box.checked;
+      if (want && missing) {
+        var ok = await R.confirm({
+          title: 'Require two-factor sign-in?',
+          message: missing + (missing === 1 ? ' person' : ' people') + ' in this workspace will not be able to open anything here until they switch it on.',
+          confirmLabel: 'Require it',
+        });
+        if (!ok) { box.checked = false; return; }
+      }
+      try {
+        await api.put('/settings/security', { require_2fa: want });
+        toast(want ? 'Two-factor sign-in is now required.' : 'Two-factor sign-in is no longer required.', 'ok');
+        R.reload();
+      } catch (err) {
+        box.checked = !want;
+        toast(err.message, 'err');
+      }
+    });
+  }
+
   async function teamTab(view, tabs) {
     var results = await Promise.all([
       api('/settings/team'), api('/sales-reps?include_inactive=true'),
@@ -10561,6 +11658,9 @@
       R.can('settings.read') ? api('/settings') : Promise.resolve({}),
     ]);
     var team = results[0], reps = results[1], settings = results[2];
+    function invitableRole(role) {
+      return (team.invitable_roles || []).some(function (r) { return r.role === role; });
+    }
 
     // The effective logo, from wherever it actually lives — GET /settings
     // already merges teams.logo_url for the response, so this widget works
@@ -10616,7 +11716,8 @@
             '<td class="muted hide-mobile">' + esc(m.email || '') + '</td>' +
             '<td class="muted">' + esc(m.role_label || m.role) +
               (m.status === 'invited' && m.invited_role && m.invited_role !== m.role
-                ? '<div class="cell-meta">invited as ' + esc(m.invited_role) + '</div>' : '') + '</td>' +
+                ? '<div class="cell-meta">invited as ' + esc(m.invited_role) + '</div>' : '') +
+              (m.invite_expired ? '<div class="cell-meta">link expired — invite them again</div>' : '') + '</td>' +
             '<td class="muted hide-mobile">' + lastActive + '</td>' +
             '<td>' + badge(m.status) + '</td>' +
             // The owner cannot be removed or re-roled — the API refuses it,
@@ -10637,7 +11738,16 @@
             ) + (m.branch_permissions && team.can_configure_branch_managers && m.status !== 'removed'
               ? '<button class="btn-quiet" data-branch-perms="' + esc(m.id) + '">Permissions</button> '
               : ''
-            ) + (m.role !== 'owner' && m.status !== 'removed' && m.id && R.can('team.manageMembers') && m.manageable !== false
+            ) + (
+              // Audit C2-L7: a waiting invitation can be sent again (a new link; the old one
+              // stops working) or cancelled, without removing anybody.
+              m.status === 'invited' && m.id && R.can('team.invite') && invitableRole(m.invited_role || m.role)
+                ? '<button class="btn-quiet" data-reinvite="' + esc(m.id) + '">Send again</button> '
+                : ''
+            ) + (m.role !== 'owner' && m.status === 'invited' && m.id && R.can('team.manageMembers') && m.manageable !== false
+              ? '<button class="btn-quiet" data-cancel-invite="' + esc(m.id) + '" data-name="' +
+                esc(m.email || 'this person') + '">Cancel invite</button>'
+              : m.role !== 'owner' && m.status !== 'removed' && m.id && R.can('team.manageMembers') && m.manageable !== false
               ? '<button class="btn-quiet" data-remove="' + esc(m.id) + '" data-name="' +
                 esc(m.full_name || m.email || 'this person') + '">Remove</button>'
               : '') + '</td>' +
@@ -10674,53 +11784,8 @@
         }
       ), { flush: true, actions: R.can('salesReps.write') ? '<button class="btn-quiet" id="btn-add-rep">Add a rep</button>' : '' });
 
-    var logoUpload = R.qs('#logo-upload', view);
-    if (logoUpload) {
-      var logoFile = R.qs('#logo-file', view);
-      var openLogoPicker = function () { logoFile.click(); };
-      logoUpload.addEventListener('click', openLogoPicker);
-      logoUpload.addEventListener('keydown', function (e) {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openLogoPicker(); }
-      });
-
-      logoFile.addEventListener('change', async function () {
-        var file = logoFile.files && logoFile.files[0];
-        if (!file) return;
-
-        // Checked here too, not just via the file input's accept/the server's
-        // own validation — an early, specific message beats waiting on a
-        // round trip to be told the same thing.
-        if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-          toast('Use a JPEG, PNG or WebP image.', 'err');
-          logoFile.value = '';
-          return;
-        }
-        if (file.size > 2 * 1024 * 1024) {
-          toast('That image is larger than 2MB.', 'err');
-          logoFile.value = '';
-          return;
-        }
-
-        logoUpload.classList.add('is-working');
-        try {
-          var base64 = await new Promise(function (resolve, reject) {
-            var reader = new FileReader();
-            reader.onload = function () { resolve(String(reader.result).split(',')[1]); };
-            reader.onerror = function () { reject(new Error('could not be read')); };
-            reader.readAsDataURL(file);
-          });
-
-          await api.post('/settings/logo', { content: base64, content_type: file.type });
-          toast('Logo updated.', 'ok');
-          R.reload();
-        } catch (err) {
-          toast(err.message, 'err');
-        } finally {
-          logoUpload.classList.remove('is-working');
-          logoFile.value = '';
-        }
-      });
-    }
+    wireLogoUpload(view, '/settings/logo');
+    if (R.can('security.require2fa')) await securityCard(view);
 
     R.onClick(view, '[data-branch-perms]', async function (button) {
       var member = team.members.filter(function (m) { return m.id === button.dataset.branchPerms; })[0];
@@ -10754,7 +11819,8 @@
                   return '<option value="' + esc(r.role) + '">' + esc(r.label) + '</option>';
                 }).join('') +
               '</select></div>' +
-            '<p class="field-hint">If they already have an account they join immediately. If not, we email a link that expires in 7 days.</p>',
+            '<p class="field-hint">They join by opening an invitation link, whether or not they already have an account. ' +
+              'We email it and also show it to you to send yourself. It works once and expires in 7 days.</p>',
           submitLabel: 'Send invite',
           onSubmit: async function (form, close) {
             var v = R.values(form);
@@ -10769,8 +11835,8 @@
             // rank table for.
             var result = await api.post('/settings/team/invite', v);
             close();
-            toast(result.joined_immediately ? 'Added to the workspace.' : 'Invite sent.', 'ok');
             R.reload();
+            showInviteLink(v.email, result);
           },
         });
       });
@@ -10864,6 +11930,28 @@
 
     R.onClick(view, '[data-remove]', async function (button) {
       await removeMemberModal(button.dataset.remove, button.dataset.name);
+    });
+
+    // A new link to the same address and role. The old link stops working at once.
+    R.onClick(view, '[data-reinvite]', async function (button) {
+      var member = team.members.filter(function (m) { return m.id === button.dataset.reinvite; })[0];
+      if (!member) return;
+      var result = await api.post('/settings/team/invite', { email: member.email, role: member.invited_role || member.role });
+      R.reload();
+      showInviteLink(member.email, result);
+    });
+
+    R.onClick(view, '[data-cancel-invite]', async function (button) {
+      var confirmed = await R.confirm({
+        title: 'Cancel the invitation to ' + button.dataset.name + '?',
+        message: 'The link stops working at once. You can invite them again later.',
+        confirmLabel: 'Cancel invite',
+        danger: true,
+      });
+      if (!confirmed) return;
+      await api.patch('/settings/team/' + button.dataset.cancelInvite, { status: 'removed' });
+      toast('Invitation cancelled.', 'ok');
+      R.reload();
     });
 
     R.qsa('[data-make-owner]', view).forEach(function (button) {
@@ -11104,7 +12192,7 @@
         },
         {
           emptyTitle: 'Nothing deleted',
-          emptyHint: 'Deleted records appear here and can be restored at any time.',
+          emptyHint: 'Deleted records appear here and can be restored, unless restoring one would go over your plan\'s limits or clash with a record added since.',
         }
       ), { flush: true });
 
@@ -11387,18 +12475,41 @@
   // actually unreachable, just one tap slower.
   R.twoFactorModal = async function (me) {
     if (me.totp_enabled) return disable2faModal();
-    return setup2faModal();
+    return setup2faModal(me);
   };
 
-  async function setup2faModal() {
-    var setup;
+  // Setting 2FA up needs the current password first (audit C1-M1) — a session
+  // alone must not be enough to put a second factor on someone's account. An
+  // account that signs in with Google only has no password, and skips that step.
+  async function setup2faModal(me) {
+    if (me && me.has_password) {
+      R.modal({
+        title: 'Set up two-factor authentication',
+        body: '<p class="page-sub mb-2">Confirm it is you first.</p>' +
+          '<div class="field"><label for="tfa-setup-password">Current password</label>' +
+            '<input class="input" id="tfa-setup-password" name="current_password" type="password" autocomplete="current-password" required></div>',
+        submitLabel: 'Continue',
+        onSubmit: async function (form, close) {
+          var password = R.qs('#tfa-setup-password', form).value;
+          if (!password) throw new Error('Enter your current password.');
+          var setup = await R.authApi.post('/2fa/setup', { current_password: password });
+          close();
+          setup2faCodeModal(setup);
+        },
+      });
+      return;
+    }
+    var setupNoPassword;
     try {
-      setup = await api.post('/auth/2fa/setup');
+      setupNoPassword = await R.authApi.post('/2fa/setup', {});
     } catch (err) {
       toast(err.message, 'err');
       return;
     }
+    setup2faCodeModal(setupNoPassword);
+  }
 
+  function setup2faCodeModal(setup) {
     var panel = R.modal({
       title: 'Set up two-factor authentication',
       body: setup2faStepOneBody(setup),
@@ -11406,7 +12517,7 @@
       onSubmit: async function (form, close) {
         var code = R.qs('#tfa-code', form).value.trim();
         if (!code) throw new Error('Enter the 6-digit code from your authenticator app.');
-        var result = await api.post('/auth/2fa/verify', { code: code });
+        var result = await R.authApi.post('/2fa/verify', { code: code });
 
         // Step two, in the same dialog: the backup codes, shown exactly
         // once. Swapping the modal body in place rather than closing and
@@ -11419,6 +12530,9 @@
         if (cancelBtn) cancelBtn.textContent = 'Done';
 
         R.state.user.totp_enabled = true;
+        // Audit C1-L15: a workspace that required it opens again from here.
+        R.state.user.two_factor_required = false;
+        if (R.renderTwoFactorBanner) R.renderTwoFactorBanner(R.state.user);
         toast('Two-factor authentication is now on.', 'ok');
       },
     });
@@ -11495,19 +12609,99 @@
         '<p class="page-sub mb-2">Requires your password and a current code — this removes the extra step from every future sign-in.</p>' +
         '<div class="field"><label for="tfa-off-password">Current password</label>' +
           '<input class="input" id="tfa-off-password" name="current_password" type="password" autocomplete="current-password" required></div>' +
-        '<div class="field"><label for="tfa-off-code">Authenticator code</label>' +
-          '<input class="input mono" id="tfa-off-code" name="code" autocomplete="one-time-code" inputmode="numeric" ' +
-            'maxlength="6" placeholder="123456" required></div>',
+        '<div class="field"><label for="tfa-off-code">Authenticator code or backup code</label>' +
+          '<input class="input mono" id="tfa-off-code" name="code" autocomplete="one-time-code" autocapitalize="characters" ' +
+            'maxlength="11" placeholder="123456 or ABCDE-12345" required></div>',
       submitLabel: 'Disable 2FA',
       onSubmit: async function (form, close) {
         var v = R.values(form);
-        await api.post('/auth/2fa/disable', { current_password: v.current_password, code: v.code });
+        await R.authApi.post('/2fa/disable', { current_password: v.current_password, code: v.code });
         R.state.user.totp_enabled = false;
         close();
         toast('Two-factor authentication is off.', 'ok');
       },
     });
   }
+
+  // ── Plan and usage (migrations/120) ──────────────────────────────────────
+  // The owner's view of the plan: which plan, billing period, renewal date and status, usage
+  // against each limit with the 80% warning, and what each locked feature needs. A Sales
+  // Director sees the same, read-only (permissions.js: plan.read). There is NO checkout and NO
+  // payment button on purpose: billing is recorded by Archta, not paid here.
+  var PLAN_STATUS_LABEL = { active: 'Active', grace: 'Grace period', lapsed: 'Lapsed' };
+  function planStatusBadge(status) {
+    var tone = status === 'lapsed' ? 'danger' : status === 'grace' ? 'warn' : 'ok';
+    return '<span class="plan-status is-' + tone + '">' + esc(PLAN_STATUS_LABEL[status] || status) + '</span>';
+  }
+  function planUsageRow(row) {
+    var unlimited = row.level === 'unlimited';
+    var pct = unlimited ? 0 : Math.min(100, row.percent || 0);
+    var note = '';
+    if (row.level === 'warning') note = 'You are at ' + row.percent + '% of this limit. ' + (row.remaining) + ' more can be added.';
+    else if (row.level === 'full') note = 'At the limit. Everything you have stays available; no new ' + esc(row.label.toLowerCase()) + ' can be added.';
+    else if (row.level === 'over') note = 'Over the limit (a smaller plan than before). Nothing was removed; no new ' + esc(row.label.toLowerCase()) + ' can be added until you are back under it.';
+    return '<div class="usage-row is-' + row.level + '" data-limit="' + esc(row.key) + '">' +
+      '<div class="usage-top"><span class="usage-label">' + esc(row.label) + '</span>' +
+        '<span class="usage-figure mono">' + esc(String(row.used)) + (unlimited ? ' · Unlimited' : ' of ' + esc(String(row.max))) + '</span></div>' +
+      (unlimited ? '' :
+        '<div class="meter usage-meter ' + (row.level === 'warning' ? 'warn' : row.level === 'ok' ? '' : 'danger') + '" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '" aria-label="' + esc(row.label) + ' used">' +
+          '<i data-w="' + pct + '"></i></div>') +
+      (note ? '<div class="usage-note">' + note + (row.overridden ? ' (limit set by Archta for this workspace)' : '') + '</div>'
+        : (row.overridden ? '<div class="usage-note">Limit set by Archta for this workspace.</div>' : '')) +
+      // Audit C1-L5: the count leaves prospects out (entitlements.countBuyers).
+      (row.key === 'buyers' ? '<div class="usage-note">Prospects from the sales funnel are not counted until a unit is reserved for them.</div>' : '') +
+    '</div>';
+  }
+  function planFeatureRow(f) {
+    var state = f.available ? '<span class="feature-state is-on">Included</span>'
+      : f.paused ? '<span class="feature-state is-paused">Paused until renewed</span>'
+        : f.override === false ? '<span class="feature-state is-locked">Switched off for this workspace</span>'
+          : '<span class="feature-state is-locked">Unlocked on ' + esc(f.unlocked_by_label || 'a higher plan') + '</span>';
+    return '<div class="feature-row' + (f.available ? '' : ' is-locked') + '" data-feature="' + esc(f.key) + '">' +
+      '<div><div class="feature-name">' + esc(f.label) + '</div><div class="feature-desc">' + esc(f.description) + '</div></div>' + state + '</div>';
+  }
+
+  R.screens.plan = {
+    render: async function (view) {
+      if (!R.can('plan.read')) {
+        view.innerHTML = head('Plan and usage', 'What your workspace includes, and how much of it you are using.') +
+          card(null, R.emptyState('This is not part of your role', 'The workspace owner can see the plan and its usage.'));
+        return;
+      }
+      var d = await api('/plan');
+      var price = d.plan === 'pilot'
+        ? 'No charge'
+        : (d.price_is_from ? 'From ' : '') + naira(d.period_amount) + ' per ' + (d.billing_period === 'annual' ? 'year' : 'month');
+      var renewal = d.plan === 'pilot' ? 'No expiry'
+        : d.renewal_date ? fmtDate(d.renewal_date) + (d.days_to_renewal === null ? '' : d.days_to_renewal >= 0
+            ? ' (in ' + R.plural(d.days_to_renewal, 'day') + ')' : ' (' + R.plural(-d.days_to_renewal, 'day') + ' ago)') : '—';
+
+      view.innerHTML =
+        head('Plan and usage', 'What your workspace includes, and how much of it you are using.') +
+        '<div class="grid cols-2 plan-top">' +
+          card('Your plan',
+            '<div class="plan-name">' + esc(d.plan_label) + (d.founding_customer ? ' <span class="badge">Founding customer price</span>' : '') + '</div>' +
+            '<div class="plan-desc">' + esc(d.plan_description) + '</div>' +
+            (d.support_label ? '<div class="plan-support">' + esc(d.support_label) + '</div>' : '') +
+            '<dl class="plan-facts">' +
+              '<div><dt>Status</dt><dd>' + planStatusBadge(d.status) + '</dd></div>' +
+              '<div><dt>Billing</dt><dd>' + esc(d.billing_period === 'annual' ? 'Annual' : 'Monthly') + '</dd></div>' +
+              '<div><dt>Price</dt><dd class="mono">' + esc(price) + '</dd></div>' +
+              '<div><dt>Renews</dt><dd>' + esc(renewal) + '</dd></div>' +
+              (d.status === 'grace' && d.grace_ends_on ? '<div><dt>Grace period ends</dt><dd>' + esc(fmtDate(d.grace_ends_on)) + '</dd></div>' : '') +
+            '</dl>' +
+            '<div class="plan-contact muted">Plan changes and renewals are recorded by Archta. Contact support to change your plan.</div>') +
+          card('Usage',
+            '<div class="usage-list">' + d.limits.map(planUsageRow).join('') + '</div>' +
+            '<div class="usage-foot muted">We warn you at ' + esc(String(d.warn_percent)) + '% of a limit. At the limit, nothing you already have is affected — only adding more is paused.</div>') +
+        '</div>' +
+        card('What your plan includes',
+          '<div class="feature-list">' + d.features.map(planFeatureRow).join('') + '</div>');
+      // The banner across the top is the one place the notice is written; re-read it now so
+      // it cannot be older than the figures just drawn.
+      R.refreshPlan(true);
+    },
+  };
 
   // ── Sales Velocity (Sales Velocity Intelligence, batch B) ─────────────────
   // Every figure comes from GET /sales-velocity/overview and every number opens
@@ -11566,6 +12760,27 @@
       ' days old, so each has had time to convert (' + esc(d.bottleneck.basis.inquiries) + ' of ' + esc(d.overview.inquiries.value) + ' in this period). Other figures count every inquiry.</p>';
   }
 
+  // Every payment and unit on record (financeFigures). The funnel's "paid" counts are only
+  // inquiry-linked reservations made in the app, so a quiet funnel is not "nothing collected".
+  function velMoney(d) {
+    var m = d.money;
+    if (!m) return '';
+    var u = m.units;
+    var cash = function (v) { return v === null ? 'Hidden' : naira(v); };
+    return velSection('Money and stock',
+      '<div class="grid cols-3">' +
+        stat('Collected in this period', cash(m.collected_in_period), { tone: 'moss', sub: R.plural(m.collected_in_period_count, 'payment') }) +
+        stat('Collected all time', cash(m.collected_all_time), { sub: R.plural(m.payments_count, 'payment') }) +
+        stat('Units now', String(u.available) + ' available', { sub: String(u.reserved) + ' reserved · ' + String(u.sold) + ' sold · ' + String(u.total) + ' in all' }) +
+      '</div>' +
+      '<p class="page-sub mb-0 mt-1">' + (m.scope === 'own_records' ? 'Your own reservations' : 'Whole workspace') + ', as of ' + esc(fmtDate(m.as_of)) + '.' +
+        (m.undated_count ? ' ' + R.plural(m.undated_count, 'undated imported payment') + ' (' + cash(m.undated_amount) + ') count in all time and in no period.' : '') +
+        (m.paid_reservations_outside_funnel
+          ? ' ' + R.plural(m.paid_reservations_outside_funnel, 'reservation') + ' with money received ' + (m.paid_reservations_outside_funnel === 1 ? 'is' : 'are') +
+            ' not in the funnel below (imported, or not linked to an inquiry).'
+          : '') + '</p>');
+  }
+
   function velOverview(d) {
     var o = d.overview;
     var r2p = o.reservation_to_payment;
@@ -11615,7 +12830,7 @@
       var name = s.key === 'initial_payment' ? s.label + ' (practical sale)' : s.label;
       var bottleneck = d.bottleneck.found && d.bottleneck.to_key === s.key;
       return '<tr><td class="cell-primary">' + esc(name) + (bottleneck ? ' <span class="badge stress-elevated">Potential bottleneck</span>' : '') +
-          '<div class="vel-bar"><span style="width:' + width + '%"></span></div></td>' +
+          '<div class="vel-bar"><span data-w="' + width + '"></span></div></td>' +
         velCell('Inquiries', velNum(s.count, s.drill, name)) +
         velCell('From the stage before', c ? (c.rate === null ? '<span class="muted">Insufficient data</span>' : velPct(c.rate) + ' ' + velBadge(c.reliability)) : '—') +
         velCell('Dropped', c ? String(c.dropped) + (c.rate === null ? '' : ' (' + velPct(1 - c.rate) + ')') : '—') + '</tr>';
@@ -11915,6 +13130,7 @@
           (d.viewer.own_records ? ' The funnel shows your own inquiries; inventory is the whole workspace.' : '') + ' Every underlined number opens its records.</p>' +
         velMaturity(d) +
         velOverview(d) +
+        velMoney(d) +
         velSection('Summary',
           '<p>' + esc(d.narrative) + '</p>' +
           '<div id="vel-ai"></div>' +

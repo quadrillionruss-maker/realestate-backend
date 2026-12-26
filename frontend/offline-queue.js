@@ -17,6 +17,16 @@
  *     getAll()-then-filter is simpler and plenty fast, rather than
  *     indexing by status.
  *
+ * WHOSE QUEUE (audit C3-H1): IndexedDB belongs to the device, not to the
+ * person, and an office laptop is shared. Every entry is stamped with the user
+ * and the workspace it was made in, and only that same user, in that same
+ * workspace, ever sees it in the badge or has it replayed. A replay also tells
+ * the server which workspace it expects (X-Expect-Workspace), so it is refused
+ * rather than sent somewhere else if the person has since left that workspace.
+ * Signing out keeps the entries for their owner; nobody else sees them.
+ * Entries queued before the stamps existed cannot be matched to anyone and are
+ * discarded (discardUnstamped), never replayed under whoever signs in next.
+ *
  * WHY QUEUEING IS SCOPED TO sales_rep ONLY: a rep's new-buyer, new-
  * reservation and log-activity forms are the one place a delayed write is
  * harmless — nobody else is racing to touch the same row. Payments,
@@ -58,12 +68,31 @@
   }
 
   // ── Pure: building and reading the queue ─────────────────────────────
-  function buildEntry(type, path, payload) {
+  // Who an entry belongs to: the signed-in user and the workspace /auth/me says
+  // this session is in. null when either is unknown — nothing is queued,
+  // shown or replayed without both.
+  function ownerOf(user) {
+    if (!user || !user.id || !user.organization_id) return null;
+    return { user_id: String(user.id), workspace_id: String(user.organization_id) };
+  }
+
+  function belongsTo(entry, owner) {
+    return Boolean(owner && entry && entry.user_id && entry.workspace_id
+      && entry.user_id === owner.user_id && entry.workspace_id === owner.workspace_id);
+  }
+
+  function isUnstamped(entry) {
+    return !entry || !entry.user_id || !entry.workspace_id;
+  }
+
+  function buildEntry(type, path, payload, owner) {
     return {
       id: 'q-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
       type: type, // 'new_buyer' | 'new_reservation' | 'log_activity'
       path: path, // the api() path to POST to once back online
       payload: payload,
+      user_id: owner ? owner.user_id : null,
+      workspace_id: owner ? owner.workspace_id : null,
       idempotencyKey: newIdempotencyKey(),
       status: 'pending', // 'pending' | 'syncing' | 'failed'
       queued_at: new Date().toISOString(),
@@ -153,6 +182,23 @@
     });
   }
 
+  // The entries of the person signed in now, in the workspace they are in now.
+  function mine() {
+    var owner = ownerOf(R.state.user);
+    if (!owner) return Promise.resolve([]);
+    return getAll().then(function (all) { return all.filter(function (e) { return belongsTo(e, owner); }); });
+  }
+
+  // Entries from before the stamps existed: nobody can say whose they are, so
+  // they are removed rather than replayed as whoever signs in next. Returns how
+  // many, so the page can say so once.
+  function discardUnstamped() {
+    return getAll().then(function (all) {
+      var old = all.filter(isUnstamped);
+      return Promise.all(old.map(function (e) { return remove(e.id); })).then(function () { return old.length; });
+    });
+  }
+
   // ── The one call site every offline-capable form goes through ────────
   // Tries the real request first, exactly as if this file did not exist.
   // Only a NETWORK failure (request() in realestate.js sets status:0 when
@@ -172,12 +218,15 @@
     if (!R.state.user || R.state.user.role !== 'sales_rep') {
       return { queued: false, data: await R.api.post(path, payload, { 'X-Idempotency-Key': idempotencyKey }) };
     }
+    // Stamped from the session as the live attempt is made, so the entry is
+    // the person's and the workspace's that it was typed in.
+    var owner = ownerOf(R.state.user);
     try {
       var data = await R.api.post(path, payload, { 'X-Idempotency-Key': idempotencyKey });
       return { queued: false, data: data };
     } catch (err) {
-      if (err.status !== 0) throw err;
-      var entry = buildEntry(type, path, payload);
+      if (err.status !== 0 || !owner) throw err;
+      var entry = buildEntry(type, path, payload, owner);
       entry.idempotencyKey = idempotencyKey;
       await add(entry);
       refreshSyncBadge();
@@ -185,18 +234,25 @@
     }
   }
 
-  // Walks the queue oldest-first. Each success is reported via onSynced (a
-  // toast per item, per the spec); each failure stays in the queue with
-  // status 'failed' rather than being dropped, so "flag any that failed for
-  // manual retry" has something to point at.
+  // Walks the signed-in person's queue (in this workspace) oldest-first. Each
+  // success is reported via onSynced (a toast per item, per the spec); each
+  // failure stays in the queue with status 'failed' rather than being
+  // dropped, so "flag any that failed for manual retry" has something to point
+  // at. Anyone else's entries are never read here, let alone sent.
   var syncing = false;
   async function syncQueue(onSynced, onFailed) {
     if (syncing) return; // a second trigger (online event + interval) must not run two passes at once
+    var owner = ownerOf(R.state.user);
+    if (!owner) return;
     syncing = true;
     try {
-      var all = sortByQueuedAt((await getAll()).filter(function (e) { return e.status !== 'failed'; }));
+      var all = sortByQueuedAt((await getAll()).filter(function (e) { return e.status !== 'failed' && belongsTo(e, owner); }));
       for (var i = 0; i < all.length; i++) {
         var entry = all[i];
+        // Asked again before every send: a sign-out or a workspace switch can
+        // happen while this pass is running, and the next item must not go
+        // out under the new session.
+        if (!belongsTo(entry, ownerOf(R.state.user))) break;
         await updateEntry(entry.id, { status: 'syncing' });
         refreshSyncBadge();
         try {
@@ -204,10 +260,20 @@
           // (buildEntry/submitOrQueue), not a fresh one, so a retry of a
           // submission that actually landed the first time is recognised
           // as one by the backend rather than creating a second row.
-          await R.api.post(entry.path, entry.payload, { 'X-Idempotency-Key': entry.idempotencyKey });
+          await R.api.post(entry.path, entry.payload, {
+            'X-Idempotency-Key': entry.idempotencyKey,
+            'X-Workspace-Id': entry.workspace_id,
+            'X-Expect-Workspace': entry.workspace_id,
+          });
           await remove(entry.id);
           if (onSynced) onSynced(entry);
         } catch (err) {
+          // Not sent anywhere: the server would have put it in another workspace.
+          // It waits, pending, for its owner to be back in the right one.
+          if (err.status === 409 && err.code === 'workspace_mismatch') {
+            await updateEntry(entry.id, { status: 'pending' });
+            break;
+          }
           await updateEntry(entry.id, { status: 'failed', last_error: err.message, attempts: (entry.attempts || 0) + 1 });
           if (onFailed) onFailed(entry, err);
         }
@@ -222,6 +288,8 @@
   // A failed item never retries itself — "flag any that failed for manual
   // retry" — this is that manual trigger, re-entering the normal queue.
   async function retryEntry(id, onSynced, onFailed) {
+    var entry = (await mine()).find(function (e) { return e.id === id; });
+    if (!entry) return;
     await updateEntry(id, { status: 'pending', last_error: null });
     await syncQueue(onSynced, onFailed);
   }
@@ -230,7 +298,7 @@
   async function refreshSyncBadge() {
     var node = document.getElementById('sync-status');
     if (!node) return;
-    var all = await getAll().catch(function () { return []; });
+    var all = await mine().catch(function () { return []; });
     var summary = summarize(all);
 
     node.classList.toggle('hidden', summary.isSynced && !summary.failedCount);
@@ -255,6 +323,11 @@
   // other one.
 
   R.offlineQueue = {
+    ownerOf: ownerOf,
+    belongsTo: belongsTo,
+    isUnstamped: isUnstamped,
+    mine: mine,
+    discardUnstamped: discardUnstamped,
     buildEntry: buildEntry,
     sortByQueuedAt: sortByQueuedAt,
     summarize: summarize,

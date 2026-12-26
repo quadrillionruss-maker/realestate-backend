@@ -17,6 +17,7 @@
 const crypto = require('crypto');
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
+const aiUsage = require('./aiUsage');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
@@ -100,12 +101,20 @@ function hashMessage(text) {
 
 // The one entry point callers use — classifies once per distinct message
 // text, ever, regardless of who sent it or from which workspace.
-async function classifyAndCache(text) {
+async function classifyAndCache(text, { orgId = null } = {}) {
   const hash = hashMessage(text);
 
   const { data: cached } = await supabaseAdmin
     .from('re_sentiment_cache').select('sentiment').eq('message_hash', hash).maybeSingle();
   if (cached) return cached.sentiment;
+
+  // #19 (C2-M5): a cache miss costs a model call, counted against the workspace's stored
+  // daily allowance (config/aiCaps.js). Past it, the keyword reading is used and NOT
+  // cached, so the same text is read by the model once there is allowance again.
+  if (env.openai.apiKey) {
+    const quota = await aiUsage.takeModelCall(orgId, 'sentiment');
+    if (!quota.allowed) return keywordSentiment(text);
+  }
 
   const sentiment = await classifySentiment(text);
 
@@ -127,7 +136,7 @@ async function classifyAndCache(text) {
 async function updateCustomerSentiment(orgId, customerId, text) {
   if (!orgId || !customerId || !String(text || '').trim()) return null;
   try {
-    const sentiment = await classifyAndCache(text);
+    const sentiment = await classifyAndCache(text, { orgId });
     await supabaseAdmin
       .from('re_customers').update({ latest_sentiment: sentiment })
       .eq('id', customerId).eq('organization_id', orgId);

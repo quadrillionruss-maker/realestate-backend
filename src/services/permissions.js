@@ -124,6 +124,19 @@ const PERMISSIONS = {
   'payments.waive': OWNER,
   'recycle.delete': OWNER,
   'settings.write': OWNER,
+  // Audit C1-L15: requiring two-factor sign-in of everyone in the workspace. The owner's
+  // call alone — it can lock people out of their work — and never a branch manager's.
+  'security.require2fa': OWNER,
+  // Audit C1-L15: one buyer's complete data (profile, reservations, payments, messages,
+  // documents list, activities) as JSON or CSV, for an NDPA access request. Owner and
+  // sales director: it is every naira figure and every word exchanged with that buyer,
+  // so not Documentation (never a naira figure), not a Sales Executive, and not a branch
+  // manager (no toggle grants it). Audited every time.
+  'customers.exportData': DIRECTORS,
+  // The buyer portal's brand (display name, logo, accent colour): the developer's face to
+  // their buyers, set by the owner or a sales director. The "Powered by Archta" line is NOT
+  // governed here at all — a workspace can read it and never write it (platform admin only).
+  'brand.manage': DIRECTORS,
   'settings.transferOwner': OWNER,
   'reports.investor': OWNER,
   // FEATURE — a full CSV of every audit row this workspace has ever
@@ -250,6 +263,15 @@ const PERMISSIONS = {
   // a colleague's reservation (reservations.read is broader than SELLERS-only
   // in some views) but never touch it.
   'reservations.reassign': DIRECTORS,
+  // Price an outright sale below the unit's list price. The person who sets the price IS the
+  // approver, and must give a reason (src/config/outrightSale.js), so a Sales Executive may
+  // never — and a branch manager does not hold it through any toggle either.
+  'reservations.discount': DIRECTORS,
+  // Cancelling or completing a reservation once money is recorded on it (audit C1-M8):
+  // the owner or a sales director, stating an outcome (refunded / forfeited / transferred)
+  // and a reason, recorded in re_reservation_closures (migrations/125). Re-opening such a
+  // reservation is the same decision. Without money, reservations.updateStatus suffices.
+  'reservations.closeWithMoney': DIRECTORS,
   // FEATURE — joint sales. Setting who splits commission on a deal, and by
   // how much, is the same DIRECTORS-tier decision as reassigning a rep
   // just above. Reading the split is gated by reservations.read instead
@@ -357,6 +379,10 @@ const PERMISSIONS = {
   // one. It was owner/admin before this model existed and stays at the
   // equivalent tier rather than widening to collections.
   'payments.void': DIRECTORS,
+  // Recording a manual payment received more than 30 days ago (audit C1-M9): the owner or
+  // a sales director, with a reason stored on the payment (migrations/126). Up to 30 days
+  // back is anyone with payments.record.
+  'payments.backdate': DIRECTORS,
   // Marking a flagged payment (re_payments.review_reason, migrations/104) as
   // looked at. Owner and sales director only; deliberately NOT in any branch
   // manager toggle, so it is not reachable by the "corrections" switch either.
@@ -549,6 +575,11 @@ const PERMISSIONS = {
   'inquiries.assign': DIRECTORS,
   // Rename the funnel's stages and switch the optional ones off — a workspace setting.
   'funnel.configure': DIRECTORS,
+  // The workspace's own plan, usage against its limits and what each plan unlocks (GET /plan,
+  // the "Plan and usage" screen). Read-only for both: the owner sees it and so does a Sales
+  // Director; neither can change it — plans are set by the platform operator. Everybody else
+  // gets none of the screen (a branch manager included: it is workspace-wide, below).
+  'plan.read': DIRECTORS,
   // Sales Velocity: the funnel, inventory and price-band figures. A Sales Executive's funnel is
   // narrowed to their own inquiries (salesVelocityService); a branch manager reads their one
   // branch. Collections and Documentation have no part in selling and none here.
@@ -668,10 +699,20 @@ const BRANCH_MANAGER_NEVER = new Set([
   // directors must not open it to a branch manager.
   'analytics.decisionLedger', 'ai.feedbackSummary',
   'contacts.review',
+  // Pricing an outright sale below list is a director's decision, never a branch manager's.
+  'reservations.discount',
+  // Closing a reservation that has money on it is the owner's or a sales director's (C1-M8).
+  'reservations.closeWithMoney',
+  // Recording a payment as received more than 30 days ago is the owner's or a sales director's (C1-M9).
+  'payments.backdate',
   // Assesses every buyer in the workspace: workspace-wide, like the reads above.
   'paymentStress.assess',
   // A workspace setting, like settings.write.
   'funnel.configure',
+  // The workspace's plan and usage: workspace-wide, like settings.read.
+  'plan.read',
+  // Workspace identity, like settings.write: the buyer portal's brand is not a branch's to set.
+  'brand.manage',
   // Comparing reps and deciding recommendations are the directors'.
   'salesVelocity.readAgents', 'salesVelocity.assess',
 ]);

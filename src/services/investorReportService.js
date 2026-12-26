@@ -6,16 +6,13 @@
 // result — nothing about what a developer sees changed.
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosToday } = require('./overdueService');
-const { lagosDateOf, dateRangeBounds } = require('../utils/lagosTime');
+const { dateRangeBounds, lagosDateOf } = require('../utils/lagosTime');
 const escrow = require('./escrowService');
+const finance = require('./financeFigures');
+const { toNaira, toKobo } = require('../utils/money');
 
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
 const sum = (rows, key) => rows.reduce((total, row) => total + Number(row[key] || 0), 0);
-
-const firstPlan = (reservation) =>
-  Array.isArray(reservation.re_installment_plans)
-    ? reservation.re_installment_plans[0]
-    : reservation.re_installment_plans;
 
 const emptyTotals = () => ({
   units_total: 0, units_sold: 0, units_reserved: 0, units_available: 0,
@@ -24,6 +21,7 @@ const emptyTotals = () => ({
   // Footnotes to the collected figures, never part of them (escrowService).
   collected_total_in_escrow: 0, collected_this_month_in_escrow: 0,
   in_escrow_total: 0, in_escrow_unmatched: 0,
+  waived: 0, credit: 0, retained_from_cancelled: 0, applied_to_contract: 0,
 });
 
 // projectId is optional — omit it for the whole org's book, same as before.
@@ -53,35 +51,23 @@ async function getInvestorReport(orgId, projectId = null, { from = null, to = nu
 
   const projectIds = (projects || []).map((p) => p.id);
   if (!projectIds.length) {
-    return { generated_at: new Date().toISOString(), scope: 'all', projects: [], totals: emptyTotals() };
+    const figures = finance.summarize(await finance.loadBook(orgId, { now }));
+    return { generated_at: new Date().toISOString(), period_end: today, scope: 'all', projects: [], totals: emptyTotals(), figures };
   }
 
-  const { data: units, error: unitErr } = await supabaseAdmin
-    .from('re_units')
-    .select('id, project_id, status, list_price')
-    .eq('organization_id', orgId)
-    .in('project_id', projectIds);
-  if (unitErr) throw unitErr;
-
-  const { data: reservations, error: resErr } = await supabaseAdmin
-    .from('re_reservations')
-    .select(`
-      id, status, unit_id, created_at,
-      re_units!inner(project_id, list_price),
-      re_installment_plans(
-        total_amount,
-        re_installment_schedule(amount_due, due_date, status)
-      )`)
-    .eq('organization_id', orgId)
-    .in('re_units.project_id', projectIds);
-  if (resErr) throw resErr;
+  // Every shared figure comes from financeFigures: the same arithmetic as Payments,
+  // the dashboard, Intelligence and Sales Velocity.
+  const data = await finance.load(orgId);
+  const book = finance.buildBook(data, { now });
 
   let paymentsQuery = supabaseAdmin
     .from('re_payments')
     .select('amount, vat_amount, paid_at, re_installment_schedule!inner(re_installment_plans!inner(re_reservations!inner(property_type, re_units!inner(project_id))))')
     .eq('organization_id', orgId)
     .in('re_installment_schedule.re_installment_plans.re_reservations.re_units.project_id', projectIds)
-    .is('voided_at', null);
+    .is('voided_at', null)
+    // Credit moved between installments is not new money.
+    .is('reallocated_from_payment_id', null);
   // A bare from/to is a Lagos calendar day (dateRangeBounds): "to 30 Dec" used to
   // be `<= 30 Dec 00:00 UTC`, which left out the whole of the last day.
   const bounds = dateRangeBounds(from, to);
@@ -90,16 +76,6 @@ async function getInvestorReport(orgId, projectId = null, { from = null, to = nu
   if (bounds.lte) paymentsQuery = paymentsQuery.lte('paid_at', bounds.lte);
   const { data: payments, error: payErr } = await paymentsQuery;
   if (payErr) throw payErr;
-
-  const paymentsByProject = new Map();
-  for (const payment of payments || []) {
-    const pid = payment.re_installment_schedule?.re_installment_plans
-      ?.re_reservations?.re_units?.project_id;
-    if (!pid || !projectIds.includes(pid)) continue;
-    const list = paymentsByProject.get(pid) || [];
-    list.push(payment);
-    paymentsByProject.set(pid, list);
-  }
 
   // FEATURE — outright sales. An investor reading "how did this money come
   // in" cannot tell an outright close from an installment plan drawing down
@@ -126,6 +102,9 @@ async function getInvestorReport(orgId, projectId = null, { from = null, to = nu
   };
 
   const monthStart = today.slice(0, 8) + '01';
+  // A from/to window is a period figure: undated money is never in it.
+  const windowFrom = from ? lagosDateOf(from) : '0001-01-01';
+  const windowTo = to ? lagosDateOf(to) : today;
 
   // "Of which in escrow" — what a custodian still holds, footnoting the collected
   // figures without changing them. Over a from/to window the all-time matched
@@ -140,59 +119,40 @@ async function getInvestorReport(orgId, projectId = null, { from = null, to = nu
 
   const rows = (projects || []).map((project, index) => {
     const position = positions[index];
-    const projectUnits = (units || []).filter((u) => u.project_id === project.id);
-    const projectReservations = (reservations || [])
-      .filter((r) => r.re_units?.project_id === project.id);
-    const projectPayments = paymentsByProject.get(project.id) || [];
-
-    const contracted = projectReservations
-      .filter((r) => r.status !== 'cancelled')
-      .reduce((total, r) => {
-        const plan = firstPlan(r);
-        return total + Number(plan?.total_amount || r.re_units?.list_price || 0);
-      }, 0);
-
-    let overdueAmount = 0;
-    let scheduledRemaining = 0;
-    for (const reservation of projectReservations) {
-      if (reservation.status === 'cancelled') continue;
-      for (const row of firstPlan(reservation)?.re_installment_schedule || []) {
-        if (row.status === 'overdue') overdueAmount += Number(row.amount_due || 0);
-        if (row.status === 'pending' || row.status === 'overdue') {
-          scheduledRemaining += Number(row.amount_due || 0);
-        }
-      }
-    }
-
-    const collected = sum(projectPayments, 'amount');
+    const scope = { projectId: project.id };
+    const figures = finance.summarize(book, scope);
+    const projectUnits = data.units.filter((u) => u.project_id === project.id);
     const inventoryValue = sum(projectUnits, 'list_price');
+    const collected = from || to
+      ? finance.collectedBetween(book, windowFrom, windowTo, scope).amount
+      : figures.cash_received;
 
     return {
       project_id: project.id,
       name: project.name,
       location: project.location,
       status: project.status,
-      units: {
-        total: projectUnits.length || project.total_units || 0,
-        sold: projectUnits.filter((u) => u.status === 'sold').length,
-        reserved: projectUnits.filter((u) => u.status === 'reserved').length,
-        available: projectUnits.filter((u) => u.status === 'available').length,
-      },
+      // Counted from the unit rows. A project with none shows its planned total separately,
+      // never mixed into the counts.
+      units: { ...figures.units, planned: project.total_units || 0 },
       gross_development_value: round2(inventoryValue),
-      contracted_value: round2(contracted),
-      collected_total: round2(collected),
-      collected_this_month: round2(
-        sum(projectPayments.filter((p) => (lagosDateOf(p.paid_at) || '') >= monthStart), 'amount')
-      ),
+      contracted_value: figures.contracted,
+      collected_total: collected,
+      collected_this_month: figures.collected_this_month,
+      waived: figures.waived,
+      credit: figures.credit,
+      retained_from_cancelled: figures.retained,
+      applied_to_contract: figures.collected,
+      figures,
       collected_total_in_escrow: position && !windowed ? position.in_escrow_matched : 0,
       collected_this_month_in_escrow: position && !windowed ? position.in_escrow_matched_in_month : 0,
       in_escrow_total: position ? position.in_escrow_total : 0,
       in_escrow_unmatched: position ? position.in_escrow_unmatched : 0,
-      receivables_outstanding: round2(scheduledRemaining),
-      receivables_overdue: round2(overdueAmount),
-      collection_rate: contracted > 0 ? Math.round((collected / contracted) * 100) : 0,
-      sell_through_rate: projectUnits.length
-        ? Math.round(((projectUnits.length - projectUnits.filter((u) => u.status === 'available').length) / projectUnits.length) * 100)
+      receivables_outstanding: figures.outstanding,
+      receivables_overdue: figures.overdue,
+      collection_rate: figures.contracted > 0 ? Math.round((figures.collected / figures.contracted) * 100) : 0,
+      sell_through_rate: figures.units.total
+        ? Math.round(((figures.units.total - figures.units.available) / figures.units.total) * 100)
         : 0,
     };
   });
@@ -210,9 +170,38 @@ async function getInvestorReport(orgId, projectId = null, { from = null, to = nu
     .in('project_id', projectIds);
   const cpRows = contractorPayments || [];
 
+  // Workspace-wide totals come from the book itself, so money that belongs to no project
+  // (a payment with no reservation, a reservation whose unit has no project) is not lost.
+  const overall = finance.summarize(book, projectId ? { projectId } : {});
+  const totals = rows.reduce((acc, row) => ({
+    units_total: acc.units_total + row.units.total,
+    units_sold: acc.units_sold + row.units.sold,
+    units_reserved: acc.units_reserved + row.units.reserved,
+    units_available: acc.units_available + row.units.available,
+    gross_development_value: toNaira(toKobo(acc.gross_development_value) + toKobo(row.gross_development_value)),
+    collected_total_in_escrow: toNaira(toKobo(acc.collected_total_in_escrow) + toKobo(row.collected_total_in_escrow)),
+    collected_this_month_in_escrow: toNaira(toKobo(acc.collected_this_month_in_escrow) + toKobo(row.collected_this_month_in_escrow)),
+    in_escrow_total: toNaira(toKobo(acc.in_escrow_total) + toKobo(row.in_escrow_total)),
+    in_escrow_unmatched: toNaira(toKobo(acc.in_escrow_unmatched) + toKobo(row.in_escrow_unmatched)),
+  }), emptyTotals());
+  Object.assign(totals, {
+    contracted_value: overall.contracted,
+    collected_total: from || to
+      ? finance.collectedBetween(book, windowFrom, windowTo, projectId ? { projectId } : {}).amount
+      : overall.cash_received,
+    collected_this_month: overall.collected_this_month,
+    receivables_outstanding: overall.outstanding,
+    receivables_overdue: overall.overdue,
+    waived: overall.waived,
+    credit: overall.credit,
+    retained_from_cancelled: overall.retained,
+    applied_to_contract: overall.collected,
+  });
+
   return {
     generated_at: new Date().toISOString(),
     period_end: today,
+    figures: overall,
     // AUDIT FIX (P9) — null unless a caller actually asked for a window,
     // so a report showing lifetime figures (the default, unchanged) is
     // visibly distinct from one scoped to a period.
@@ -220,22 +209,7 @@ async function getInvestorReport(orgId, projectId = null, { from = null, to = nu
     period_to: to || null,
     scope: projectId ? 'project' : 'all',
     projects: rows,
-    totals: rows.reduce((totals, row) => ({
-      units_total: totals.units_total + row.units.total,
-      units_sold: totals.units_sold + row.units.sold,
-      units_reserved: totals.units_reserved + row.units.reserved,
-      units_available: totals.units_available + row.units.available,
-      gross_development_value: round2(totals.gross_development_value + row.gross_development_value),
-      contracted_value: round2(totals.contracted_value + row.contracted_value),
-      collected_total: round2(totals.collected_total + row.collected_total),
-      collected_this_month: round2(totals.collected_this_month + row.collected_this_month),
-      receivables_outstanding: round2(totals.receivables_outstanding + row.receivables_outstanding),
-      receivables_overdue: round2(totals.receivables_overdue + row.receivables_overdue),
-      collected_total_in_escrow: round2(totals.collected_total_in_escrow + row.collected_total_in_escrow),
-      collected_this_month_in_escrow: round2(totals.collected_this_month_in_escrow + row.collected_this_month_in_escrow),
-      in_escrow_total: round2(totals.in_escrow_total + row.in_escrow_total),
-      in_escrow_unmatched: round2(totals.in_escrow_unmatched + row.in_escrow_unmatched),
-    }), emptyTotals()),
+    totals,
     revenue_by_sale_type: revenueBySaleType,
     vat_summary: vatSummary,
     contractor_payments: {

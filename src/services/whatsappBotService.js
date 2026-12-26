@@ -17,11 +17,13 @@ const consent = require('./whatsappConsentService');
 const phoneRules = require('../utils/phone');
 const { createSignedUrl } = require('./documentStorage');
 const { initInstallmentPayment } = require('./paystackService');
+const { isOutright } = require('./saleKind');
 // collectionsAgent never requires this file back, so there is no cycle to
 // guard against here the way documentService.js's lazy require of
 // receiptService has to.
 const collectionsAgent = require('./collectionsAgent');
 const sentimentService = require('./sentimentService');
+const aiUsage = require('./aiUsage');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
@@ -90,8 +92,11 @@ function keywordIntent(text) {
   return 'speak_to_agent';
 }
 
-async function classifyIntent(text) {
+async function classifyIntent(text, { orgId = null } = {}) {
   if (!env.openai.apiKey) return keywordIntent(text);
+  // #19 (C2-M5): every inbound message would otherwise be a model call nobody bounds. The
+  // workspace's stored daily allowance (config/aiCaps.js); past it, the keyword reading.
+  if (!(await aiUsage.takeModelCall(orgId, 'whatsapp_intent')).allowed) return keywordIntent(text);
 
   try {
     const response = await fetch(OPENAI_URL, {
@@ -130,13 +135,25 @@ async function classifyIntent(text) {
 // because a charge event carries no org of its own), a WhatsApp Business
 // number belongs to exactly one workspace, so this is a direct lookup, not
 // a "try each" loop.
+//
+// Audit C2-M2 (#17): a number id is unique (migrations/123). Two rows for one
+// number — only possible before 123 — are refused as unknown rather than guessed
+// between, and a query error throws so the webhook can answer 503 (Meta retries)
+// instead of reading "no such workspace".
 async function resolveOrgByPhoneNumberId(phoneNumberId) {
-  const { data } = await supabaseAdmin
+  const id = String(phoneNumberId || '').trim();
+  if (!id) return null;
+  const { data, error } = await supabaseAdmin
     .from('re_org_settings')
     .select('organization_id')
-    .eq('whatsapp_phone_number_id', phoneNumberId)
-    .maybeSingle();
-  return data?.organization_id || null;
+    .eq('whatsapp_phone_number_id', id)
+    .limit(2);
+  if (error) throw error;
+  if (!data || data.length !== 1) {
+    if (data && data.length > 1) console.warn('[whatsapp-bot] a WhatsApp number id is saved in two workspaces; its messages are refused until one disconnects it');
+    return null;
+  }
+  return data[0].organization_id;
 }
 
 // Which buyer: re_customers.phone is free text (however a rep typed it in:
@@ -189,7 +206,7 @@ async function loadActiveScheduleRows(orgId, customerId) {
   const { data: reservations } = await supabaseAdmin
     .from('re_reservations')
     .select(`
-      id, re_units(unit_number),
+      id, property_type, re_units(unit_number),
       re_installment_plans(status, total_amount,
         re_installment_schedule(id, due_date, amount_due, status))
     `)
@@ -204,7 +221,12 @@ async function loadActiveScheduleRows(orgId, customerId) {
       if (plan.status !== 'active') continue;
       totalContracted += Number(plan.total_amount || 0);
       for (const row of plan.re_installment_schedule || []) {
-        rows.push({ ...row, unit_number: reservation.re_units?.unit_number, reservation_id: reservation.id });
+        rows.push({
+          ...row, unit_number: reservation.re_units?.unit_number, reservation_id: reservation.id,
+          // A cash sale is "to pay by a date", never overdue — to the buyer or in any total (saleKind.js).
+          outright: isOutright(reservation),
+          status: isOutright(reservation) && row.status === 'overdue' ? 'pending' : row.status,
+        });
       }
     }
   }
@@ -233,6 +255,10 @@ async function handleNextPayment(orgId, customer) {
   if (!open.length) return `Hi ${customer.full_name}, you have no upcoming installments — you're fully up to date.`;
 
   const next = open[0];
+  if (next.outright) {
+    return `Hi ${customer.full_name}, the amount to pay is ${naira(next.amount_due)}, to be paid by ${fmtDate(next.due_date)}`
+      + (next.unit_number ? ` for Unit ${next.unit_number}` : '') + '.';
+  }
   return `Hi ${customer.full_name}, your next payment is ${naira(next.amount_due)}, due ${fmtDate(next.due_date)}`
     + (next.unit_number ? ` for Unit ${next.unit_number}` : '')
     + (next.status === 'overdue' ? ' — this is currently overdue.' : '.');
@@ -371,9 +397,11 @@ async function fileAgentRequestTask(orgId, customer, messageText) {
 // Never throws — a malformed or unexpected inbound payload must not turn an
 // already-acknowledged webhook delivery into a crash. See that route's own
 // comment on WHY the ack happens before this runs.
-async function handleInboundMessage({ phoneNumberId, from, text }) {
+// `orgId` is the workspace the webhook already resolved and verified the
+// signature for; it is looked up here only when a caller has not.
+async function handleInboundMessage({ orgId: verifiedOrgId = null, phoneNumberId, from, text }) {
   try {
-    const orgId = await resolveOrgByPhoneNumberId(phoneNumberId);
+    const orgId = verifiedOrgId || await resolveOrgByPhoneNumberId(phoneNumberId);
     if (!orgId) {
       console.warn('[whatsapp-bot] inbound message for an unrecognised phone_number_id:', phoneNumberId);
       return;
@@ -448,7 +476,7 @@ async function handleInboundMessage({ phoneNumberId, from, text }) {
       return;
     }
 
-    const intent = await classifyIntent(text);
+    const intent = await classifyIntent(text, { orgId });
 
     if (intent === 'get_receipt') {
       const result = await handleGetReceipt(orgId, customer);

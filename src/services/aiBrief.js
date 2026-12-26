@@ -12,6 +12,8 @@
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosToday } = require('./overdueService');
+const finance = require('./financeFigures');
+const { isInstallmentPlan } = require('./saleKind');
 const { openAndBrokenForBrief } = require('./promiseService');
 const { describeStage } = require('./escalationService');
 const projectHealth = require('./projectHealthService');
@@ -19,6 +21,7 @@ const paymentStress = require('./paymentStressService');
 const sentimentService = require('./sentimentService');
 const pushService = require('./pushService');
 const featureUsage = require('./featureUsageService');
+const aiUsage = require('./aiUsage');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 
@@ -101,9 +104,9 @@ async function gatherOrgState(orgId) {
   const scheduleSelect = `
     id, due_date, amount_due, status,
     re_installment_plans!inner(
-      id, reservation_id,
+      id, reservation_id, status,
       re_reservations!inner(
-        id, escalation_stage, property_type,
+        id, status, escalation_stage, property_type,
         re_customers(id, full_name, phone, email),
         re_units(unit_number, re_projects(name))
       )
@@ -228,8 +231,15 @@ async function gatherOrgState(orgId) {
     };
   });
 
-  const flatOverdue = flatten(overdue.data);
-  const flatUpcoming = flatten(upcoming.data);
+  // The shared rule (saleKind.isInstallmentPlan), applied here as well as in the query above: an
+  // outright sale is never in the brief's overdue block, whatever state its row is in.
+  // Amounts are what is still owed (net of part-payments), so the brief adds up to the dashboard.
+  const [owedOverdue, owedUpcoming] = await Promise.all([
+    finance.netOwedRows(orgId, (overdue.data || []).filter((row) => isInstallmentPlan(row.re_installment_plans?.re_reservations))),
+    finance.netOwedRows(orgId, upcoming.data),
+  ]);
+  const flatOverdue = flatten(owedOverdue);
+  const flatUpcoming = flatten(owedUpcoming);
 
   // SECTION — numbered risk list. Aggregated by ref straight from
   // flatOverdue's own per-installment rows, the same sums buildFallbackBrief's
@@ -840,8 +850,19 @@ async function generateDailyBrief(orgId) {
   let brief;
   let generatedBy = 'ai';
 
+  // #19 (C2-M5): the workspace's stored daily allowance, taken before the first attempt
+  // (the retries below are the same brief, not new calls).
+  const quota = env.openai.apiKey ? await aiUsage.takeModelCall(orgId, 'brief') : null;
+
   if (!env.openai.apiKey) {
     brief = buildFallbackBrief(state);
+    generatedBy = 'fallback';
+  } else if (!quota.allowed) {
+    brief = buildFallbackBrief(state);
+    brief.model_error = quota.reason === 'daily_cap'
+      ? "This workspace's AI allowance for today is used up."
+      : 'The AI allowance could not be checked.';
+    brief.fallback_reason = quota.reason;
     generatedBy = 'fallback';
   } else {
     // Three attempts with backoff before giving up on the model.

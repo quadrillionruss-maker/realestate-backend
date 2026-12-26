@@ -13,7 +13,7 @@
 // as a function), so the rules are unit-tested directly
 // (src/test/logic.test.js, "CSV import wizard").
 
-const { parseAmount } = require('../utils/csv');
+const { moneyCell } = require('../utils/amount');
 const phoneRules = require('../utils/phone');
 
 const MAX_ROWS = 5000;
@@ -43,7 +43,10 @@ function validateCustomerRow(row) {
   if (!fullName) return { error: 'missing required field: name' };
   if (!phoneRaw) return { error: 'missing required field: phone' };
   const parsed = phoneRules.parsePhone(phoneRaw);
-  if (!parsed.valid) return { error: `invalid phone number "${phoneRaw}": ${parsed.message}` };
+  if (!parsed.valid) {
+    const hint = phoneRules.droppedPlusHint(phoneRaw);
+    return { error: `invalid phone number "${phoneRaw}": ${parsed.message}${hint ? ' ' + hint : ''}` };
+  }
   if (email && !EMAIL_RE.test(email)) return { error: `invalid email: "${email}"` };
   // `phone` stays exactly as entered; the normalised form and its state are kept
   // beside it (the database derives the stored columns from `phone` itself).
@@ -58,10 +61,13 @@ function validateUnitRow(row) {
   const priceRaw = text(row?.list_price ?? row?.price, 60);
   if (!unitNumber) return { error: 'missing required field: unit_number' };
   if (!priceRaw) return { error: 'missing required field: price' };
-  const price = parseAmount(priceRaw);
-  if (price == null || price < 0) return { error: `invalid price: "${priceRaw}"` };
-  if (price > 1e13) return { error: `price out of range: "${priceRaw}"` };
-  return { value: { unit_number: unitNumber, block: block || null, list_price: Math.round(price * 100) / 100 } };
+  // The one amount rule for a spreadsheet cell (utils/amount.js): "₦45,000,000" reads, "5E+26",
+  // "-5" and "250000.505" do not. A zero stays allowed here, as it always was for an import.
+  const cell = moneyCell(priceRaw, { field: 'price', allowZero: true });
+  if (!cell.ok) {
+    return { error: cell.reason === 'too_large' ? `price out of range: "${priceRaw}"` : `invalid price: "${priceRaw}" — ${cell.message}` };
+  }
+  return { value: { unit_number: unitNumber, block: block || null, list_price: cell.naira } };
 }
 
 // Validates every row, then drops duplicates — within the file, and against

@@ -70,9 +70,21 @@
     });
   }
 
+  // A role without financial.view (Documentation) is sent null wherever an
+  // amount is withheld, and null used to print "₦0" — false information an
+  // officer could repeat to a buyer (audit C3-L2). Every figure such a role
+  // could be shown is either withheld or summed from withheld values, so for
+  // that role every figure reads "Hidden". Until /auth/me has loaded, and on
+  // pages with no staff session, nothing changes.
+  function moneyHidden() {
+    var user = typeof RE !== 'undefined' && RE && RE.state && RE.state.user;
+    return Boolean(user && Array.isArray(user.permissions) && user.permissions.indexOf('financial.view') === -1);
+  }
+
   // Sign goes before the symbol — "-₦5,000", not "₦-5,000", which reads as a
   // rendering glitch rather than a negative amount.
   function naira(amount) {
+    if (moneyHidden()) return 'Hidden';
     var n = Number(amount || 0);
     return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
   }
@@ -83,6 +95,7 @@
   // beside "₦10k" — the same magnitude formatted two different ways, which
   // reads as a rendering bug. Below ₦1,000 there is nothing to abbreviate.
   function nairaShort(amount) {
+    if (moneyHidden()) return 'Hidden';
     var n = Number(amount || 0);
     var sign = n < 0 ? '-' : '';
     var abs = Math.abs(n);
@@ -106,6 +119,8 @@
 
   function fmtDate(value) {
     if (!value) return '—';
+    // The server's marker for a payment whose date nobody knows (utils/paidDate.js).
+    if (String(value).indexOf('1970-01-01') === 0) return 'Date unknown';
     var d = new Date(value);
     if (isNaN(d.getTime())) return '—';
     return d.toLocaleDateString('en-GB', DATE_FMT);
@@ -255,6 +270,13 @@
     return '<span class="badge ' + esc(value) + '">' + esc(String(value).replace(/_/g, ' ')) + '</span>';
   }
 
+  // An outright sale's status as the API gives it ({key, label}). Labels are the API's, so the
+  // buyer drawer, the reservation list, the dashboard and reports can never word it differently.
+  function outrightBadge(status) {
+    if (!status || !status.key) return '';
+    return '<span class="badge sale-' + esc(status.key) + '">' + esc(status.label) + '</span>';
+  }
+
   function initials(name, email) {
     var source = (name || email || '?').trim();
     var parts = source.split(/[\s@.]+/).filter(Boolean);
@@ -302,9 +324,18 @@
     if (text) { try { body = JSON.parse(text); } catch (e) { body = null; } }
 
     if (!res.ok) {
+      // A plan refusal ('plan_feature_locked' / 'plan_limit_reached') is a 403 with a stable
+      // code. The sentence in `error` is written for the person; the banner is re-read so it
+      // says what the server now says.
+      if (body && /^plan_/.test(body.code || '')) { try { setTimeout(function () { RE.refreshPlan(true); }, 0); } catch (e) { /* the banner is a convenience */ } }
+      // Audit C1-L15: the workspace requires two-factor sign-in and this account has none.
+      if (res.status === 403 && body && body.code === 'TWO_FACTOR_REQUIRED' && RE.state.user) {
+        RE.state.user.two_factor_required = true;
+        try { renderTwoFactorBanner(RE.state.user); } catch (e) { /* the banner is a convenience */ }
+      }
       throw Object.assign(
         new Error((body && body.error) || 'Request failed (' + res.status + ')'),
-        { status: res.status, body: body }
+        { status: res.status, body: body, code: body && body.code }
       );
     }
     return body;
@@ -509,7 +540,9 @@
         if (notice.scrollIntoView) notice.scrollIntoView({ block: 'nearest' });
       } finally {
         delete form.dataset.submitting;
-        if (submit) { submit.classList.remove('is-working'); submit.disabled = false; }
+        // data-locked: a step that may not be submitted (an import that will not fit the
+        // plan) says so here; without it this line re-enabled the button it had disabled.
+        if (submit) { submit.classList.remove('is-working'); submit.disabled = submit.dataset.locked === 'true'; }
       }
     });
 
@@ -633,6 +666,9 @@
     var out = {};
     qsa('[name]', form).forEach(function (field) {
       if (field.type === 'checkbox') out[field.name] = field.checked;
+      // A money field is read exactly as typed — no trim, no Number() — so AmountRule judges the
+      // real text ("5e26" stays "5e26" and is refused; it never becomes a number on the way).
+      else if (field.hasAttribute && field.hasAttribute('data-money')) out[field.name] = field.value;
       else if (field.type === 'number') out[field.name] = field.value === '' ? null : Number(field.value);
       else out[field.name] = field.value.trim();
     });
@@ -1073,6 +1109,7 @@
       await screen.render(view, route.params, route.query);
       if (seq !== renderSeq) return; // a newer navigation owns the page now
       applyDynamicStyles(view);
+      refreshPlan(false);   // throttled: the limit banner follows what was just added
       if (isSameScreen) {
         // After the DOM is replaced the document may briefly be shorter than it
         // was, which clamps the scroll. Restore on the next frame, once layout
@@ -1082,6 +1119,9 @@
     } catch (err) {
       if (seq !== renderSeq) return;
       if (err.status === 401) return; // signOut already handled it
+      if (err.status === 403 && err.body && err.body.code === 'plan_feature_locked') { lockedPage(view, err.body); return; }
+      if (err.status === 403 && err.body && err.body.code === 'forbidden') { notForRole(view); return; }
+      if (err.status === 403 && err.body && err.body.code === 'TWO_FACTOR_REQUIRED') { twoFactorRequiredPage(view, err.body); return; }
       renderFailure(view, err, route.name);
     }
 
@@ -1202,6 +1242,48 @@
     });
   }
 
+  // A screen this role may not open, reached by typing or pasting its address
+  // (audit C3-L5). The server's refusal is right; what the page showed was not:
+  // "Could not load this screen", a retry button that can never work, and an
+  // error logged as if something had broken. Nothing is retried or reported —
+  // this is the permission model working.
+  function notForRole(view) {
+    var me = RE.state.user || {};
+    var roleName = me.role_label || 'your role';
+    view.innerHTML =
+      '<div class="page-head"><div>' +
+        '<div class="page-title">Not available for your role</div>' +
+        '<div class="page-sub">' + esc(roleName) + ' cannot open this screen. If you need it, ask the workspace owner.</div>' +
+      '</div></div>' +
+      '<div class="btn-row"><a class="btn primary" href="#/dashboard">Go to the dashboard</a></div>';
+  }
+
+  // Audit C1-L15: the workspace requires two-factor sign-in and this account has none yet.
+  // Every workspace request answers 403 TWO_FACTOR_REQUIRED until it is on; the account
+  // (and its 2FA setup) is still reachable.
+  function twoFactorRequiredPage(view, body) {
+    view.innerHTML =
+      '<div class="page-head"><div>' +
+        '<div class="page-title">Two-factor sign-in required</div>' +
+        '<div class="page-sub">' + esc((body && body.error) || 'This workspace requires two-factor sign-in.') + '</div>' +
+      '</div></div>' +
+      '<div class="btn-row"><button class="btn primary" type="button" id="btn-twofactor-page">Set up two-factor sign-in</button></div>';
+    var btn = qs('#btn-twofactor-page', view);
+    if (btn) btn.addEventListener('click', function () { RE.twoFactorModal(RE.state.user || {}); });
+  }
+
+  function renderTwoFactorBanner(me) {
+    var box = el('twofactor-banner');
+    if (!box) return;
+    if (!me || !me.two_factor_required || me.totp_enabled) { box.hidden = true; box.textContent = ''; return; }
+    box.hidden = false;
+    box.innerHTML = '<span class="plan-banner-text"><b>Two-factor sign-in required.</b> This workspace requires it, and it is not on for your account yet. ' +
+      'Nothing in the workspace opens until it is.</span> ' +
+      '<button class="btn" type="button" id="btn-twofactor-banner">Set up two-factor sign-in</button>';
+    var btn = qs('#btn-twofactor-banner', box);
+    if (btn) btn.addEventListener('click', function () { RE.twoFactorModal(RE.state.user || {}); });
+  }
+
   function go(hash) {
     if (window.location.hash === hash) renderRoute();
     else window.location.hash = hash;
@@ -1214,7 +1296,9 @@
   async function refreshCounts() {
     try {
       var results = await Promise.all([
-        api('/dashboard/at-risk'),
+        // Sales Executives and Documentation do not hold atRisk.read; asking is a certain 403,
+        // which also took the other two counts down with it.
+        can('atRisk.read') ? api('/dashboard/at-risk') : Promise.resolve([]),
         api('/tasks?status=open'),
         // PROMPT 8 — Unified Approval/Workflow Engine. Only fetched when the
         // role can actually see the queue (approvals.view, DIRECTORS) — a
@@ -1348,7 +1432,7 @@
   }
 
   // ── Gate ──────────────────────────────────────────────────────────────
-  var gateForms = ['form-login', 'form-register', 'form-forgot', 'form-reset', 'form-2fa'];
+  var gateForms = ['form-login', 'form-register', 'form-forgot', 'form-reset', 'form-2fa', 'form-google-terms'];
 
   function showGateForm(id) {
     gateForms.forEach(function (formId) { el(formId).hidden = formId !== id; });
@@ -1414,16 +1498,7 @@
         // when the link named an address that already has an account.
         // Registering with an invited address already joins server-side
         // (POST /register), so this is the one path that still needs it.
-        if (pendingInviteToken) {
-          try {
-            var accepted = await authApi.post('/invite/accept', { token: pendingInviteToken });
-            setWorkspace(accepted.team_id);
-            window.location.hash = '#/dashboard';
-          } catch (err) {
-            toast(err.message, 'err');
-          }
-          pendingInviteToken = null;
-        }
+        await acceptPendingInvite();
 
         await enterApp();
       } catch (err) {
@@ -1468,16 +1543,7 @@
         el('tfa-login-code').value = '';
         pendingTwoFactorToken = null;
 
-        if (pendingInviteToken) {
-          try {
-            var accepted = await authApi.post('/invite/accept', { token: pendingInviteToken });
-            setWorkspace(accepted.team_id);
-            window.location.hash = '#/dashboard';
-          } catch (err) {
-            toast(err.message, 'err');
-          }
-          pendingInviteToken = null;
-        }
+        await acceptPendingInvite();
 
         await enterApp();
       } catch (err) {
@@ -1491,6 +1557,37 @@
     el('link-2fa-cancel').addEventListener('click', function () {
       pendingTwoFactorToken = null;
       gateError('tfa-login-error', '');
+      showGateForm('form-login');
+    });
+
+    // Continuing with Google after the server asked for the Terms (audit
+    // C1-H4). The credential Google handed over is reused once, then dropped.
+    el('form-google-terms').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      var button = el('google-terms-submit');
+      if (button.disabled) return;
+      gateError('google-terms-error', '');
+      if (!el('google-accept-terms').checked) {
+        gateError('google-terms-error', 'Please accept the Terms & Conditions and Privacy Policy to continue.');
+        return;
+      }
+      if (!pendingGoogleCredential) {
+        showGateForm('form-login');
+        return;
+      }
+      button.disabled = true;
+      button.classList.add('is-working');
+      try {
+        await signInWithGoogle(pendingGoogleCredential, true);
+      } finally {
+        button.disabled = false;
+        button.classList.remove('is-working');
+      }
+    });
+
+    el('link-google-terms-cancel').addEventListener('click', function () {
+      pendingGoogleCredential = null;
+      gateError('google-terms-error', '');
       showGateForm('form-login');
     });
 
@@ -1520,13 +1617,22 @@
           email: el('reg-email').value.trim(),
           password: el('reg-password').value,
           accepted_terms: true,
+          // Set when they opened an invitation link: the new account joins that workspace in the
+          // same request. Without it the account is created and joins nothing (audit C2-L7).
+          invite_token: pendingInviteToken || undefined,
         });
         setToken(result.token);
         el('reg-password').value = '';
-        // No verification step — registration signs them straight in.
-        await enterApp();
+        var joined = result.joined_workspaces && result.joined_workspaces[0];
+        if (joined) setWorkspace(joined.team_id);
+        pendingInviteToken = null;
+        // No verification step — registration signs them straight in. A new workspace then
+        // waits for approval (migrations/134): enterApp shows the waiting screen instead.
+        if (!(await enterApp())) return;
         toast('Welcome to Archta.', 'ok');
-        go('#/dashboard');
+        if (result.invite_error) toast(result.invite_error, 'err');
+        if (result.granted_branch) toast('You can now see ' + result.granted_branch + ' on the group dashboard.', 'ok');
+        go(result.granted_branch ? '#/group' : '#/dashboard');
       } catch (err) {
         gateError('reg-error', err.message);
       } finally {
@@ -1589,17 +1695,72 @@
   // Google Identity Services. Loaded only if the server reports a client id,
   // so a deployment without Google configured pulls no third-party script
   // at all rather than rendering a button that cannot work.
+  // Google sign-in is held to the password sign-in's rules (audit C1-H4): the
+  // server may answer with a 2FA step (requires_2fa, the same form-2fa the
+  // password path uses), ask for the Terms first (TERMS_REQUIRED, form-google-
+  // terms), or refuse to attach Google to an existing password account
+  // (GOOGLE_LINK_REQUIRED — the message says to sign in with the password and
+  // link Google from Your account).
+  var pendingGoogleCredential = null;
+
+  async function signInWithGoogle(credential, acceptedTerms) {
+    gateError('login-error', '');
+    gateError('google-terms-error', '');
+    try {
+      var result = await authApi.post('/google', {
+        credential: credential,
+        accepted_terms: acceptedTerms ? true : undefined,
+        // Read by the server only when this creates an account (the same rule
+        // as registering from an invitation link).
+        invite_token: pendingInviteToken || undefined,
+      });
+      pendingGoogleCredential = null;
+
+      if (result.requires_2fa) {
+        pendingTwoFactorToken = result.partial_token;
+        showGateForm('form-2fa');
+        return;
+      }
+
+      setToken(result.token);
+      var joined = result.joined_workspaces && result.joined_workspaces[0];
+      if (joined) setWorkspace(joined.team_id);
+      // A new account used the link at sign-up; an existing one presents it now.
+      if (result.created) pendingInviteToken = null;
+      await acceptPendingInvite();
+      if (!(await enterApp())) return;
+      if (result.created) toast('Welcome to Archta.', 'ok');
+      if (result.invite_error) toast(result.invite_error, 'err');
+      if (result.granted_branch) {
+        toast('You can now see ' + result.granted_branch + ' on the group dashboard.', 'ok');
+        go('#/group');
+      }
+    } catch (err) {
+      if (err.code === 'TERMS_REQUIRED' && !acceptedTerms) {
+        pendingGoogleCredential = credential;
+        el('google-accept-terms').checked = false;
+        showGateForm('form-google-terms');
+        return;
+      }
+      if (acceptedTerms) {
+        gateError('google-terms-error', err.message);
+        return;
+      }
+      showGateForm('form-login');
+      gateError('login-error', err.message);
+    }
+  }
+
+  // One Google callback for the page. While the account dialog is linking
+  // Google it takes the credential (googleLinkHandler); otherwise it signs in.
+  var googleLinkHandler = null;
+
   function mountGoogle(clientId) {
     if (!clientId) return;
 
-    window.__archtaGoogle = async function (response) {
-      try {
-        var result = await authApi.post('/google', { credential: response.credential });
-        setToken(result.token);
-        await enterApp();
-      } catch (err) {
-        gateError('login-error', err.message);
-      }
+    window.__archtaGoogle = function (response) {
+      if (googleLinkHandler) return googleLinkHandler(response.credential);
+      return signInWithGoogle(response.credential, false);
     };
 
     var script = document.createElement('script');
@@ -1641,6 +1802,131 @@
   function can(action) {
     var perms = RE.state.user && RE.state.user.permissions;
     return Array.isArray(perms) && perms.indexOf(action) !== -1;
+  }
+
+  // ── Plan ──────────────────────────────────────────────────────────────
+  // GET /auth/me carries `plan`: { plan, plan_label, status, grace_ends_on, features,
+  // unlocked_by } — flags and a status, never a count or a price. Like can(), this is
+  // PRESENTATION: it decides what to draw (a lock, a notice). The server refuses the same
+  // request itself with plan_feature_locked / plan_limit_reached.
+  //   hasFeature(key)      an ACTION on it is allowed right now (false while lapsed too)
+  //   planIncludes(key)    the plan includes it (true while lapsed: reading still works)
+  //   planRequired(key)    the label of the plan that unlocks it, or null
+  var PLAN_LABELS = { starter: 'Starter', growth: 'Growth', enterprise: 'Enterprise', pilot: 'Pilot' };
+  function planSummary() { return (RE.state.user && RE.state.user.plan) || null; }
+  function hasFeature(key) {
+    var p = planSummary();
+    if (!p || !p.features || !(key in p.features)) return true; // no summary: let the server decide
+    return p.features[key] === true;
+  }
+  function planIncludes(key) {
+    var p = planSummary();
+    return !(p && p.unlocked_by && key in p.unlocked_by);
+  }
+  function planRequired(key) {
+    var p = planSummary();
+    var need = p && p.unlocked_by && p.unlocked_by[key];
+    return need ? (PLAN_LABELS[need] || need) : null;
+  }
+  // " and above", except after the top plan.
+  function andAbove(need) { return need === PLAN_LABELS.enterprise ? '' : ' and above'; }
+  // "Unlocked on Growth" — one sentence, no price, no button.
+  function lockLine(key, label) {
+    var need = planRequired(key);
+    return esc(label || 'This') + (need ? ' is part of the ' + need + ' plan' + andAbove(need) + '.' : ' is not available on your plan.');
+  }
+  // A whole screen that the plan does not include (or a lapsed workspace may not use).
+  function lockedPage(view, info) {
+    var key = info && info.feature;
+    var need = (info && info.required_plan && (PLAN_LABELS[info.required_plan] || info.required_plan)) || planRequired(key);
+    var lapsed = info && info.reason === 'lapsed';
+    view.innerHTML =
+      '<div class="page-head"><div><div class="page-title">' + esc(lapsed ? 'Paused while your subscription is lapsed' : (need ? 'Unlocked on ' + need : 'Not available on your plan')) + '</div>' +
+      '<div class="page-sub">' + esc((info && info.error) || '') + '</div></div></div>' +
+      '<div class="card"><div class="card-body">' +
+        emptyState(lapsed ? 'This is paused, not lost' : 'Not part of your plan',
+          lapsed ? 'Everything you have is still here and payments and receipts still work. Contact Archta to renew.'
+                 : 'Everything you already have stays available. ' + (need ? 'This is part of ' + need + andAbove(need) + ' — contact Archta to change your plan.' : ''),
+          '<a class="btn" href="#/dashboard">Back to Command Center</a>') +
+      '</div></div>';
+  }
+
+  // Audit C1-M13: an Archta administrator's impersonation session says so, on every screen,
+  // with when it ends. Set from /auth/me (server-decided; never from the token in the browser).
+  var impersonationTimer = null;
+  function renderImpersonationBanner(imp) {
+    var box = el('impersonation-banner');
+    if (!box) return;
+    if (impersonationTimer) { clearInterval(impersonationTimer); impersonationTimer = null; }
+    if (!imp || !imp.active) { box.hidden = true; box.textContent = ''; return; }
+    var ends = Date.parse(imp.expires_at || '');
+    function paint() {
+      var left = Number.isFinite(ends) ? Math.max(0, Math.ceil((ends - Date.now()) / 60000)) : null;
+      box.innerHTML = '<span class="impersonation-banner-text"><b>Administrator session.</b> An Archta administrator is signed in as ' +
+        esc(imp.owner_email || 'the workspace owner') + '. Everything done here is recorded as the administrator\'s. ' +
+        'Password, email, two-factor sign-in and ownership cannot be changed.</span>' +
+        (left === null ? '' : ' <span class="impersonation-banner-time">' + (left ? 'Ends in ' + left + ' min' : 'Ended — sign in again') + '</span>');
+    }
+    box.hidden = false;
+    paint();
+    impersonationTimer = setInterval(paint, 30000);
+  }
+
+  // The strip across the top. Everyone sees grace and lapsed (from /auth/me); the people who
+  // may read the plan also see a limit at 80% / 100% (from GET /plan, which carries counts).
+  var planFetchedAt = 0;
+  var PLAN_REFRESH_MS = 20000;
+  function renderPlanBanner(banner) {
+    var box = el('plan-banner');
+    if (!box) return;
+    if (!banner) { box.hidden = true; box.textContent = ''; return; }
+    box.hidden = false;
+    box.className = 'plan-banner ' + (banner.tone === 'danger' ? 'is-danger' : 'is-warn');
+    box.innerHTML = '<span class="plan-banner-text">' + esc(banner.message) + '</span>' +
+      (can('plan.read') ? ' <a class="plan-banner-link" href="#/plan">Plan and usage</a>' : '');
+  }
+  async function refreshPlan(force) {
+    if (!RE.state.user) return;
+    var now = Date.now();
+    if (!force && now - planFetchedAt < PLAN_REFRESH_MS) return;
+    planFetchedAt = now;
+    try {
+      if (can('plan.read')) {
+        var d = await api('/plan');
+        RE.state.planDetail = d;
+        // keep the flags the rest of the page reads in step with what the server just said
+        var p = planSummary();
+        if (p) {
+          p.status = d.status;
+          p.grace_ends_on = d.grace_ends_on;
+        }
+        renderPlanBanner(d.banner);
+      } else {
+        var s = planSummary();
+        var st = s && s.status;
+        renderPlanBanner(st === 'lapsed'
+          ? { tone: 'danger', message: 'Your workspace\'s subscription has lapsed. You can still see everything, record payments and issue receipts; adding new buyers, team members and projects is paused until it is renewed.' }
+          : st === 'grace'
+            ? { tone: 'warn', message: 'Your workspace\'s subscription renewal is overdue' + (s.grace_ends_on ? '. Everything keeps working until ' + s.grace_ends_on : '') + '.' }
+            : null);
+      }
+    } catch (err) { /* a banner is a convenience; never let it break a screen */ }
+  }
+
+  // Nav items for features the plan does not include get a small tag with the plan that
+  // unlocks them. They stay clickable: the screen explains, it never just vanishes.
+  var NAV_FEATURE = { velocity: 'salesVelocity', escrow: 'escrow', group: 'groupDashboards', campaigns: null };
+  function applyPlanToNav() {
+    qsa('[data-nav]').forEach(function (link) {
+      var key = NAV_FEATURE[link.dataset.nav];
+      var tag = link.querySelector('.plan-tag');
+      var need = key && !planIncludes(key) ? planRequired(key) : null;
+      if (!need) { if (tag) tag.remove(); link.classList.remove('is-plan-locked'); return; }
+      link.classList.add('is-plan-locked');
+      if (!tag) { tag = document.createElement('span'); tag.className = 'plan-tag'; link.appendChild(tag); }
+      tag.textContent = need;
+      tag.title = 'Part of the ' + need + ' plan' + andAbove(need);
+    });
   }
 
   // Which top-level nav items each role sees, straight out of the product
@@ -1770,6 +2056,16 @@
     banner.classList.toggle('hidden', !isRep || navigator.onLine);
     if (isRep && RE.offlineQueue) RE.offlineQueue.refreshSyncBadge();
     else syncBadge.classList.add('hidden');
+    // Entries queued before they carried a user and a workspace cannot be
+    // matched to anyone: removed, never replayed under this session (C3-H1).
+    if (RE.offlineQueue) {
+      RE.offlineQueue.discardUnstamped().then(function (count) {
+        // A rep's own entries kept from an earlier session go out now, not only
+        // at the next "online" event a connected device may never fire.
+        if (isRep && navigator.onLine) RE.offlineQueue.syncQueue(onQueueItemSynced, onQueueItemFailed);
+        if (count) toast(plural(count, 'unsent offline item') + ' from before this update could not be matched to an account and ' + (count === 1 ? 'was' : 'were') + ' removed. Re-enter ' + (count === 1 ? 'it' : 'them') + ' if needed.', 'err');
+      }).catch(function () { /* no IndexedDB: nothing was queued */ });
+    }
 
     if (offlineModeWired) return;
     offlineModeWired = true;
@@ -1791,13 +2087,41 @@
 
     syncBadge.addEventListener('click', function () {
       if (!RE.offlineQueue) return;
-      RE.offlineQueue.getAll().then(function (all) {
+      RE.offlineQueue.mine().then(function (all) {
         var failed = all.filter(function (e) { return e.status === 'failed'; });
         if (!failed.length) return;
         toast('Retrying ' + plural(failed.length, 'submission') + '…', 'ok');
         failed.forEach(function (entry) { RE.offlineQueue.retryEntry(entry.id, onQueueItemSynced, onQueueItemFailed); });
       });
     });
+  }
+
+  // ── Whose offline data (audit C3-M1) ─────────────────────────────────
+  // The service worker caches a Sales Executive's own lists for offline use,
+  // keyed by user and workspace. It learns who is signed in from here, and
+  // that they signed out. The page also deletes the data caches itself for
+  // anyone who is not a rep and at sign-out, so nothing depends on the worker
+  // being awake to hear it.
+  function tellServiceWorker(message) {
+    try {
+      if (!('serviceWorker' in navigator)) return;
+      navigator.serviceWorker.ready.then(function (registration) {
+        if (registration.active) registration.active.postMessage(message);
+      }).catch(function () { /* no worker: nothing cached */ });
+    } catch (e) { /* no-op outside a real browser */ }
+  }
+  function deleteOfflineData() {
+    try {
+      if (!window.caches) return;
+      caches.keys().then(function (names) {
+        names.filter(function (n) { return /^archta-data-/.test(n); }).forEach(function (n) { caches.delete(n); });
+      }).catch(function () {});
+    } catch (e) { /* no Cache Storage */ }
+  }
+  function announceSession(me) {
+    if (!me) return;
+    tellServiceWorker({ type: 'archta-session', session: { user_id: String(me.id || ''), workspace_id: String(me.organization_id || ''), role: String(me.role || '') } });
+    if (me.role !== 'sales_rep') deleteOfflineData();
   }
 
   function onQueueItemSynced(entry) {
@@ -1819,12 +2143,27 @@
       return;
     }
 
+    // Sign-up approval (migrations/134): this person's own workspace is still waiting for the
+    // platform operator (or was refused). Every workspace request would be a 403, so the app
+    // does not open at all; the waiting screen stands in for it.
+    if (me.signup_pending || me.signup_rejected) {
+      showWaiting(me);
+      return false;
+    }
+    RE.state.waiting = null;
+    el('waiting').hidden = true;
+
     RE.state.user = me;
+    renderImpersonationBanner(me.impersonation);
+    renderTwoFactorBanner(me);
     applyNavForRole(me.role);
+    applyPlanToNav();
+    refreshPlan(true);
     renderWorkspaceSwitcher(me);
     renderGroupLink(me);
     renderWhoBlock(me);
     setUpOfflineMode(me.role);
+    announceSession(me);
 
     el('dateline').textContent = new Date().toLocaleDateString('en-NG', {
       weekday: 'long', day: 'numeric', month: 'long',
@@ -1857,6 +2196,39 @@
     refreshCounts();
     refreshNotifBell();
     initAiAssistant();
+    return true;
+  }
+
+  // The waiting screen. RE.state.user stays null, so renderRoute and every screen stay idle;
+  // RE.state.waiting keeps /auth/me's answer for "Check again" and for signing out.
+  function showWaiting(me) {
+    RE.state.user = null;
+    RE.state.waiting = me;
+    el('gate').hidden = true;
+    el('app').hidden = true;
+    syncBottomNav();
+    var rejected = Boolean(me.signup_rejected);
+    el('waiting-title').textContent = rejected ? 'Your sign-up was not approved' : 'Waiting for approval';
+    el('waiting-text').textContent = rejected
+      ? 'Your request for an Archta workspace was not approved. If you think this is a mistake, contact Archta support.'
+      : 'Your account is ready, and your workspace is waiting for approval by the Archta team. We will email you when it is approved. Until then you can sign in, but not add anything.';
+    el('waiting-who').textContent = 'Signed in as ' + (me.email || '');
+    el('btn-waiting-check').hidden = rejected;
+    el('waiting').hidden = false;
+  }
+
+  function wireWaiting() {
+    el('btn-waiting-check').addEventListener('click', async function () {
+      var button = el('btn-waiting-check');
+      button.disabled = true;
+      try {
+        var opened = await enterApp();
+        if (!opened && RE.state.waiting) toast('Not approved yet. We will email you when it is.', 'ok');
+      } finally {
+        button.disabled = false;
+      }
+    });
+    el('btn-waiting-signout').addEventListener('click', function () { signOut(); });
   }
 
   // Set whenever showGate() blanks a real route out of the address bar —
@@ -1866,6 +2238,8 @@
 
   function showGate() {
     RE.state.user = null;
+    RE.state.waiting = null;
+    el('waiting').hidden = true;
 
     var priorHash = window.location.hash;
 
@@ -1896,9 +2270,15 @@
     // is not a security hole — the token itself is about to be discarded
     // client-side, and the row simply ages out of "last used" on the
     // Sessions screen instead of showing revoked_at.
-    if (RE.state.user && RE.state.user.current_session_id) {
-      api('/auth/sessions/' + RE.state.user.current_session_id, { method: 'DELETE' }).catch(function () {});
+    // /api/auth/sessions/:id, not /api/re/... — the workspace prefix here meant the session was
+    // never actually ended on the server (a 404 nobody saw, because this is not awaited).
+    var signedIn = RE.state.user || RE.state.waiting;
+    if (signedIn && signedIn.current_session_id) {
+      authApi('/sessions/' + signedIn.current_session_id, { method: 'DELETE', noAuthRedirect: true }).catch(function () {});
     }
+    RE.state.waiting = null;
+    var waitingBox = el('waiting');
+    if (waitingBox) waitingBox.hidden = true;
 
     setToken(null);
     RE.state.user = null;
@@ -1916,6 +2296,15 @@
     el('search-input').value = '';
     el('view').innerHTML = '';     // never leave one user's data behind the gate
 
+    // Offline copies of a rep's lists do not outlive the session (C3-M1).
+    tellServiceWorker({ type: 'archta-signout' });
+    deleteOfflineData();
+
+    // The queue stays on the device for its owner; its badge does not stay up
+    // for whoever signs in next (C3-H1).
+    var syncBadge = el('sync-status');
+    if (syncBadge) syncBadge.classList.add('hidden');
+
     showGate();
     if (message) gateError('login-error', message);
   }
@@ -1927,6 +2316,115 @@
   // notification routing) lives under Settings in the sidebar nav instead;
   // the two are deliberately disjoint, so this modal has zero overlap with
   // that screen. See CLAUDE.md's "Personal account vs. workspace settings".
+
+  function googleStateText(me) {
+    if (me.google_linked) {
+      return me.has_password
+        ? 'Linked. You can sign in with Google or your password.'
+        : 'Google is how you sign in. Set a password before unlinking it.';
+    }
+    return 'Not linked. Linking needs your password' + (me.totp_enabled ? ' and a current code' : '') + '.';
+  }
+
+  // Linking or unlinking Google (audit C1-H4). Linking asks for the current
+  // password and, with 2FA on, a code; the credential the Google button returns
+  // is sent only together with them. The server checks
+  // all of it again (authService.linkGoogle) — this dialog is only the form.
+  function googleLinkModal(me, onChanged) {
+    if (me.google_linked) {
+      if (!me.has_password) {
+        toast('Set a password first. Without Google or a password there would be no way to sign in.', 'err');
+        return;
+      }
+      modal({
+        title: 'Unlink Google',
+        allowStack: true,
+        body:
+          '<p class="page-sub mb-2">You will sign in with your email and password only.</p>' +
+          '<div class="field"><label for="google-unlink-password">Current password</label>' +
+            '<input class="input" id="google-unlink-password" type="password" autocomplete="current-password" required></div>',
+        submitLabel: 'Unlink Google',
+        onSubmit: async function (form, close) {
+          var password = qs('#google-unlink-password', form).value;
+          if (!password) throw new Error('Enter your current password.');
+          await authApi(
+            '/me/google',
+            { method: 'DELETE', body: JSON.stringify({ current_password: password }), noAuthRedirect: true }
+          );
+          me.google_linked = false;
+          close();
+          onChanged();
+          toast('Google is no longer linked.', 'ok');
+        },
+      });
+      return;
+    }
+
+    if (!me.has_password) {
+      toast('Set a password first, then link Google.', 'err');
+      return;
+    }
+    if (!window.google || !window.google.accounts) {
+      toast('Google sign-in did not load on this page. Reload and try again.', 'err');
+      return;
+    }
+
+    var dialog = modal({
+      title: 'Link Google account',
+      allowStack: true,
+      body:
+        '<p class="page-sub mb-2">Confirm it is you, then choose the Google account for ' + esc(me.email) + '.</p>' +
+        '<div class="field"><label for="google-link-password">Current password</label>' +
+          '<input class="input" id="google-link-password" type="password" autocomplete="current-password" required></div>' +
+        (me.totp_enabled
+          ? '<div class="field"><label for="google-link-code">Authenticator code or backup code</label>' +
+              '<input class="input mono" id="google-link-code" autocomplete="one-time-code" autocapitalize="characters" ' +
+                'maxlength="11" placeholder="123456 or ABCDE-12345" required></div>'
+          : '') +
+        '<p class="field-error hidden" id="google-link-error" role="alert"></p>' +
+        '<div id="google-link-slot"></div>',
+      cancelLabel: 'Close',
+      onSubmit: function () {},
+      onClose: function () { googleLinkHandler = null; },
+    });
+
+    var errorNode = qs('#google-link-error', dialog.root);
+    function showError(message) {
+      errorNode.textContent = message || '';
+      errorNode.classList.toggle('hidden', !message);
+    }
+
+    googleLinkHandler = async function (credential) {
+      showError('');
+      var password = qs('#google-link-password', dialog.root).value;
+      var codeField = qs('#google-link-code', dialog.root);
+      if (!password) { showError('Enter your current password first.'); return; }
+      if (codeField && !codeField.value.trim()) { showError('Enter the code from your authenticator app first.'); return; }
+      try {
+        await authApi.post('/me/google', {
+          credential: credential,
+          current_password: password,
+          code: codeField ? codeField.value.trim() : undefined,
+        });
+        me.google_linked = true;
+        dialog.close();
+        onChanged();
+        toast('Google is linked. You can now sign in with it.', 'ok');
+      } catch (err) {
+        showError(err.message);
+      }
+    };
+
+    var slot = qs('#google-link-slot', dialog.root);
+    window.google.accounts.id.renderButton(slot, {
+      theme: 'outline',
+      size: 'large',
+      width: Math.max(200, Math.min(400, Math.round(slot.getBoundingClientRect().width) || 300)),
+      text: 'continue_with',
+      shape: 'rectangular',
+    });
+  }
+
   function openAccountModal() {
     var me = RE.state.user;
     if (!me) return;
@@ -1958,19 +2456,29 @@
           '<input class="input" id="acc-new" type="password" autocomplete="new-password" placeholder="At least 9 characters"></div>' +
         '<button class="btn" type="button" id="btn-change-password">Change password</button>' +
 
-        // SECTION 2 — owner role only, same gate routes/auth.js's own
-        // 2fa/* routes enforce server-side; this is presentation only, the
-        // usual rule (CLAUDE.md: hiding a button is never the real gate).
-        (me.role === 'owner'
+        // SECTION 2 — every role (audit C1-L15); an owner can require it for the
+        // workspace (Settings → Team → Security).
+        '<div class="divider"></div>' +
+        '<div class="field"><label>Two-factor authentication</label>' +
+          '<p class="field-hint mb-1">' +
+            (me.totp_enabled
+              ? 'Enabled — an authenticator app code is required every time you sign in.'
+              : (me.require_2fa
+                ? 'Required by this workspace, and not on yet. Nothing in the workspace opens until it is.'
+                : 'Not enabled. Adds a second step to sign-in using an authenticator app.')) +
+          '</p>' +
+          '<button class="btn" type="button" id="btn-manage-2fa">' +
+            (me.totp_enabled ? 'Manage 2FA' : 'Enable 2FA') +
+          '</button></div>' +
+
+        // Google sign-in, only where the server offers it (audit C1-H4):
+        // linking needs the password and 2FA, never just this open session.
+        (RE.state.config && RE.state.config.google_client_id
           ? '<div class="divider"></div>' +
-            '<div class="field"><label>Two-factor authentication</label>' +
-              '<p class="field-hint mb-1">' +
-                (me.totp_enabled
-                  ? 'Enabled — an authenticator app code is required every time you sign in.'
-                  : 'Not enabled. Adds a second step to sign-in using an authenticator app.') +
-              '</p>' +
-              '<button class="btn" type="button" id="btn-manage-2fa">' +
-                (me.totp_enabled ? 'Manage 2FA' : 'Enable 2FA') +
+            '<div class="field"><label>Google sign-in</label>' +
+              '<p class="field-hint mb-1" id="acc-google-state">' + googleStateText(me) + '</p>' +
+              '<button class="btn" type="button" id="btn-google-link">' +
+                (me.google_linked ? 'Unlink Google' : 'Link Google account') +
               '</button></div>'
           : '') +
 
@@ -2115,6 +2623,17 @@
       });
     }
 
+    var googleButton = qs('#btn-google-link', m.root);
+    if (googleButton) {
+      googleButton.addEventListener('click', function () {
+        googleLinkModal(me, function () {
+          var state = qs('#acc-google-state', m.root);
+          if (state) state.textContent = googleStateText(me);
+          googleButton.textContent = me.google_linked ? 'Unlink Google' : 'Link Google account';
+        });
+      });
+    }
+
     onClick(m.root, '#btn-manage-sessions', async function () {
       await RE.sessionsModal();
     });
@@ -2128,6 +2647,7 @@
   // ── Boot ──────────────────────────────────────────────────────────────
   async function boot() {
     wireGate();
+    wireWaiting();
     wireSearch();
     wireCallLinks();
     wireNotifBell();
@@ -2178,12 +2698,37 @@
     else showGate();
   }
 
-  // Not consumed inline here for a signed-out visitor — registering with the
-  // invited address already joins them server-side (POST /register calls
-  // inviteService.claimPendingInvites by email), so the only case this
-  // variable is actually used for is somebody who already has an account and
-  // needs to sign in before POST /invite/accept can attach it to them.
+  // Not consumed inline here for a signed-out visitor — registering with the link
+  // (invite_token) joins them server-side in the same request, so the only case this
+  // variable is actually used for is somebody who already has an account and needs to
+  // sign in — with the invited address (audit C1-L14) — before POST /invite/accept
+  // can attach it to them.
   var pendingInviteToken = null;
+
+  // Where an accepted link lands. A team invitation switches to that workspace; a branch
+  // access link is no membership, so it only opens the group dashboard.
+  function showAccepted(accepted) {
+    if (accepted.kind === 'branch_access') {
+      window.location.hash = '#/group';
+      toast('You can now see ' + accepted.branch_name + ' on the group dashboard.', 'ok');
+      return;
+    }
+    setWorkspace(accepted.team_id);
+    window.location.hash = '#/dashboard';
+  }
+
+  // Signing in (password, two-factor or Google) after opening an invitation link: the link is
+  // what grants the seat, so it is presented now that there is an account to give it to.
+  async function acceptPendingInvite() {
+    if (!pendingInviteToken) return;
+    try {
+      var accepted = await authApi.post('/invite/accept', { token: pendingInviteToken });
+      showAccepted(accepted);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+    pendingInviteToken = null;
+  }
 
   // SECTION 2 — the partial_token POST /login hands back when the account
   // signing in has 2FA on. Lives only in this tab, only until form-2fa's
@@ -2208,10 +2753,9 @@
     if (token) {
       try {
         var accepted = await authApi.post('/invite/accept', { token: inviteToken });
-        setWorkspace(accepted.team_id);
-        window.location.hash = '#/dashboard';
+        showAccepted(accepted);
         await enterApp();
-        toast(accepted.already_member ? 'You are already in that workspace.' : 'Joined the workspace.', 'ok');
+        if (accepted.kind !== 'branch_access') toast(accepted.already_member ? 'You are already in that workspace.' : 'Joined the workspace.', 'ok');
       } catch (err) {
         await enterApp();
         toast(err.message, 'err');
@@ -2251,7 +2795,7 @@
     } else {
       showGateForm('form-register');
       el('reg-email').value = preview.email || '';
-      el('gate-register-sub').textContent = invitedAs + ' Create your account to join.';
+      el('gate-register-sub').textContent = invitedAs + ' Create your account to join, or sign in if you already have one.';
     }
   }
 
@@ -2264,6 +2808,12 @@
     screens: {},
     state: { user: null, config: {} },
     can: can,
+    hasFeature: hasFeature,
+    planIncludes: planIncludes,
+    planRequired: planRequired,
+    lockLine: lockLine,
+    lockedPage: lockedPage,
+    refreshPlan: refreshPlan,
 
     go: go,
     reload: reload,
@@ -2273,6 +2823,7 @@
     esc: esc,
     naira: naira,
     nairaShort: nairaShort,
+    moneyHidden: moneyHidden,
     plural: plural,
     fmtDate: fmtDate,
     fmtDateTime: fmtDateTime,
@@ -2280,11 +2831,13 @@
     todayISO: todayISO,
     initials: initials,
     badge: badge,
+    outrightBadge: outrightBadge,
     waNumber: waNumber,
     waLink: waLink,
     openFile: openFile,
     openRemoteFile: openRemoteFile,
     downloadCsv: downloadCsv,
+    renderTwoFactorBanner: renderTwoFactorBanner,
 
     el: el,
     qs: qs,
@@ -2500,6 +3053,8 @@
   // a permanent, admin-fixable state, not something "try again" will ever
   // resolve for whoever is looking at this chat.
   var AI_NOT_CONFIGURED_MESSAGE = 'Archta Intelligence is not yet configured. Contact your administrator.';
+  // #19: the workspace has used today's allowance of answers (counted on the server).
+  var AI_DAILY_LIMIT_MESSAGE = 'Archta Intelligence has answered as many questions as this workspace can ask today. It will answer again tomorrow.';
 
   var AI_ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>';
   var AI_ICON_COPIED = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>';
@@ -2715,7 +3270,9 @@
       // resolve on a retry.
       var fallbackMessage = result.fallback_reason === 'not_configured'
         ? AI_NOT_CONFIGURED_MESSAGE
-        : AI_UNAVAILABLE_MESSAGE;
+        : result.fallback_reason === 'daily_cap'
+          ? AI_DAILY_LIMIT_MESSAGE
+          : AI_UNAVAILABLE_MESSAGE;
       aiChatHistory.push({
         role: 'assistant',
         content: isFallback ? fallbackMessage : result.answer,

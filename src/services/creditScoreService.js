@@ -26,6 +26,7 @@
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { STAGES, describeStage } = require('./escalationService');
 const { isPastDue } = require('./overdueService');
+const { isInstallmentPlan } = require('./saleKind');
 const { lagosDateOf } = require('../utils/lagosTime');
 
 const WEIGHTS = { consistency: 40, promises: 20, response: 20, defaults: 20 };
@@ -51,7 +52,7 @@ async function loadCustomerHistory(orgId, customerId) {
     supabaseAdmin
       .from('re_reservations')
       .select(`
-        id, escalation_stage, status,
+        id, escalation_stage, status, property_type,
         re_installment_plans(re_installment_schedule(id, due_date, status, paid_at))
       `)
       .eq('organization_id', orgId)
@@ -82,11 +83,17 @@ function computeFromHistory({ reservations, promises, hardshipCount = 0 }) {
   let worstStageIndex = 0;
 
   for (const reservation of reservations) {
+    // An outright sale is one lump sum by a pay-by date, not a run of installments: it can
+    // neither be paid on time nor fall behind in the sense this score measures, so it is not
+    // evidence either way (saleKind.js).
+    if (!isInstallmentPlan(reservation)) continue;
     const stageIndex = STAGES.findIndex((s) => s.key === (reservation.escalation_stage || 'none'));
     if (stageIndex > worstStageIndex) worstStageIndex = stageIndex;
 
     for (const plan of asArray(reservation.re_installment_plans)) {
       for (const row of plan.re_installment_schedule || []) {
+        // Paid, but when is not known (an import that gave no date): neither on time nor late.
+        if (row.status === 'paid' && row.paid_at === null) continue;
         if (row.status === 'paid') {
           dueCount += 1;
           onTimeCount += 1; // TASK 2.15 — the denominator now includes every paid row, not just on-time ones (see below)

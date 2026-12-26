@@ -59,6 +59,19 @@ const APPEND_ONLY_BY_MIGRATION = {
     're_inquiries',
     're_inquiry_stage_events',
   ],
+  // Sign-up approval (Phase 3, Batch H). Platform-level, not workspace tables: a decision
+  // and a lifted block are updates; a request goes with its account by cascade.
+  '134_signup_approval.sql': [
+    're_signup_requests',
+    're_signup_blocks',
+  ],
+  // Platform alerts (Phase 3, Batch I). Platform-level: an alert is acknowledged and resolved
+  // in place, a delivery records its outcome; none is ever deleted.
+  '135_platform_alerts.sql': [
+    're_platform_alerts',
+    're_alert_deliveries',
+    're_process_starts',
+  ],
 };
 
 const APPEND_ONLY_TABLES = Object.values(APPEND_ONLY_BY_MIGRATION).flat();
@@ -75,6 +88,20 @@ const IMMUTABLE_TABLES = [
   're_velocity_recommendations',
   're_velocity_decisions',
   're_velocity_narrations',
+  // Outright sales (migrations/118): the record of a price agreed below list — list price,
+  // agreed price, reason, who set it and when. One per reservation, written once. A different
+  // price is a different sale, so there is no UPDATE.
+  're_outright_discounts',
+  // Plans (migrations/120): every plan change an operator or the daily job made — who, when,
+  // from, to, why. Written once by re_change_subscription; a correction is a new entry.
+  're_subscription_changes',
+  // Reservation closures (migrations/125): a cancellation or completion made with
+  // money recorded — outcome, reason, the figures as they stood, who and when.
+  // Written once by re_change_reservation_status; a second close is a new row.
+  're_reservation_closures',
+  // Paystack refunds and disputes (migrations/127): what the processor reported
+  // after a charge. A fact as Paystack sent it; a later stage is a new row.
+  're_payment_provider_events',
 ];
 
 // UPDATE is deliberately NOT refused on any APPEND_ONLY table. It is held by

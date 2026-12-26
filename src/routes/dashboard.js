@@ -3,12 +3,15 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, requirePermission, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
 const { lagosToday, overdueThroughDate, isOpenPastDue, isLiveReceivable, summarizeOverdue, summarizeOverdueBy } = require('../services/overdueService');
 const { describeStage, isAtRisk } = require('../services/escalationService');
+const { isInstallmentPlan } = require('../services/saleKind');
+const outrightSale = require('../services/outrightSaleService');
 const projectHealth = require('../services/projectHealthService');
 const paymentStress = require('../services/paymentStressService');
 const onboarding = require('../services/onboardingService');
 const escrowService = require('../services/escrowService');
 const simpleImport = require('../services/simpleImportService');
-const { lagosDayStartInstant } = require('../utils/lagosTime');
+const finance = require('../services/financeFigures');
+const { toNaira } = require('../utils/money');
 const router = express.Router();
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -85,59 +88,14 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
       return res.status(400).json({ error: 'project_id must be a valid id.' });
     }
     const today = lagosToday();
-    const monthStart = today.slice(0, 8) + '01';
-    // The instant the Lagos month BEGINS, for the paid_at filter below. A bare
-    // 'YYYY-MM-01' is read by Postgres as midnight UTC (= 01:00 Lagos), which
-    // dropped any payment made in the first hour of the Lagos month.
-    const monthStartInstant = lagosDayStartInstant(monthStart);
     const in7 = new Date(Date.parse(today) + 7 * 86_400_000).toISOString().slice(0, 10);
     const ownOnly = isOwnRecordsOnly(req.orgRole);
     const repIds = ownOnly ? await salesRepIdsFor(req) : null;
 
-    // Scoping money to a project, and splitting it into sales vs rental
-    // income, both mean walking payment → schedule → plan → reservation →
-    // unit → project. That join used to be built only when a project was
-    // actually selected; property_type now needs it every time, so the
-    // unscoped path pays that one join cost unconditionally.
-    let paymentsQuery = supabaseAdmin.from('re_payments')
-      .select('amount, re_installment_schedule!inner(re_installment_plans!inner(re_reservations!inner(property_type, sales_rep_id, re_units!inner(project_id))))')
-      .eq('organization_id', orgId)
-      .gte('paid_at', monthStartInstant)
-      .is('voided_at', null);
-
-    let scheduleQuery = supabaseAdmin.from('re_installment_schedule')
-      .select((projectId || ownOnly)
-        ? 'id, amount_due, due_date, status, re_installment_plans!inner(status, re_reservations!inner(status, sales_rep_id, re_units!inner(project_id)))'
-        : 'id, amount_due, due_date, status, re_installment_plans(status, re_reservations(status))')
-      .eq('organization_id', orgId)
-      .in('status', ['pending', 'overdue']);
-
-    let unitsQuery = supabaseAdmin.from('re_units')
-      .select('status').eq('organization_id', orgId);
-
-    if (projectId) {
-      paymentsQuery = paymentsQuery.eq(
-        're_installment_schedule.re_installment_plans.re_reservations.re_units.project_id', projectId);
-      scheduleQuery = scheduleQuery.eq(
-        're_installment_plans.re_reservations.re_units.project_id', projectId);
-      unitsQuery = unitsQuery.eq('project_id', projectId);
-    }
-
-    // A Sales Executive's dashboard is their own book, not the company's —
-    // same sales_rep_id join every other own-records filter in this product
-    // uses, applied at the query level rather than filtered out in JS.
-    if (ownOnly) {
-      const ids = repIds.length ? repIds : [MATCHES_NOTHING];
-      paymentsQuery = paymentsQuery.in(
-        're_installment_schedule.re_installment_plans.re_reservations.sales_rep_id', ids);
-      scheduleQuery = scheduleQuery.in(
-        're_installment_plans.re_reservations.sales_rep_id', ids);
-    }
-
-    const [payments, schedule, units, tasks, brief, projects, escrowFootnote] = await Promise.all([
-      paymentsQuery,
-      scheduleQuery,
-      unitsQuery,
+    // Money and unit figures come from financeFigures: the same arithmetic as Payments,
+    // Reports, Intelligence and Sales Velocity. A Sales Executive's are their own book.
+    const [data, tasks, brief, projects, escrowFootnote] = await Promise.all([
+      finance.load(orgId),
       supabaseAdmin.from('re_tasks')
         .select('id, source').eq('organization_id', orgId).eq('status', 'open'),
       // The brief is brief.read — Owner/Sales Director, plus a Branch Manager
@@ -159,7 +117,7 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
         .catch((err) => { console.warn('[dashboard] could not read escrow position:', err.message); return null; }),
     ]);
 
-    for (const result of [payments, schedule, units, tasks, brief, projects]) {
+    for (const result of [tasks, brief, projects]) {
       if (result.error) throw result.error;
     }
 
@@ -175,19 +133,19 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
         })
       : [];
 
-    const scheduleRows = schedule.data || [];
-    // The Overdue tile is the forecast's overdue figure — same function
-    // (overdueService.summarizeOverdue), so part-payments are subtracted and a
-    // 'pending' row past the 6pm cutoff counts before the sweep has marked it.
-    const throughDate = overdueThroughDate();
-    const pastDueRows = scheduleRows.filter((s) => {
-      const plan = Array.isArray(s.re_installment_plans) ? s.re_installment_plans[0] : s.re_installment_plans;
-      const resv = Array.isArray(plan?.re_reservations) ? plan.re_reservations[0] : plan?.re_reservations;
-      return isLiveReceivable(plan?.status, resv?.status) && isOpenPastDue(s, throughDate);
-    });
-    const overdue = summarizeOverdue(pastDueRows, await livePaymentsFor(orgId, pastDueRows.map((s) => s.id)));
-    const unitRows = units.data || [];
-    const sum = (rows, key) => rows.reduce((total, row) => total + Number(row[key] || 0), 0);
+    const book = finance.buildBook(data);
+    const scope = {
+      projectId,
+      repIds: ownOnly ? (repIds.length ? repIds : [MATCHES_NOTHING]) : null,
+    };
+    const figures = finance.summarize(book, scope);
+    // Outright sales awaiting their one payment, by status (Awaiting payment / Part paid / Past
+    // pay-by date). A cash buyer is never in the Overdue figure above; the ones past their
+    // pay-by date are flagged here for staff instead. Counts always; naira only with financial.view.
+    // A failure here costs this card, never the dashboard.
+    const outright = await outrightSale.bookSummary(orgId, {
+      repIds: ownOnly ? repIds : null, projectId, withMoney: can(req, 'financial.view'),
+    }).catch((err) => { console.warn('[dashboard] could not read outright sales:', err.message); return null; });
 
     // A Sales Executive's tasks are their own — same test tasks.js's own list
     // applies: assigned to them directly, or tied to one of their reservations.
@@ -210,30 +168,28 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
       taskRows = mine || [];
     }
 
-    // Two revenue streams under one roof read as one number without this —
-    // a developer running both a sales book and a rental portfolio cannot
-    // otherwise tell whether this month's collections came from buyers
-    // paying down installments or tenants paying rent.
-    const paymentRows = payments.data || [];
-    const isRentalPayment = (row) => row.re_installment_schedule
-      ?.re_installment_plans?.re_reservations?.property_type === 'rental';
-    const rentalPayments = paymentRows.filter(isRentalPayment);
-    const salesPayments = paymentRows.filter((row) => !isRentalPayment(row));
+    // Two revenue streams under one roof read as one number without this: the month's
+    // collections split by the kind of sale the money was paid against. The same dated
+    // cash movements the total is made of, so the parts always add up to it.
+    const ledgers = new Map(book.rows.map((row) => [row.reservation_id, row]));
+    const inScopeRows = book.rows.filter((row) => (!projectId || row.project_id === projectId)
+      && (!scope.repIds || scope.repIds.includes(row.sales_rep_id)));
+    const scopedIds = new Set(inScopeRows.map((row) => row.reservation_id));
+    const monthStart = `${book.today.slice(0, 7)}-01`;
+    const monthCash = finance.cashInScope(book, scope).filter((c) => c.date && c.date >= monthStart && c.date <= book.today);
+    const kindKobo = (kind) => monthCash
+      .filter((c) => (ledgers.get(c.reservation_id)?.property_type || 'off_plan') === kind)
+      .reduce((total, c) => total + c.kobo, 0);
+    const rentalKobo = kindKobo('rental');
+    const outrightKobo = kindKobo('outright');
+    const monthKobo = monthCash.reduce((total, c) => total + c.kobo, 0);
 
-    // FEATURE — outright sales. Same reasoning as the rental/sales split
-    // just above, one level narrower: a developer selling both off-plan
-    // installment units and outright units in the same project cannot tell
-    // which of the two actually produced this month's number without it.
-    const isOutrightPayment = (row) => row.re_installment_schedule
-      ?.re_installment_plans?.re_reservations?.property_type === 'outright';
-    const outrightPayments = salesPayments.filter(isOutrightPayment);
-    const installmentPayments = salesPayments.filter((row) => !isOutrightPayment(row));
-
-    // Design item 3 — the KPI tiles' own small trend line ("14 payments",
-    // "9 installments") reads one of these counts, not a re-derived guess
-    // on the frontend — each is free (the row array it counts is already
-    // fetched to compute the KPI's own amount above).
-    const dueNext7Rows = scheduleRows.filter((s) => s.status === 'pending' && s.due_date >= today && s.due_date <= in7);
+    // What is still to come in the next seven days: the unpaid part of each pending
+    // installment on a live current plan (never a superseded or cancelled one).
+    const dueNext7 = book.rows.filter((row) => scopedIds.has(row.reservation_id))
+      .flatMap((row) => row.open_rows)
+      .filter((row) => row.status === 'pending' && row.due_date >= today && row.due_date <= in7);
+    const openRows = inScopeRows.flatMap((row) => row.open_rows);
 
     res.json({
       project_id: projectId,
@@ -242,25 +198,28 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
       // month's collections that a custodian still holds, plus held money we cannot
       // tie to a recorded payment (shown, not deducted). Null when unreadable.
       escrow: escrowFootnote,
-      collected_this_month: sum(paymentRows, 'amount'),
-      collected_this_month_count: paymentRows.length,
-      collected_sales_this_month: sum(salesPayments, 'amount'),
-      collected_rental_this_month: sum(rentalPayments, 'amount'),
-      collected_outright_this_month: sum(outrightPayments, 'amount'),
-      collected_installment_this_month: sum(installmentPayments, 'amount'),
-      outstanding_total: sum(scheduleRows, 'amount_due'),
-      outstanding_count: scheduleRows.length,
+      as_of: figures.as_of,
+      figures: can(req, 'financial.view') ? figures : finance.redactSummary(figures),
+      collected_this_month: figures.collected_this_month,
+      collected_this_month_count: figures.collected_this_month_count,
+      collected_sales_this_month: toNaira(monthKobo - rentalKobo),
+      collected_rental_this_month: toNaira(rentalKobo),
+      collected_outright_this_month: toNaira(outrightKobo),
+      collected_installment_this_month: toNaira(monthKobo - rentalKobo - outrightKobo),
+      outstanding_total: figures.outstanding,
+      outstanding_count: openRows.length,
       overdue: {
-        count: overdue.count,
-        amount: overdue.amount,
+        count: figures.overdue_count,
+        amount: figures.overdue,
       },
-      due_next_7_days: sum(dueNext7Rows, 'amount_due'),
-      due_next_7_days_count: dueNext7Rows.length,
-      units: {
-        available: unitRows.filter((u) => u.status === 'available').length,
-        reserved: unitRows.filter((u) => u.status === 'reserved').length,
-        sold: unitRows.filter((u) => u.status === 'sold').length,
-      },
+      unallocated_credit: figures.unallocated_credit,
+      credit: figures.credit,
+      waived: figures.waived,
+      outright,
+      due_next_7_days: toNaira(dueNext7.reduce((total, row) => total + row.kobo, 0)),
+      due_next_7_days_count: dueNext7.length,
+      // The workspace's (or the project's) stock, not one rep's.
+      units: finance.unitsByStatus(book.units, { projectId }),
       open_tasks: {
         total: taskRows.length,
         from_ai: taskRows.filter((t) => t.source === 'ai').length,
@@ -296,14 +255,21 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
       .select(`
         id, amount_due, due_date, status,
         re_installment_plans!inner(
+          status,
           re_reservations!inner(
-            id, escalation_stage, property_type,
+            id, status, escalation_stage, property_type,
             re_customers(id, full_name, phone, email),
             re_units(unit_number, project_id, re_projects(id, name))
           )
         )`)
       .eq('organization_id', req.orgId)
-      .eq('status', 'overdue')
+      // The one overdue definition (overdueService): stamped 'overdue', or still
+      // 'pending' past its cutoff because the sweep has not run since.
+      .in('status', ['pending', 'overdue'])
+      .lte('due_date', overdueThroughDate())
+      // Only what is still owed: not a superseded plan's history, not a cancelled sale.
+      .eq('re_installment_plans.status', 'active')
+      .neq('re_installment_plans.re_reservations.status', 'cancelled')
       // FEATURE — outright sales. A single lump-sum installment due
       // immediately is not the kind of "falling behind" this list exists to
       // surface — a buyer wiring a large one-off payment a few days late is
@@ -322,12 +288,20 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
     const { data, error } = await query;
     if (error) throw error;
 
+    // Only rows that still owe something after live payments, so a covered row the
+    // sweep has not stamped 'paid' does not put a buyer on the list.
+    const paid = await livePaymentsFor(req.orgId, (data || []).map((r) => r.id));
+    const owing = new Set(summarizeOverdue(data || [], paid).rows.map((r) => r.id));
+
     const byCustomer = new Map();
     const rowsByCustomer = new Map(); // kept apart from the entry: entries are spread into the response
     for (const row of data || []) {
+      if (!owing.has(row.id)) continue;
       const reservation = row.re_installment_plans?.re_reservations;
       const customer = reservation?.re_customers;
       if (!customer) continue;
+      // The shared rule, as well as the query's own filter above: never an outright sale.
+      if (!isInstallmentPlan(reservation)) continue;
 
       const entry = byCustomer.get(customer.id) || {
         customer,
@@ -363,11 +337,7 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
     // forecast use — not a gross sum of amount_due (a ₦120k part-payment on a
     // ₦400k installment used to read ₦400k here and ₦280k on the tile).
     const atRiskRows = atRisk.flatMap((c) => rowsByCustomer.get(c.customer.id) || []);
-    const owedByCustomer = summarizeOverdueBy(
-      atRiskRows,
-      await livePaymentsFor(req.orgId, atRiskRows.map((r) => r.id)),
-      (r) => r.customer_id,
-    );
+    const owedByCustomer = summarizeOverdueBy(atRiskRows, paid, (r) => r.customer_id);
     for (const c of atRisk) c.overdue_amount = owedByCustomer.get(c.customer.id)?.amount ?? 0;
 
     // Promises turn "two months behind" into "two months behind AND broke a
@@ -375,13 +345,15 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
     // same card rather than on a screen nobody opens.
     const scheduleIds = atRisk.flatMap((c) => c.schedule_ids);
     const promiseBySchedule = new Map();
-    if (scheduleIds.length) {
-      const { data: promises } = await supabaseAdmin
+    // In chunks: thousands of ids in one request overflow the URL.
+    for (let i = 0; i < scheduleIds.length; i += 100) {
+      const { data: promises, error: promiseErr } = await supabaseAdmin
         .from('re_payment_promises')
         .select('id, schedule_id, promised_date, promised_amount, status, spoke_to')
         .eq('organization_id', req.orgId)
-        .in('schedule_id', scheduleIds)
+        .in('schedule_id', scheduleIds.slice(i, i + 100))
         .in('status', ['open', 'broken']);
+      if (promiseErr) throw promiseErr;
       for (const promise of promises || []) promiseBySchedule.set(promise.schedule_id, promise);
     }
 

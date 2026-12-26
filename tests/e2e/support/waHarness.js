@@ -21,7 +21,9 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..', '..');
-const PROD_REF = 'zerxjalgbsftiwhtiaim';
+const projectRefs = require('../../../src/config/projectRefs'); // the ONE place the project refs are written (src/config/projectRefs.js)
+const { stagingChildEnv } = require('../../../src/config/stagingGuard'); // a staging server must not inherit production's keys (item 6)
+const PROD_REF = projectRefs.PRODUCTION_REF;
 const API_PORT = 4001;
 const FRONT_PORT = 4002;
 const BASE = `http://localhost:${API_PORT}`;
@@ -49,7 +51,8 @@ class Stack {
     this.front = null;
   }
 
-  async start() {
+  // extraEnv: variables for this server process only (never written to a file).
+  async start({ extraEnv = {} } = {}) {
     const host = guardStaging();
     if (await fetch(BASE + '/health').then(() => true, () => false)) throw new Error(`something is already listening on ${BASE}`);
     if (await fetch(FRONT + '/').then(() => true, () => false)) throw new Error(`something is already listening on ${FRONT}`);
@@ -57,12 +60,15 @@ class Stack {
     this.server = spawn(process.execPath,
       ['-r', path.join(__dirname, 'stubProviders.js'), '-r', 'dotenv/config', 'server.js'], {
         cwd: REPO,
-        env: {
-          ...process.env, PORT: String(API_PORT), DOTENV_CONFIG_PATH: '.env.staging', NODE_ENV: 'development',
-          RE_DISABLE_CRON: 'true', RE_AUTO_RECEIPTS: 'false', ADMIN_SECRET: this.adminSecret,
+        env: stagingChildEnv(process.env, {
+           PORT: String(API_PORT), DOTENV_CONFIG_PATH: '.env.staging', NODE_ENV: 'development',
+          RE_DISABLE_CRON: 'true', SIGNUP_LIMIT_PER_IP_PER_HOUR: '1000', RE_AUTO_RECEIPTS: 'false', ADMIN_SECRET: this.adminSecret,
+          // No platform WhatsApp App Secret: each workspace's own secret is what signs (#17).
+          WHATSAPP_APP_SECRET: '',
           CREDENTIALS_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
           ALLOWED_ORIGINS: FRONT, APP_URL: FRONT, E2E_STUB_DIR: this.stubDir, E2E_AGENT_TRIGGER: '1', E2E_REPO: REPO,
-        },
+          ...extraEnv,
+        }),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     this.server.stdout.on('data', (d) => { this.serverLog += d; });
@@ -146,6 +152,12 @@ class Stack {
     if (r.status >= 300) throw new Error(`register ${label}: HTTP ${r.status} ${JSON.stringify(r.body).slice(0, 300)}`);
     const token = r.body.token;
     const id = r.body.user?.id || JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).sub;
+    // migrations/134: a new workspace waits for the platform operator; a disposable account
+    // approves itself through this server's admin API (no-op where nothing is pending).
+    if (r.body.signup_status === 'pending') {
+      const ok = await this.call('POST', `/admin/signups/${id}/approve`, { admin: true, body: { actor: 'e2e' } });
+      if (ok.status !== 200) throw new Error(`approve ${label}: HTTP ${ok.status} ${JSON.stringify(ok.body).slice(0, 200)}`);
+    }
     const acct = { label, email, password, token, id, workspace: null, role: null };
     this.accounts.push(acct);
     return acct;
@@ -173,7 +185,11 @@ class Stack {
       const m = await this.register(`${name}-${role}`);
       const inv = await this.call('POST', '/re/settings/team/invite', { token: owner.token, body: { email: m.email, role } });
       if (inv.status >= 300) throw new Error(`invite ${role}: HTTP ${inv.status} ${JSON.stringify(inv.body)}`);
-      if (!inv.body.joined_immediately) throw new Error(`invite ${role}: did not join immediately`);
+      // An invitee gets a seat only by using the link, even with an account already.
+      const link = /token=([0-9a-f]{64})/.exec(inv.body.invite_url || '');
+      if (!link) throw new Error(`invite ${role}: no invitation link came back`);
+      const acc = await this.call('POST', '/auth/invite/accept', { token: m.token, body: { token: link[1] } });
+      if (acc.status >= 300) throw new Error(`accept ${role}: HTTP ${acc.status} ${JSON.stringify(acc.body)}`);
       m.role = role;
       members[role] = m;
     }
@@ -183,12 +199,44 @@ class Stack {
   // Delete every account made (non-owners first, owners last), then VERIFY; every query
   // error throws, and so does any leftover.
   async teardown() {
+    // Let any receipt render or other background write finish before the workspaces go (support/quiesce.js).
+    await require('./quiesce').quiesce({ base: BASE, adminSecret: this.adminSecret });
     const problems = [];
-    const ordered = [...this.accounts.filter((a) => a.role !== 'owner'), ...this.accounts.filter((a) => a.role === 'owner')];
-    for (const a of ordered) {
+    const nonOwners = this.accounts.filter((a) => a.role !== 'owner');
+    const owners = this.accounts.filter((a) => a.role === 'owner');
+    const ordered = [...nonOwners, ...owners];
+    const del = async (a) => {
       const r = await this.call('DELETE', `/admin/users/${a.id}`, { admin: true });
       if (r.status >= 300) problems.push(`delete ${a.email}: HTTP ${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
+    };
+    // A member still referenced from the workspace (a Sales Executive with live reservations,
+    // a message sent, a case opened) is refused with 409 while the workspace lives. Take them out
+    // of it through the owner's own API, so deleting the owner (then its last active member)
+    // wipes the workspace with everything in it; delete them after that.
+    const blocked = [];
+    for (const a of nonOwners) {
+      const r = await this.call('DELETE', `/admin/users/${a.id}`, { admin: true });
+      if (r.status === 409) blocked.push(a);
+      else if (r.status >= 300) problems.push(`delete ${a.email}: HTTP ${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
     }
+    if (blocked.length) {
+      const ours = new Set(this.accounts.map((a) => a.email));
+      for (const o of owners.filter((x) => x.workspace)) {
+        const imp = await this.call('POST', `/admin/workspaces/${o.workspace}/impersonate`, { admin: true });
+        if (imp.status >= 300 || !imp.body?.token) { problems.push(`teardown: impersonate ${o.email}: HTTP ${imp.status}`); continue; }
+        const as = { token: imp.body.token, headers: { 'X-Workspace-Id': o.workspace } };
+        const team = await this.call('GET', '/re/settings/team', as);
+        if (team.status >= 300 || !Array.isArray(team.body?.members)) { problems.push(`teardown: team of ${o.email}: HTTP ${team.status}`); continue; }
+        for (const m of team.body.members) {
+          const email = m.users?.email || m.email;
+          if (m.status !== 'active' || m.role === 'owner' || !ours.has(email)) continue;
+          const rm = await this.call('PATCH', `/re/settings/team/${m.id}`, { ...as, body: { status: 'removed' } });
+          if (rm.status >= 300) problems.push(`teardown: remove ${email} from ${o.email}'s workspace: HTTP ${rm.status}`);
+        }
+      }
+    }
+    for (const a of owners) await del(a);
+    for (const a of blocked) await del(a);
     const users = await this.call('GET', '/admin/users', { admin: true });
     if (users.status !== 200 || !Array.isArray(users.body)) throw new Error(`teardown check: GET /admin/users → HTTP ${users.status}`);
     const leftUsers = users.body.filter((u) => String(u.email).includes(this.tag));

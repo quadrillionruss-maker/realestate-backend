@@ -22,26 +22,26 @@
 // payment, installment or buyer. Safe to re-run: a second run the same day inserts
 // nothing.
 //
-// Writes rows, so it refuses to run unless the confirmation names the database host
-// AND today's date (the same two-word rule `npm run smoke` uses) — a confirmation
-// left exported in a shell goes stale on its own. Run it against staging first.
+// Writes rows, so it goes through scripts/lib/writeGuard.js before it connects: it refuses
+// the PRODUCTION database unless it is on a recognised host or RE_ALLOW_LOCAL_PRODUCTION=true,
+// and refuses unless the confirmation names the database host AND today's date (the same
+// two-word rule `npm run smoke` uses) — a confirmation left exported in a shell goes stale on
+// its own. Run it against staging first.
 
 const { supabaseAdmin } = require('../src/middleware/orgContext');
 const { computeAndStoreForOrg } = require('../src/services/paymentStressService');
 const { mapWithConcurrency } = require('../src/utils/concurrency');
-const { lagosToday } = require('../src/services/overdueService');
 const env = require('../src/config/env');
+const { guardWrites, hostOf } = require('./lib/writeGuard');
 
 const CONCURRENCY = 3;
 
 async function main() {
-  const host = new URL(env.supabase.url).host;
-  const expected = `${host}:${lagosToday()}`;
-  if (process.env.RE_REGEN_CONFIRM !== expected) {
-    console.error(`\n  This writes Payment Stress snapshots to ${host}.\n  If that is the database you mean, confirm with:\n\n      RE_REGEN_CONFIRM=${expected} npm run regenerate:payment-stress\n`);
-    process.exitCode = 1;
-    return;
-  }
+  const host = hostOf(env.supabase.url);
+  if (!guardWrites({
+    script: 'regenerate:payment-stress', what: 'Payment Stress snapshots',
+    confirmVar: 'RE_REGEN_CONFIRM', supabaseUrl: env.supabase.url,
+  })) return;
 
   const argIndex = process.argv.indexOf('--org');
   let orgIds;

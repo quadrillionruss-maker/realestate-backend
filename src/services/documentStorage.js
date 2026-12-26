@@ -17,6 +17,16 @@ const BUCKET = env.storage.documentsBucket;
 // that a leaked link is not a standing liability.
 const SIGNED_URL_TTL_SECONDS = 3600;
 
+// A bucket that does not exist is a deploy step nobody did, not a bad request.
+// Supabase answers it with a 404 "Bucket not found", which used to reach the
+// browser as exactly that. It becomes a 503 naming the bucket, and the name is
+// shown in production too (publicMessage — see errorHandler).
+function storageError(error, bucket) {
+  if (!/bucket not found/i.test(error?.message || '')) return error;
+  const message = `Storage bucket "${bucket}" not found. It has to be created in Supabase Storage before this can work.`;
+  return Object.assign(new Error(message), { statusCode: 503, publicMessage: message });
+}
+
 // Created on first use so deploying needs no manual Storage step.
 //
 // allowedMimeTypes includes the raster types too (not just application/pdf)
@@ -81,7 +91,7 @@ async function uploadPdf(storagePath, pdf) {
   const { error } = await supabaseAdmin.storage
     .from(BUCKET)
     .upload(storagePath, pdf, { contentType: 'application/pdf', upsert: true });
-  if (error) throw error;
+  if (error) throw storageError(error, BUCKET);
   return storagePath;
 }
 
@@ -89,7 +99,7 @@ async function createSignedUrl(storagePath) {
   const { data, error } = await supabaseAdmin.storage
     .from(BUCKET)
     .createSignedUrl(storagePath, SIGNED_URL_TTL_SECONDS);
-  if (error) throw error;
+  if (error) throw storageError(error, BUCKET);
   return data.signedUrl;
 }
 
@@ -142,7 +152,7 @@ async function uploadPrivateMedia(path, buffer, contentType) {
   const { error } = await supabaseAdmin.storage
     .from(BUCKET)
     .upload(fullPath, buffer, { contentType, upsert: true });
-  if (error) throw error;
+  if (error) throw storageError(error, BUCKET);
 
   return fullPath;
 }
@@ -181,7 +191,7 @@ async function uploadMedia(path, buffer, contentType) {
   const { error } = await supabaseAdmin.storage
     .from(MEDIA_BUCKET)
     .upload(fullPath, buffer, { contentType, upsert: true });
-  if (error) throw error;
+  if (error) throw storageError(error, MEDIA_BUCKET);
 
   const { data } = supabaseAdmin.storage.from(MEDIA_BUCKET).getPublicUrl(fullPath);
   return { path: fullPath, url: data.publicUrl };
@@ -205,6 +215,29 @@ const LOGO_TYPES = {
 
 const MAX_LOGO_BYTES = 2 * 1024 * 1024;
 
+// Audit C2-L9 — the one test of "is this a file in our own public-assets bucket". A logo
+// is loaded by every buyer's browser (portal, signing page) and by the PDF renderer, so a
+// logo address on any other host told that host who opened which buyer's documents, and
+// put whatever it served into receipts and letters. Only what uploadTeamLogo /
+// uploadUserAvatar return passes: this project's own Storage origin, the public path of
+// exactly this bucket, a non-empty object path with no "." / ".." segment, no encoded
+// separator or backslash, and no query, fragment or credentials. Checked when a logo is
+// saved (PUT /settings) and again wherever one is shown or rendered, so a value stored
+// before this rule (or written straight into the row) is ignored rather than loaded.
+function isOwnPublicAssetUrl(value) {
+  if (typeof value !== 'string' || !value || value.length > 2048) return false;
+  let url;
+  let own;
+  try { url = new URL(value); own = new URL(env.supabase.url); } catch { return false; }
+  if (url.origin !== own.origin || url.username || url.password || url.search || url.hash) return false;
+  // The raw text as well as the parsed path: URL() resolves "/../" before we see it.
+  if (/\/\.{1,2}(\/|$)|%2e|%2f|%5c|\\/i.test(value)) return false;
+  const prefix = `/storage/v1/object/public/${PUBLIC_ASSETS_BUCKET}/`;
+  if (!url.pathname.startsWith(prefix)) return false;
+  const objectPath = url.pathname.slice(prefix.length);
+  return Boolean(objectPath) && objectPath.split('/').every((segment) => segment && segment !== '.' && segment !== '..');
+}
+
 async function uploadTeamLogo(teamId, buffer, contentType) {
   const extension = LOGO_TYPES[contentType];
   if (!extension) {
@@ -224,7 +257,7 @@ async function uploadTeamLogo(teamId, buffer, contentType) {
   const { error } = await supabaseAdmin.storage
     .from(PUBLIC_ASSETS_BUCKET)
     .upload(path, buffer, { contentType, upsert: true });
-  if (error) throw error;
+  if (error) throw storageError(error, PUBLIC_ASSETS_BUCKET);
 
   const { data } = supabaseAdmin.storage.from(PUBLIC_ASSETS_BUCKET).getPublicUrl(path);
   return { path, url: data.publicUrl };
@@ -251,15 +284,16 @@ async function uploadUserAvatar(userId, buffer, contentType) {
   const { error } = await supabaseAdmin.storage
     .from(PUBLIC_ASSETS_BUCKET)
     .upload(path, buffer, { contentType, upsert: true });
-  if (error) throw error;
+  if (error) throw storageError(error, PUBLIC_ASSETS_BUCKET);
 
   const { data } = supabaseAdmin.storage.from(PUBLIC_ASSETS_BUCKET).getPublicUrl(path);
   return { path, url: data.publicUrl };
 }
 
-// Permanent removal from the private bucket. Used by exactly one caller — the
-// owner-approved erasure of a buyer who has no financial records
-// (erasureService) — and by nothing that handles an ordinary delete, which is a
+// Permanent removal from the private bucket. Used by the owner-approved erasure
+// of a buyer who has no financial records (erasureService), and for a signed PDF
+// rendered for a signature that did not land (documentService, #18 — no row ever
+// pointed at it) — and by nothing that handles an ordinary delete, which is a
 // soft delete and leaves the file where it is. Best effort by design: a
 // storage failure must not undo a database erasure that already committed, so
 // it returns what could not be removed for the caller to report.
@@ -271,9 +305,180 @@ async function removePrivateObjects(paths) {
   return { removed: (data || []).length, failed: [] };
 }
 
+// Everything stored under some folders of one bucket — every version of a
+// document, a voided receipt's file, a workspace's whole tree (audit C1-M6).
+// Used by erasure (a buyer's folders, migrations/129) and by the admin delete
+// of a user and their workspaces. Best effort, like removePrivateObjects: it
+// never throws, and returns how many files went and which folders could not
+// be cleared, for the caller to report.
+//
+// A folder must name at least one id: '' or '/' would be the whole bucket, and
+// a bug that passes one must remove nothing rather than everybody's files.
+const STORAGE_PAGE = 1000;
+const UUID_SEGMENT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function safeFolder(prefix) {
+  const folder = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  const segments = folder.split('/');
+  if (!folder || segments.some((s) => !s || s === '.' || s === '..')) return null;
+  return segments.some((s) => UUID_SEGMENT.test(s)) ? folder : null;
+}
+
+const isMissingBucket = (error) => /bucket not found/i.test(String(error?.message || ''))
+  || String(error?.statusCode || error?.status || '') === '404';
+
+async function listObjectsUnder(bucket, folder) {
+  const files = [];
+  const pending = [folder];
+  while (pending.length) {
+    const dir = pending.shift();
+    for (let offset = 0; ; offset += STORAGE_PAGE) {
+      const { data, error } = await supabaseAdmin.storage.from(bucket).list(dir, { limit: STORAGE_PAGE, offset });
+      if (error) throw error;
+      const entries = data || [];
+      // A folder is listed with no id; a file has one.
+      for (const entry of entries) (entry.id ? files : pending).push(`${dir}/${entry.name}`);
+      if (entries.length < STORAGE_PAGE) break;
+    }
+  }
+  return files;
+}
+
+async function removeObjectsUnder(prefixes, { bucket = BUCKET } = {}) {
+  const result = { removed: 0, failed: [], refused: [] };
+  const folders = [];
+  for (const prefix of new Set((prefixes || []).filter((p) => p != null))) {
+    const folder = safeFolder(prefix);
+    if (folder) folders.push(folder); else result.refused.push(String(prefix));
+  }
+  for (const folder of [...new Set(folders)]) {
+    try {
+      const files = await listObjectsUnder(bucket, folder);
+      for (let i = 0; i < files.length; i += STORAGE_PAGE) {
+        const batch = files.slice(i, i + STORAGE_PAGE);
+        const { data, error } = await supabaseAdmin.storage.from(bucket).remove(batch);
+        if (error) throw error;
+        result.removed += (data || []).length;
+      }
+    } catch (err) {
+      // A bucket that was never created holds nothing to remove.
+      if (isMissingBucket(err)) continue;
+      result.failed.push(`${folder}/`);
+    }
+  }
+  return result;
+}
+
+// ── A replaced logo or profile photo (audit C2-L3) ───────────────────────
+// Every upload writes a new timestamped file (logo-<ms>.png, avatar-<ms>.png), so a
+// replaced one used to stay in the public bucket for ever — still reachable at its old
+// public address. After the new address is saved, the older files in the same folder
+// go. Kept: the new file, anything a row still points at (`keepUrls`), anything NEWER
+// than the new file (a second upload racing this one), and any file whose name is not
+// one this code writes. Best effort: returns what went and what could not, never throws.
+
+// The object path inside the public-assets bucket for one of our own URLs, else null.
+function publicAssetPathOf(url) {
+  if (!isOwnPublicAssetUrl(url)) return null;
+  const prefix = `/storage/v1/object/public/${PUBLIC_ASSETS_BUCKET}/`;
+  try { return decodeURIComponent(new URL(url).pathname.slice(prefix.length)); } catch { return null; }
+}
+
+const STAMPED_ASSET = /^(logo|avatar)-(\d{10,16})\.(jpg|png|webp)$/;
+
+async function removeReplacedPublicAssets(folder, newPath, keepUrls = []) {
+  const result = { removed: 0, failed: false };
+  const dir = safeFolder(folder);
+  const stampOf = (p) => { const m = STAMPED_ASSET.exec(String(p).split('/').pop()); return m ? Number(m[2]) : null; };
+  const newStamp = stampOf(newPath);
+  if (!dir || newStamp === null || !String(newPath).startsWith(`${dir}/`)) return result;
+  const keep = new Set([newPath, ...keepUrls.map(publicAssetPathOf).filter(Boolean)]);
+  try {
+    const { data, error } = await supabaseAdmin.storage.from(PUBLIC_ASSETS_BUCKET).list(dir, { limit: STORAGE_PAGE });
+    if (error) throw error;
+    const stale = (data || [])
+      .filter((entry) => entry.id)                       // files only; a folder has no id
+      .map((entry) => `${dir}/${entry.name}`)
+      .filter((p) => !keep.has(p) && stampOf(p) !== null && stampOf(p) < newStamp);
+    if (stale.length) {
+      const { data: gone, error: removeErr } = await supabaseAdmin.storage.from(PUBLIC_ASSETS_BUCKET).remove(stale);
+      if (removeErr) throw removeErr;
+      result.removed = (gone || []).length;
+    }
+  } catch (err) {
+    result.failed = true;
+    // The folder is an id, not personal data; the message is the provider's.
+    console.warn(`[storage] could not clear replaced files under ${dir}/: ${err.message}`);
+  }
+  return result;
+}
+
+// ── Are the buckets there? ───────────────────────────────────────────────
+// Read by the startup warning (server.js) and the admin Health tab. A bucket
+// the app creates on first use is not a problem while absent; the public-assets
+// one is never created by the app, so its absence is. An existing bucket is
+// also checked for the settings that would make uploads or links fail.
+const EXPECTED_BUCKETS = [
+  { name: PUBLIC_ASSETS_BUCKET, purpose: 'Workspace logos and profile photos', isPublic: true, createdByApp: false,
+    types: Object.keys(LOGO_TYPES), maxBytes: MAX_LOGO_BYTES },
+  { name: BUCKET, purpose: 'Receipts, letters and private files', isPublic: false, createdByApp: true,
+    types: Object.keys(MEDIA_TYPES), maxBytes: MAX_MEDIA_BYTES },
+  { name: MEDIA_BUCKET, purpose: 'Unit media and milestone photos', isPublic: true, createdByApp: true,
+    types: Object.keys(MEDIA_TYPES), maxBytes: MAX_MEDIA_BYTES },
+  { name: env.storage.backupsBucket, purpose: 'Workspace backups', isPublic: false, createdByApp: true,
+    types: ['application/zip'], maxBytes: 0 },
+];
+
+function bucketProblems(expected, bucket) {
+  const { name } = expected;
+  if (!bucket) return expected.createdByApp ? [] : [`Storage bucket ${name} not found`];
+  const problems = [];
+  if (Boolean(bucket.public) !== expected.isPublic) {
+    problems.push(expected.isPublic
+      ? `Storage bucket ${name} is private; it must be public`
+      : `Storage bucket ${name} is public; it must be private`);
+  }
+  const allowed = bucket.allowed_mime_types || [];
+  if (allowed.length) {
+    const missing = expected.types.filter((t) => !allowed.includes(t)
+      && !allowed.includes(`${t.split('/')[0]}/*`) && !allowed.includes('*/*'));
+    if (missing.length) problems.push(`Storage bucket ${name} does not allow ${missing.join(', ')}`);
+  }
+  if (bucket.file_size_limit && Number(bucket.file_size_limit) < expected.maxBytes) {
+    problems.push(`Storage bucket ${name} has a size limit below ${expected.maxBytes / (1024 * 1024)} MB`);
+  }
+  return problems;
+}
+
+// Never throws: a health check that fails must not take down what it reports on.
+async function storageStatus() {
+  let data;
+  try {
+    const result = await supabaseAdmin.storage.listBuckets();
+    if (result.error) throw result.error;
+    data = result.data || [];
+  } catch (err) {
+    return { buckets: [], problems: [`Could not list Storage buckets: ${err.message}`] };
+  }
+  const buckets = EXPECTED_BUCKETS.map((expected) => {
+    const bucket = data.find((b) => b.name === expected.name);
+    return {
+      name: expected.name,
+      purpose: expected.purpose,
+      found: Boolean(bucket),
+      created_by_app: expected.createdByApp,
+      problems: bucketProblems(expected, bucket),
+    };
+  });
+  return { buckets, problems: buckets.flatMap((b) => b.problems) };
+}
+
 module.exports = {
+  storageStatus,
   BUCKET, SIGNED_URL_TTL_SECONDS, ensureBucket, uploadPdf, createSignedUrl, uploadPrivateMedia, removePrivateObjects,
+  removeObjectsUnder,
   MEDIA_BUCKET, MEDIA_TYPES, MAX_MEDIA_BYTES, uploadMedia,
-  PUBLIC_ASSETS_BUCKET, LOGO_TYPES, MAX_LOGO_BYTES, uploadTeamLogo, uploadUserAvatar,
+  PUBLIC_ASSETS_BUCKET, LOGO_TYPES, MAX_LOGO_BYTES, uploadTeamLogo, uploadUserAvatar, isOwnPublicAssetUrl,
+  publicAssetPathOf, removeReplacedPublicAssets,
   detectSignature,
 };

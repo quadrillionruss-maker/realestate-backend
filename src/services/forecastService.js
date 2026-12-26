@@ -24,14 +24,18 @@
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosToday, overdueThroughDate, isOpenPastDue: rowIsOpenPastDue, isLiveReceivable, overdueKobo } = require('./overdueService');
+const { isInstallmentPlan } = require('./saleKind');
 const {
   tier: creditTier, computeFromHistory: computeCreditHistory,
 } = require('./creditScoreService');
 const { HIGH_RISK_THRESHOLD } = require('./defaultRiskService');
 const { toKobo, toNaira } = require('../utils/money');
 const { fetchAllPages } = require('./simpleImportService');
+const finance = require('./financeFigures');
+const { isUndated } = require('../utils/paidDate');
 const escrow = require('./escrowService');
 const paymentStress = require('./paymentStressService');
+const aiUsage = require('./aiUsage');
 const { lagosDateOf, lagosMonthOf, lagosDayStartInstant } = require('../utils/lagosTime');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
@@ -98,7 +102,7 @@ async function gatherForecastState(orgId, now = new Date()) {
       .eq('status', 'active'),
     supabaseAdmin.from('re_reservations')
       .select(`
-        id, status, customer_id,
+        id, status, customer_id, property_type,
         re_units!inner(project_id, list_price),
         re_installment_plans(id, status, total_amount,
           re_installment_schedule(id, amount_due, status, due_date, paid_at))
@@ -108,6 +112,7 @@ async function gatherForecastState(orgId, now = new Date()) {
     supabaseAdmin.from('re_payments')
       .select('amount, paid_at, schedule_id')
       .eq('organization_id', orgId)
+      .is('reallocated_from_payment_id', null)
       // The instant that Lagos day begins — a bare date would be read as
       // midnight UTC (01:00 Lagos).
       .gte('paid_at', lagosDayStartInstant(twelveMonthsAgo))
@@ -149,28 +154,39 @@ async function gatherForecastState(orgId, now = new Date()) {
     const projectId = reservation.re_units?.project_id;
     const plan = firstPlan(reservation);
     const stats = projectStats.get(projectId);
-    // An outright purchase carries no installment plan at all — its
-    // contracted value is the unit's own list_price, same fallback
-    // groupService.js's contracted-value roll-up already uses.
-    if (stats) stats.contracted = round2(stats.contracted + Number(plan?.total_amount || reservation.re_units?.list_price || 0));
-
+    // An outright sale carries a real one-row plan (routes/reservations.js), so its contracted value
+    // is that plan's total_amount like any other. The list_price fallback is only for a reservation
+    // that has no plan at all — a legacy outright sale from before the plan was created, or an
+    // off-plan one never given a schedule — same fallback groupService.js's roll-up uses.
     for (const row of plan?.re_installment_schedule || []) {
       scheduleToProject.set(row.id, projectId);
       scheduleToCustomer.set(row.id, reservation.customer_id);
 
+      // An outright sale is one amount owed by a pay-by date, not an installment that can be
+      // overdue or "paid late" (saleKind.js): it counts toward what remains, never toward the
+      // overdue figure or the default rate (which is a rate of installments).
+      if (!isInstallmentPlan(reservation)) {
+        continue;
+      }
+
       if (row.status === 'overdue') {
-        orgOverdueAmount = round2(orgOverdueAmount + Number(row.amount_due || 0));
         overdueEvents += 1;
         dueEvents += 1;
-        if (stats) stats.overdue = round2(stats.overdue + Number(row.amount_due || 0));
       } else if (row.status === 'paid') {
         dueEvents += 1;
       }
-      if ((row.status === 'pending' || row.status === 'overdue') && stats) {
-        stats.remaining = round2(stats.remaining + Number(row.amount_due || 0));
-      }
     }
   }
+
+  // Contracted, outstanding and overdue per project: the shared figures, not a second sum.
+  const book = await finance.loadBook(orgId, { now });
+  for (const [projectId, stats] of projectStats) {
+    const figures = finance.summarize(book, { projectId });
+    stats.contracted = figures.contracted;
+    stats.remaining = figures.outstanding;
+    stats.overdue = figures.overdue;
+  }
+  orgOverdueAmount = finance.summarize(book).overdue;
 
   const monthlyOrgCollections = new Map(); // 'YYYY-MM' -> amount, last 12 months
   for (const payment of paymentsRes.data || []) {
@@ -349,8 +365,15 @@ async function generateForecast(orgId) {
   let forecast;
   let generatedBy = 'ai';
 
+  // #19 (C2-M5): the workspace's stored daily allowance (config/aiCaps.js), taken before the call.
+  const quota = env.openai.apiKey ? await aiUsage.takeModelCall(orgId, 'forecast') : null;
+
   if (!env.openai.apiKey) {
     forecast = resolveRefs(buildFallbackForecast(state), state.nameByProjectRef);
+    generatedBy = 'fallback';
+  } else if (!quota.allowed) {
+    forecast = resolveRefs(buildFallbackForecast(state), state.nameByProjectRef);
+    forecast.model_error = quota.reason === 'daily_cap' ? "This workspace's AI allowance for today is used up." : 'The AI allowance could not be checked.';
     generatedBy = 'fallback';
   } else {
     try {
@@ -708,8 +731,18 @@ function buildRevenueModel(input, { now = new Date() } = {}) {
   // Same reading creditScoreService.computeFromHistory takes, so the on-time
   // numbers below are the stored signal's, not a second definition.
   // The overdue definition is overdueService's (shared with the dashboard tile).
-  const isOpenPastDue = (row) => rowIsOpenPastDue(row, throughDate);
-  const isResolved = (row) => row.status === 'paid' || isOpenPastDue(row);
+  // An outright sale is never overdue and is not installment behaviour (saleKind.js): its row is
+  // neither past due, nor a "resolved" installment in a buyer's history. The unpaid balance of one
+  // past its pay-by date is not income this model will promise; the dashboard flags it instead.
+  const outrightRowIds = new Set();
+  for (const r of reservations) {
+    if (isInstallmentPlan(r)) continue;
+    for (const plan of r.plans || []) for (const row of plan.schedule || []) outrightRowIds.add(row.id);
+  }
+  const isOpenPastDue = (row) => !outrightRowIds.has(row.id) && rowIsOpenPastDue(row, throughDate);
+  // A row paid at an unknown time (an import with no date: paid_at null) is not evidence
+  // of paying on time or late.
+  const isResolved = (row) => !outrightRowIds.has(row.id) && ((row.status === 'paid' && row.paid_at !== null) || isOpenPastDue(row));
   const paidOnTime = (row) => row.status === 'paid' && paidDay(row) !== '' && paidDay(row) <= dueDay(row);
 
   // Everything already paid against each installment, reallocated credit
@@ -869,15 +902,20 @@ function buildRevenueModel(input, { now = new Date() } = {}) {
 
   // ── Actual cash: live payments, each transfer counted once ─────────────
   // A reallocation row is credit MOVED from an earlier payment, not new money.
-  for (const p of payments) {
-    if (p.reallocated_from_payment_id) continue;
-    const owner = scheduleOwner.get(p.schedule_id);
-    if (!owner) continue;
-    const paidOn = lagosDateOf(p.paid_at);
-    if (!paidOn) continue;
-    const o = monthOffset(paidOn, today);
+  // With the shared book (financeFigures) these are its cash movements: net of refunds,
+  // never an undated or future payment. Without it (a pure test) the live payments.
+  const movements = input.book ? input.book.cash
+    : payments.filter((p) => !p.reallocated_from_payment_id).map((p) => ({
+      reservation_id: scheduleOwner.get(p.schedule_id)?.reservation_id,
+      date: isUndated(p) ? null : lagosDateOf(p.paid_at),
+      kobo: toKobo(p.amount),
+    }));
+  for (const movement of movements) {
+    const owner = accByReservation.get(movement.reservation_id);
+    if (!owner || !movement.date || movement.date > today) continue;
+    const o = monthOffset(movement.date, today);
     if (o < -HIST_MONTHS || o > 0) continue;
-    owner.actual[gi(o)] += toKobo(p.amount);
+    owner.actual[gi(o)] += movement.kobo;
   }
 
   // ── Funds held in escrow ───────────────────────────────────────────────
@@ -932,6 +970,7 @@ function buildRevenueModel(input, { now = new Date() } = {}) {
     qualifying,
     buyerProb,
     names,
+    book: input.book || null,
   };
 }
 
@@ -1150,7 +1189,14 @@ function assembleRevenueForecast(model, opts = {}) {
     };
   }
 
+  // The shared figures (contracted, collected, waived, outstanding, ...) for this scope:
+  // the same numbers Payments, Reports and the dashboard show.
+  const figures = model.book
+    ? finance.summarize(model.book, { projectId, repIds: repSet ? [...repSet] : null })
+    : null;
+
   return {
+    figures,
     generated_at: (opts.generatedAt || new Date()).toISOString(),
     as_of: today,
     horizon,
@@ -1283,7 +1329,24 @@ function buildSnapshotRows(model, orgId, { generatedAt = new Date() } = {}) {
 // First view of the day, and the 1st-of-month job, both land here. The unique
 // index (migrations/098) is what makes "once a day" true under concurrency;
 // the existence check just avoids building rows we know will be refused.
-async function takeSnapshotsIfDue(orgId, model) {
+//
+// One snapshot per workspace per day is also made true inside one process, before the index has to say
+// so: the dashboard card and the Intelligence screen both ask on the first view of a day, a second or
+// two apart, and both used to get past the existence check, build the rows and insert — the loser was
+// refused by uniq_re_forecast_snapshot_day, correctly, but Postgres logged it as an ERROR each time
+// (two on 20 Dec 2026, 18:42 and 18:47 Lagos). Callers asking for the same workspace and day now share
+// one attempt. Across processes the index is still the arbiter, and a refusal is still read as "taken".
+const snapshotFlights = new Map();
+function takeSnapshotsIfDue(orgId, model) {
+  const key = `${orgId}|${model.today}`;
+  const running = snapshotFlights.get(key);
+  if (running) return running;
+  const attempt = takeSnapshotsOnce(orgId, model).finally(() => snapshotFlights.delete(key));
+  snapshotFlights.set(key, attempt);
+  return attempt;
+}
+
+async function takeSnapshotsOnce(orgId, model) {
   const { data: existing, error: existsErr } = await supabaseAdmin
     .from('re_forecast_snapshots')
     .select('id')
@@ -1300,6 +1363,10 @@ async function takeSnapshotsIfDue(orgId, model) {
   // Two first views racing: the loser's whole insert is refused, which is
   // exactly "one snapshot per day".
   if (error?.code === '23505') return { taken: false, reason: 'already_taken_today' };
+  // 23503: the workspace or project was deleted between loading the model and this insert (an admin
+  // wipe, a restored-then-removed project). The rows have nothing to belong to; there is nothing to
+  // remember and nothing to report.
+  if (error?.code === '23503') return { taken: false, reason: 'workspace_gone' };
   if (error) throw error;
   return { taken: true, rows: rows.length };
 }
@@ -1363,6 +1430,7 @@ function normalizeReservation(r) {
     project_id: asRow(r.re_units)?.project_id || null,
     default_risk_score: r.default_risk_score ?? null,
     escalation_stage: r.escalation_stage || 'none',
+    property_type: r.property_type || 'off_plan',
     // Embedded rows are not covered by the live filter (CLAUDE.md), so a
     // stamped child is dropped here rather than trusted to the cascade.
     plans: asArray(r.re_installment_plans).filter((pl) => !pl.deleted_at).map((pl) => ({
@@ -1383,7 +1451,7 @@ async function loadRevenueInputs(orgId, { now = new Date() } = {}) {
     fetchAllPages((from, to) => supabaseAdmin
       .from('re_reservations')
       .select(`
-        id, status, customer_id, sales_rep_id, default_risk_score, escalation_stage,
+        id, status, customer_id, sales_rep_id, default_risk_score, escalation_stage, property_type,
         re_units!inner(project_id),
         re_installment_plans(id, status, deleted_at,
           re_installment_schedule(id, due_date, amount_due, status, paid_at, deleted_at))
@@ -1408,8 +1476,10 @@ async function loadRevenueInputs(orgId, { now = new Date() } = {}) {
   ]);
   if (projectsRes.error) throw projectsRes.error;
   if (repsRes.error) throw repsRes.error;
+  const book = await finance.loadBook(orgId, { now });
 
   return {
+    book,
     projects: projectsRes.data || [],
     reps: (repsRes.data || []).map((r) => ({ id: r.id, name: asRow(r.users)?.full_name || asRow(r.users)?.email || 'Sales rep' })),
     reservations: reservations.map(normalizeReservation).filter((r) => r.project_id),

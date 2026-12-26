@@ -33,6 +33,7 @@ const { lagosToday } = require('./overdueService');
 const { auditSystem } = require('./auditService');
 const { audit } = require('./auditService');
 const { mapWithConcurrency } = require('../utils/concurrency');
+const { parseNaira } = require('../utils/amount');
 
 const RENEWAL_CHECK_CONCURRENCY = 8;
 
@@ -110,9 +111,8 @@ async function renewTenancy(req, reservationId, { monthlyRent, durationMonths, s
       { statusCode: 409 }
     );
   }
-  if (!Number(monthlyRent) || monthlyRent <= 0) {
-    throw Object.assign(new Error('monthly_rent must be a positive number'), { statusCode: 400 });
-  }
+  // The same amount rule as everywhere (utils/amount.js) — before the old plan is touched.
+  monthlyRent = parseNaira(monthlyRent, { field: 'monthly_rent' });
   if (!Number.isInteger(Number(durationMonths)) || durationMonths < 1 || durationMonths > 120) {
     throw Object.assign(new Error('duration_months must be a whole number between 1 and 120'), { statusCode: 400 });
   }
@@ -122,6 +122,9 @@ async function renewTenancy(req, reservationId, { monthlyRent, durationMonths, s
     || lagosToday();
 
   const totalForPeriod = rentTotalForPeriod(monthlyRent, durationMonths);
+  // Rent × months is the plan total and must fit under the ceiling too — checked now, because the
+  // expiring plan is superseded next and a refusal after that would have to put it back.
+  parseNaira(totalForPeriod, { field: 'The lease total (monthly rent × months)' });
 
   // Supersede the expiring plan FIRST — uniq_re_active_plan_per_reservation
   // (migrations/005) allows only one active plan, so the new one cannot be

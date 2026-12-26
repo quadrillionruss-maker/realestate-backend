@@ -6,6 +6,7 @@
 // this feature existed and one created after, with no backfill migration.
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { mapWithConcurrency } = require('../utils/concurrency');
+const { lagosTodayDate } = require('../utils/lagosTime');
 const { uploadMedia, MAX_MEDIA_BYTES } = require('./documentStorage');
 const { sendEmail } = require('./notificationService');
 const { audit } = require('./auditService');
@@ -131,7 +132,7 @@ async function updateMilestone(req, projectId, milestoneId, updates) {
   if (willComplete) {
     patch.status = 'completed';
     if (!patch.completed_date && !before.completed_date) {
-      patch.completed_date = new Date().toISOString().slice(0, 10);
+      patch.completed_date = lagosTodayDate();
     }
   }
 
@@ -199,11 +200,14 @@ async function addPhotos(req, projectId, milestoneId, photos) {
       throw Object.assign(new Error('Each photo must be under 6MB.'), { statusCode: 400 });
     }
 
-    // The exact path shape the product spec calls for:
-    // construction/{project_id}/{milestone_id}/{filename}
+    // Audit C2-L3: filed under the WORKSPACE first —
+    // {organization_id}/construction/{project_id}/{milestone_id}/{filename} — so the
+    // workspace cleanup that clears {organization_id}/ finds them. Photos uploaded
+    // before this live at construction/{project_id}/… and the cleanup still clears
+    // those by project (adminService.removeWorkspaceStorage).
     index += 1;
     const stored = await uploadMedia(
-      `construction/${projectId}/${milestoneId}/${Date.now()}-${index}`,
+      `${req.orgId}/construction/${projectId}/${milestoneId}/${Date.now()}-${index}`,
       buffer,
       photo.content_type
     );
@@ -279,6 +283,10 @@ async function notifyBuyersOfMilestone(orgId, projectId, milestone) {
       template: 'construction_milestone',
       relatedType: 're_construction_milestones',
       relatedId: milestone.id,
+      // Audit C2-L1: a broadcast to every buyer on the project — held in quiet hours (a
+      // milestone ticked off at 22:00 reaches them at 08:00), counted, not capped.
+      customerId: customer.id,
+      automation: { capped: false },
     });
     sent += 1;
   });

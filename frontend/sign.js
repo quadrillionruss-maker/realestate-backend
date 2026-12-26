@@ -15,6 +15,11 @@
   var API_BASE = window.__API_BASE__ || null;
 
   var token = (/[#&]token=([^&]+)/.exec(window.location.hash) || [])[1] || '';
+  // A second signing link opened in this tab changes only the fragment, so the page would keep
+  // showing the first document. Start again with the new one.
+  window.addEventListener('hashchange', function () {
+    if (/[#&]token=/.test(window.location.hash)) window.location.reload();
+  });
   if (token) {
     try { window.history.replaceState(null, '', window.location.pathname); } catch (e) { /* file:// has no history API */ }
   }
@@ -75,6 +80,15 @@
     power_of_attorney: 'Power of Attorney',
   };
 
+  // The title for a refusal. The server's own sentence is shown under it: a 409 is
+  // "already signed" or "not ready", a 410 a replaced version or a withdrawn link.
+  function refusalTitle(err) {
+    if (err.status === 409 && /already been signed/i.test(err.message)) return 'Already signed';
+    if (err.status === 409) return 'This document cannot be signed';
+    if (err.status === 410) return 'This link is no longer valid';
+    return 'This link is not valid';
+  }
+
   async function load() {
     if (!API_BASE) return fail('This page could not start up', 'A configuration file did not load. Please refresh.');
     if (!token) return fail('This link is incomplete');
@@ -83,8 +97,12 @@
     try {
       doc = await api('/' + encodeURIComponent(token));
     } catch (err) {
-      return fail(err.status === 409 ? 'Already signed' : 'This link is not valid', err.message);
+      return fail(refusalTitle(err), err.message);
     }
+
+    // The developer's own name, logo and accent (the workspace the signed link names), and the
+    // "Powered by" line when the workspace shows it. Without brand.js the page simply stays neutral.
+    if (window.ArchtaBrand) window.ArchtaBrand.applyToPage(doc.brand, 'Sign your document');
 
     var label = DOC_LABELS[doc.doc_type] || String(doc.doc_type).replace(/_/g, ' ');
 
@@ -219,6 +237,9 @@
             '<p class="muted fs-13-5 lh-loose">Thank you — a signed copy has been recorded. Your developer\'s sales office will be in touch with next steps.</p>' +
           '</div></div>';
       } catch (err) {
+        // Signed elsewhere meanwhile, replaced, or the link withdrawn: trying again
+        // cannot succeed, so the form gives way to the reason.
+        if (err.status === 401 || err.status === 409 || err.status === 410) return fail(refusalTitle(err), err.message);
         toast(err.message, 'err');
         button.disabled = false;
         button.classList.remove('is-working');

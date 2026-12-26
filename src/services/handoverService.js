@@ -451,8 +451,10 @@ async function generateHandoverCertificate(orgId, checklistId) {
   const project = unit.re_projects || {};
 
   const companyName = branding.brand_company_name || branding.company_name || branding.full_name || 'Our Company';
-  const logoUrl = branding.brand_logo_url || branding.logo_url;
-  const logoBlock = (logoUrl && String(logoUrl).startsWith('https://'))
+  // Audit C2-L9: only a file in our own public-assets bucket (brandingService.safeLogoUrl).
+  const { safeLogoUrl } = require('./brandingService');
+  const logoUrl = safeLogoUrl(branding.brand_logo_url) || safeLogoUrl(branding.logo_url);
+  const logoBlock = logoUrl
     ? `<img src="${escapeHtml(logoUrl)}" alt="${escapeHtml(companyName)}">`
     : '';
 
@@ -473,7 +475,7 @@ async function generateHandoverCertificate(orgId, checklistId) {
     ['LOGO_BLOCK']
   );
 
-  const pdf = await renderHtmlToPdf(html);
+  const pdf = await renderHtmlToPdf(html, { orgId, branding });
   const storagePath = `${orgId}/${checklist.reservation_id}/handover_certificate-${Date.now()}.pdf`;
   await uploadPdf(storagePath, pdf);
 

@@ -7,6 +7,7 @@
 
 const env = require('../config/env');
 const clientErrors = require('../services/clientErrorService');
+const schemaGuard = require('../services/schemaGuard');
 
 // Fire-and-forget: the response never waits on the admin error feed, and
 // nothing the feed does can throw out of here (reportServerError never
@@ -75,7 +76,23 @@ function errorHandler(err, req, res, next) {
     });
   }
 
-  const statusCode = err.statusCode || err.status || 500;
+  // The database is behind the code: a query named a table, column or function that one of
+  // migrations 122+ creates (services/schemaGuard.js knows which, from config/requiredSchema.js) and
+  // the database does not have it. That is not a bug in the request: say which migration is pending,
+  // and have the guard look again soon. An object the manifest does not know stays an ordinary error.
+  const pendingObject = schemaGuard.migrationForError(err);
+  if (pendingObject) {
+    const message = schemaGuard.pendingMessage([pendingObject.migration]);
+    console.error(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl} → 503: ${message}`);
+    try { schemaGuard.guard().noteMissing(pendingObject.migration); } catch (e) { /* never in the way of the answer */ }
+    recordServerError(req, err, 503);
+    res.set('Retry-After', '30');
+    return res.status(503).json({ success: false, error: message, code: 'MIGRATION_PENDING', migration: pendingObject.migration });
+  }
+
+  // Numbers only. supabase-js's Storage errors carry statusCode as a STRING,
+  // sometimes a word ('InvalidRequest'), which res.status() cannot send.
+  const statusCode = Number(err.statusCode) || Number(err.status) || 500;
 
   // Always log server-side with enough context to find it in Render's logs.
   console.error(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl} → ${statusCode}: ${err.message}`);
@@ -93,8 +110,10 @@ function errorHandler(err, req, res, next) {
 
   // 4xx messages are written for the caller and are safe to return.
   // 5xx messages can carry internals (a Postgres error, a stack frame), so in
-  // production they are replaced — the detail is in the log above.
-  const body = { success: false, error: statusCode >= 500 ? 'Something went wrong.' : err.message };
+  // production they are replaced — the detail is in the log above. The one
+  // exception is an error raised on purpose with a publicMessage written for
+  // the person reading it (a missing Storage bucket, by name).
+  const body = { success: false, error: statusCode >= 500 ? err.publicMessage || 'Something went wrong.' : err.message };
 
   // A rule refused on purpose names itself (NOTICE_REQUIRED, INQUIRY_EXISTS, BALANCE_EXCEEDED), so a
   // caller can tell "this person is already in the workspace" from any other 409 without reading
@@ -102,7 +121,18 @@ function errorHandler(err, req, res, next) {
   // underscore and never matches, so a driver's own code is not handed to the browser.
   if (statusCode < 500 && typeof err.code === 'string' && /^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$/.test(err.code)) body.code = err.code;
 
-  if (statusCode >= 500 && env.isDev) {
+  // A plan refusal (services/entitlements.js denialError) carries its machine code and the
+  // feature / limit it concerns, so the browser can say "this is in Growth" or "you are at 300
+  // of 300 buyers" without parsing prose: plan_feature_locked / plan_limit_reached.
+  if (statusCode < 500 && err.planDenial) {
+    Object.assign(body, require('../services/entitlements').denialBody(err.planDenial));
+    body.error = err.message;
+  }
+
+  // Audit C1-L11: the internals go back to the caller only with RE_DEBUG_ERRORS=true.
+  // It used to be "whenever NODE_ENV is not production", so a server started without
+  // NODE_ENV (or with a typo in it) handed every caller the Postgres message and the stack.
+  if (statusCode >= 500 && env.debugErrors) {
     body.error = err.message;
     body.stack = err.stack;
   }

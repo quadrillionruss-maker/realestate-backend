@@ -25,13 +25,29 @@
  * below) passes straight through with no caching at all — offline mode is
  * for VIEWING a rep's own book and QUEUEING three specific writes, not a
  * general-purpose offline replica of the whole product.
+ *
+ * WHOSE DATA (audit C3-M1). The cache belongs to the device and the browser,
+ * not to the person, and it used to be keyed by URL alone for every role: on a
+ * shared office laptop, whoever signed in next and went offline was shown the
+ * previous person's buyer list. Now:
+ *   - the page tells this worker who is signed in (user, workspace, role) on
+ *     every sign-in and workspace switch, and that it signed out; the worker
+ *     keeps it in SESSION_CACHE so it survives the worker being stopped;
+ *   - data is cached and served ONLY for a Sales Executive, under a key that
+ *     names the user and the workspace, and only when the request's own token
+ *     names that same user — anything else passes straight to the network;
+ *   - sign-out, or a session that is not a rep, deletes the data cache;
+ *   - DATA_CACHE moved to v2, so the old unkeyed cache is deleted on the next
+ *     load for every role.
  */
 
 // Bump whenever application JavaScript/CSS changes. The shell is deliberately
 // cache-first for offline use, so leaving this version unchanged can keep an
 // older click handler in front of a deployed fix indefinitely.
-var SHELL_CACHE = 'archta-shell-v26';
-var DATA_CACHE = 'archta-data-v1';
+var SHELL_CACHE = 'archta-shell-v46';
+var DATA_CACHE = 'archta-data-v2';
+var SESSION_CACHE = 'archta-session-v1';
+var SESSION_KEY = './__archta_session__';
 var CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 var APP_SHELL = [
@@ -40,6 +56,8 @@ var APP_SHELL = [
   './realestate.css',
   './config.js',
   './phone.js',
+  './amount.js',
+  './brand.js',
   './realestate.js',
   './offline-queue.js',
   './screens.js',
@@ -59,6 +77,25 @@ var APP_SHELL = [
   './privacy.html',
   './terms.html',
   './refund-policy.html',
+  // Audit C3-L8 — the fonts are ours now (fonts/), not a font host's, so they are
+  // precached with the pages that use them: offline, a page draws in its own type.
+  './fonts/fonts.css',
+  './fonts/archivo-black-latin-400-normal.woff2',
+  './fonts/archivo-black-latin-ext-400-normal.woff2',
+  './fonts/ibm-plex-mono-latin-400-normal.woff2',
+  './fonts/ibm-plex-mono-latin-500-normal.woff2',
+  './fonts/ibm-plex-mono-latin-600-normal.woff2',
+  './fonts/ibm-plex-mono-latin-ext-400-normal.woff2',
+  './fonts/ibm-plex-mono-latin-ext-500-normal.woff2',
+  './fonts/ibm-plex-mono-latin-ext-600-normal.woff2',
+  './fonts/public-sans-latin-400-normal.woff2',
+  './fonts/public-sans-latin-500-normal.woff2',
+  './fonts/public-sans-latin-600-normal.woff2',
+  './fonts/public-sans-latin-700-normal.woff2',
+  './fonts/public-sans-latin-ext-400-normal.woff2',
+  './fonts/public-sans-latin-ext-500-normal.woff2',
+  './fonts/public-sans-latin-ext-600-normal.woff2',
+  './fonts/public-sans-latin-ext-700-normal.woff2',
 ];
 
 // Only a Sales Executive's own three lists (CLAUDE.md's role model: "THEIR
@@ -86,7 +123,7 @@ self.addEventListener('activate', function (event) {
       .then(function (names) {
         return Promise.all(
           names
-            .filter(function (name) { return name !== SHELL_CACHE && name !== DATA_CACHE; })
+            .filter(function (name) { return name !== SHELL_CACHE && name !== DATA_CACHE && name !== SESSION_CACHE; })
             .map(function (name) { return caches.delete(name); })
         );
       })
@@ -119,6 +156,117 @@ function isFresh(cachedResponse) {
   return stamp > 0 && (Date.now() - stamp) < CACHE_TTL_MS;
 }
 
+// ── Whose data (audit C3-M1) ─────────────────────────────────────────────
+// The user a staff token names, read from its payload for KEYING only — the
+// server verifies the token on every request; nothing here trusts it further
+// than "is this the same person the page said is signed in".
+function tokenUserId(authorization) {
+  var match = /^Bearer\s+([^.\s]+)\.([^.\s]+)\./.exec(String(authorization || ''));
+  if (!match) return null;
+  try {
+    var b64 = match[2].replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    var claims = JSON.parse(atob(b64));
+    var id = claims.id || claims.sub;
+    return id ? String(id) : null;
+  } catch (e) { return null; }
+}
+
+function validSession(session) {
+  return Boolean(session && typeof session.user_id === 'string' && session.user_id
+    && typeof session.workspace_id === 'string' && session.workspace_id && typeof session.role === 'string');
+}
+
+// May this request be cached and answered from the cache? Only for a Sales
+// Executive, only when the token on the request is that person's, and only in
+// the workspace the page said it is in (no X-Workspace-Id means the server's
+// default for them, which is what the page reported).
+function cachingAllowed(session, authorization, workspaceHeader) {
+  if (!validSession(session) || session.role !== 'sales_rep') return false;
+  if (tokenUserId(authorization) !== session.user_id) return false;
+  if (workspaceHeader && workspaceHeader !== session.workspace_id) return false;
+  return true;
+}
+
+// The cache key names the user and the workspace, so one person's list is
+// never the answer to another person's request.
+function dataCacheKey(url, session) {
+  return url + (url.indexOf('?') === -1 ? '?' : '&')
+    + '__archta_u=' + encodeURIComponent(session.user_id)
+    + '&__archta_w=' + encodeURIComponent(session.workspace_id);
+}
+
+var sessionMemo; // undefined: not read from SESSION_CACHE yet
+function getSession() {
+  if (sessionMemo !== undefined) return Promise.resolve(sessionMemo);
+  return caches.open(SESSION_CACHE)
+    .then(function (cache) { return cache.match(SESSION_KEY); })
+    .then(function (res) { return res ? res.json() : null; })
+    .then(function (session) { sessionMemo = validSession(session) ? session : null; return sessionMemo; })
+    .catch(function () { return null; });
+}
+
+function setSession(session) {
+  var clean = validSession(session)
+    ? { user_id: session.user_id, workspace_id: session.workspace_id, role: session.role }
+    : null;
+  sessionMemo = clean;
+  var store = caches.open(SESSION_CACHE).then(function (cache) {
+    return clean
+      ? cache.put(SESSION_KEY, new Response(JSON.stringify(clean), { headers: { 'Content-Type': 'application/json' } }))
+      : cache.delete(SESSION_KEY);
+  });
+  // Anyone who is not a rep has no offline data, and must not find any left
+  // behind by an earlier build or an earlier person.
+  var clear = clean && clean.role === 'sales_rep' ? Promise.resolve() : caches.delete(DATA_CACHE);
+  return Promise.all([store, clear]);
+}
+
+function signOut() {
+  sessionMemo = null;
+  return Promise.all([caches.delete(DATA_CACHE), caches.delete(SESSION_CACHE)]);
+}
+
+self.addEventListener('message', function (event) {
+  var data = event.data || {};
+  var work = null;
+  if (data.type === 'archta-session') work = setSession(data.session);
+  else if (data.type === 'archta-signout') work = signOut();
+  if (work && event.waitUntil) event.waitUntil(work);
+});
+
+function handleData(request) {
+  return getSession().then(function (session) {
+    if (!cachingAllowed(session, request.headers.get('Authorization'), request.headers.get('X-Workspace-Id'))) {
+      return fetch(request);
+    }
+    var key = dataCacheKey(request.url, session);
+    return fetch(request)
+      .then(function (response) {
+        if (response.ok) {
+          withCachedAtHeader(response.clone()).then(function (stamped) {
+            caches.open(DATA_CACHE).then(function (cache) { cache.put(key, stamped); });
+          });
+        }
+        return response;
+      })
+      .catch(function () {
+        return caches.open(DATA_CACHE).then(function (cache) {
+          return cache.match(key).then(function (cached) {
+            // Served even once past the 24h TTL — a day-old buyer list
+            // offline beats no buyer list at all; isFresh only decides
+            // whether the PAGE marks it "may be out of date", via the
+            // x-archta-cached-at header it can read off the same response.
+            return cached || new Response(JSON.stringify({ error: 'Offline and nothing cached yet.' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          });
+        });
+      });
+  });
+}
+
 self.addEventListener('fetch', function (event) {
   var request = event.request;
   if (request.method !== 'GET') return; // POST/PATCH/DELETE always go straight to the network — see this file's header
@@ -140,31 +288,7 @@ self.addEventListener('fetch', function (event) {
   }
 
   if (isCacheableData(url)) {
-    event.respondWith(
-      fetch(request)
-        .then(function (response) {
-          if (response.ok) {
-            withCachedAtHeader(response.clone()).then(function (stamped) {
-              caches.open(DATA_CACHE).then(function (cache) { cache.put(request, stamped); });
-            });
-          }
-          return response;
-        })
-        .catch(function () {
-          return caches.open(DATA_CACHE).then(function (cache) {
-            return cache.match(request).then(function (cached) {
-              // Served even once past the 24h TTL — a day-old buyer list
-              // offline beats no buyer list at all; isFresh only decides
-              // whether the PAGE marks it "may be out of date", via the
-              // x-archta-cached-at header it can read off the same response.
-              return cached || new Response(JSON.stringify({ error: 'Offline and nothing cached yet.' }), {
-                status: 503,
-                headers: { 'Content-Type': 'application/json' },
-              });
-            });
-          });
-        })
-    );
+    event.respondWith(handleData(request));
     return;
   }
 

@@ -11,6 +11,28 @@ const env = require('./src/config/env');
 // JWT_SECRET, before anything binds a port.
 env.assertRequired();
 
+// A process that loaded the PRODUCTION database configuration and is not on a recognised
+// production host does not start: `npm start` on a developer machine with the local .env used to
+// serve real customers' data from a laptop (and schedule their jobs). Only the deployed server,
+// or RE_ALLOW_LOCAL_PRODUCTION=true named on purpose, gets past this line. See config/launchGuard.js.
+{
+  const launchGuard = require('./src/config/launchGuard');
+  const launchArgs = { supabaseUrl: env.supabase.url, vars: process.env };
+  const refusal = launchGuard.launchRefusal(launchArgs);
+  if (refusal) {
+    console.error(`\n[server] ${refusal.message}\n`);
+    process.exit(1);
+  }
+  const overridden = launchGuard.localProductionWarning(launchArgs);
+  if (overridden) console.warn(`\n[server] WARNING: ${overridden}\n`);
+}
+
+// What the process does with an error nobody caught (audit C1-M11): an unhandled
+// rejection is logged, counted and filed in the admin error feed, and the process
+// keeps serving; an uncaught exception is reported, then exits (code 1) for the
+// platform to restart a clean process. See src/utils/processGuards.js.
+require('./src/utils/processGuards').install();
+
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -26,12 +48,21 @@ const signRoutes = require('./src/routes/sign');
 const webhookRoutes = require('./src/routes/webhooks');
 const adminRoutes = require('./src/routes/admin');
 const { shutdownPdfPool } = require('./src/services/pdfAdapter');
+const { proxyHopCheck } = require('./src/middleware/proxyCheck');
+const { responseCompression } = require('./src/middleware/responseCompression');
 
 const app = express();
 
 // Render (like most PaaS) terminates TLS at a proxy. Without this the rate
 // limiter sees the proxy's IP for every request and throttles all users as one.
-app.set('trust proxy', 1);
+// The number of hops is TRUST_PROXY_HOPS (default 1, Render's own proxy); a
+// request that arrives through more is logged once (middleware/proxyCheck.js).
+app.set('trust proxy', env.trustProxyHops);
+app.use(proxyHopCheck(env.trustProxyHops));
+
+// Batch I: every response's status class, counted per minute for the last 15 minutes, for
+// the server_errors alert (utils/requestStats.js). In memory, per instance; nothing else kept.
+app.use(require('./src/utils/requestStats').countResponses);
 
 // helmet's default Content-Security-Policy is `script-src 'self'`, which is
 // right for a bare API and wrong the moment this process also serves the
@@ -46,11 +77,11 @@ app.use(helmet({
       scriptSrc: ["'self'", 'https://accounts.google.com'],
       // 'unsafe-inline' for styles only: the app sets width on progress bars
       // and unit-mix segments from data, which is a style attribute.
-      // cdnjs.cloudflare.com: admin.html's Tabler icon font (stylesheet +
-      // the woff/ttf files it references) — see frontend/vercel.json's own
-      // CSP for why this same pair of origins is added there too.
-      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com', 'https://cdnjs.cloudflare.com'],
-      fontSrc: ["'self'", 'https://fonts.gstatic.com', 'https://cdnjs.cloudflare.com'],
+      // Fonts and the admin page's icons are served from our own origin
+      // (frontend/fonts, frontend/icons — audit C3-L8), so no font or style
+      // host is listed: a page makes no request to a third party for them.
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      fontSrc: ["'self'"],
       // https: for images because a developer's logo is a URL they own.
       imgSrc: ["'self'", 'data:', 'https:'],
       // NOTE: this is what the served app itself may call out to, not who may
@@ -147,7 +178,10 @@ const corsOptions = {
   // staging never send a preflight. A browser refuses the whole request, so the
   // server never saw it. The list is derived from the frontend source in
   // logic.test.js ("CORS ↔ frontend"): add a header there and this must follow.
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Workspace-Id', 'X-Idempotency-Key'],
+  //
+  // X-Expect-Workspace rides on an offline-queue replay: the request is refused
+  // (409) rather than resolved to another workspace (middleware/orgContext.js).
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Workspace-Id', 'X-Idempotency-Key', 'X-Expect-Workspace'],
   // Response headers a cross-origin page may read. Only the safelisted ones are
   // visible otherwise. The frontend reads none of these today (it takes the wait
   // from the JSON body and names downloads itself); they are exposed so the first
@@ -167,6 +201,23 @@ app.use(rateLimit({
   legacyHeaders: false,
   message: { success: false, error: 'Too many requests. Please slow down.' },
 }));
+
+// ── Response compression (audit C3-M4) ────────────────────────────────────
+// Responses only; request bodies (the webhook's raw bytes included) are never
+// touched. What is left uncompressed, and why: src/middleware/responseCompression.js.
+app.use(responseCompression());
+
+// ── Migration gate ─────────────────────────────────────────────────────────
+// A database that is behind the code answers every /api request (the webhook included: Paystack
+// retries a 503) with "Database update pending (migration N)" instead of a run of 400s and 500s, but
+// only where it is enforced — production, or RE_ENFORCE_MIGRATION_GATE. /health, /api/admin and the
+// static app are never gated. See middleware/migrationGate.js and services/schemaGuard.js.
+// Requests being answered right now, for GET /api/admin/background (see utils/inflight.js).
+app.use(require('./src/utils/inflight').requestCounter());
+
+const schemaGuard = require('./src/services/schemaGuard');
+const { migrationGate, healthHandler } = require('./src/middleware/migrationGate');
+app.use(migrationGate({ env }));
 
 // ── Webhooks ───────────────────────────────────────────────────────────────
 // MOUNTED BEFORE express.json() ON PURPOSE. Paystack signs the raw request
@@ -191,6 +242,8 @@ const UPLOAD_JSON_ROUTES = [
   ['/api/re/units/:id/media', '10mb'],
   ['/api/re/projects/:id/milestones/:milestoneId/photos', '10mb'],
   ['/api/re/settings/logo', '4mb'],
+  // The same upload through the Portal brand tab. Its own entry: the path above does not cover it.
+  ['/api/re/settings/brand/logo', '4mb'],
   ['/api/auth/me/avatar', '4mb'],
   // MW-1 — the import wizard accepts a CSV up to 5MB; mapped to JSON rows
   // it can exceed the 2mb default.
@@ -215,19 +268,19 @@ app.use(express.urlencoded({ extended: true }));
 // state, nothing beyond whether the service is serving traffic. That used to
 // leak `environment: env.nodeEnv` and a live `database` field to anyone who
 // asked; neither is worth exposing to an unauthenticated caller.
-app.get('/health', async (_req, res) => {
-  let database = 'ok';
-  try {
+//
+// It also says whether the database is as new as this code (services/schemaGuard.js): `schema`
+// ('ok' | 'behind' | 'unknown' | 'checking') and `pending_migrations` (numbers only, no object
+// names). Where the gate is enforced a database that is behind is a 503 — Render does not route to an
+// instance whose schema is behind; elsewhere it is reported with status 'degraded'. Until 20 Dec 2026
+// this read only re_projects, so a staging database missing six migrations answered "ok".
+app.get('/health', healthHandler({
+  env,
+  probe: async () => {
     const { error } = await supabaseAdmin.from('re_projects').select('id').limit(1);
-    if (error) database = 'error';
-  } catch {
-    database = 'error';
-  }
-
-  res.status(database === 'ok' ? 200 : 503).json({
-    status: database === 'ok' ? 'ok' : 'degraded',
-  });
-});
+    return !error;
+  },
+}));
 
 // ── Auth ───────────────────────────────────────────────────────────────────
 // NOT behind `authenticate` — these are the endpoints you call when you do not
@@ -282,9 +335,29 @@ app.use(notFound);
 app.use(errorHandler); // must be last
 
 // ── Scheduled work ─────────────────────────────────────────────────────────
-// 07:00 Africa/Lagos: mark installments overdue, then brief every org.
-// Requiring the module schedules it; RE_DISABLE_CRON=true skips it.
-require('./src/jobs/daily');
+// The ONLY place the jobs start (07:00 brief, 18:05 sweep, hourly sends, 07:30 Sales
+// Velocity, 5-minute alert checks, 08:30 digest; all Africa/Lagos). Requiring jobs/daily.js
+// starts nothing, and start() refuses any caller that is not this file, so a script, a test
+// or a one-line `node -e` can never schedule production work by loading a module.
+// RE_DISABLE_CRON=true (or 1, yes, on) keeps them off. Only when this file is the
+// entry point: requiring server.js from somewhere else starts nothing.
+const jobs = require('./src/jobs/daily');
+if (require.main === module) {
+  jobs.start({ entryPoint: __filename });
+} else {
+  // A host that wraps this file (requires it from its own script) gets a healthy API and no jobs.
+  // Say so at boot and on Admin → Health; never start them on its behalf (jobs/jobsState.js).
+  require('./src/jobs/jobsState').recordNotStarted(
+    'server.js was loaded by another file (require) instead of being run as the entry point, and scheduled jobs '
+    + 'start only when it is run. Nothing starts them automatically: run `node server.js` directly.');
+}
+
+// ── Storage check ──────────────────────────────────────────────────────────
+// A bucket nobody created fails only when somebody first uploads to it. Say so
+// at boot instead. Never blocks or fails the start.
+require('./src/services/documentStorage').storageStatus()
+  .then(({ problems }) => problems.forEach((problem) => console.warn(`  !  ${problem}`)))
+  .catch(() => {});
 
 // ── Listen ─────────────────────────────────────────────────────────────────
 const server = app.listen(env.port, () => {
@@ -309,33 +382,26 @@ const server = app.listen(env.port, () => {
   if (env.serveFrontend && env.adminSecret && !env.adminSecretIsWeak) {
     console.log(`  ↳  Admin:       ${baseUrl}/admin`);
   }
+  // Audit C1-L11: error internals are returned only with this flag on, whatever
+  // NODE_ENV says. Loud, because it must never be left on in production.
+  if (env.debugErrors) {
+    console.warn('  !  RE_DEBUG_ERRORS=true: 5xx answers include the error message and stack. Never on a production server.');
+  }
   console.log('');
-});
 
-// A crash that leaves the process running serves broken responses to real
-// users; better to exit and let the platform restart a clean one. Applied to
-// BOTH handlers — an unhandled rejection left running is the same class of
-// corrupted state as an uncaught exception, and this codebase has enough
-// fire-and-forget async work (unawaited audit writes, notification sends)
-// that treating the two differently was never a deliberate choice.
-//
-// `reason` on a rejection is not guaranteed to be an Error — anything can be
-// thrown or rejected with. Logging it directly if it is not one risks
-// printing an arbitrary value (in the worst case, a row containing a buyer's
-// name or email) to logs Render retains indefinitely.
-function describeCrash(value) {
-  if (value instanceof Error) return value.stack || value.message;
-  return `non-Error rejection of type ${typeof value}: ${String(value).slice(0, 200)}`;
-}
+  // Audit C2-L11: is the OpenAI model this deployment names one the key can use?
+  // Shown in Admin → Health; a failure is logged and filed in the admin error feed
+  // rather than only quietly turning every AI answer rule-based. Never blocks or
+  // fails the start.
+  require('./src/services/aiModelCheck').checkModel().catch(() => {});
 
-process.on('unhandledRejection', (reason) => {
-  console.error('Unhandled rejection:', describeCrash(reason));
-  process.exit(1);
-});
+  // Is the database as new as this code? Logs "pending migrations: …" when it is not, and fills the
+  // verdict /health, the gate and Admin → Health read. Never blocks or fails the start.
+  schemaGuard.guard().check().catch(() => {});
 
-process.on('uncaughtException', (err) => {
-  console.error('Uncaught exception:', describeCrash(err));
-  process.exit(1);
+  // Batch I: one row per process start, so a restart loop shows in Admin → Health → Alerts.
+  // Never blocks or fails the start (and does nothing before migrations/135).
+  require('./src/services/platformAlerts').recordStart().catch(() => {});
 });
 
 // Render sends SIGTERM on deploy. Finish in-flight requests before exiting so

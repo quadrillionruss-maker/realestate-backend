@@ -28,6 +28,7 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, salesRepIdsFor, isOwnRecordsOnly, MATCHES_NOTHING } = require('../middleware/rbac');
 const { audit } = require('./auditService');
 const { toKobo, toNaira } = require('../utils/money');
+const amountRule = require('../utils/amount');
 const { uploadPrivateMedia, createSignedUrl } = require('./documentStorage');
 
 const DISCLAIMER = 'Archta records this information only. It does not hold or move these funds.';
@@ -59,13 +60,10 @@ const trimOrNull = (value) => {
   return text ? text : null;
 };
 
-function parseAmount(value) {
-  const amount = Number(value);
-  if (!Number.isFinite(amount) || amount <= 0) throw httpError(400, 'amount must be a positive number of naira.');
-  if (Math.abs(Math.round(amount * 100) - amount * 100) > 1e-6) {
-    throw httpError(400, 'amount cannot have more than two decimal places.');
-  }
-  return Math.round(amount * 100) / 100;
+// An escrow figure is a plain decimal of naira above zero, two decimals at most, under the shared
+// ceiling (utils/amount.js — the one rule every amount in the product follows). A 400, never a 500.
+function parseAmount(value, field = 'amount') {
+  return amountRule.parseNaira(value, { field });
 }
 
 function parseDate(value, field) {
@@ -142,8 +140,8 @@ async function listHoldings(req, { projectId, status, custodian } = {}) {
     .from('re_escrow_holdings')
     .select(`${HOLDING_COLUMNS}, ${RESERVATION_EMBED(Boolean(projectId))}`)
     .eq('organization_id', req.orgId)
-    .order('received_on', { ascending: false })
-    .limit(500);
+    // No limit: the totals below are summed from these rows (the client pages them in full).
+    .order('received_on', { ascending: false });
 
   if (status) query = query.eq('status', status);
   if (custodian) query = query.ilike('custodian_name', `%${String(custodian).trim()}%`);
@@ -274,6 +272,8 @@ async function createHolding(req, body = {}) {
   if (!CUSTODIAN_TYPES.includes(custodianType)) {
     throw httpError(400, `custodian_type must be one of: ${CUSTODIAN_TYPES.join(', ')}`);
   }
+  // The amount is judged before anything is read (utils/amount.js): a 400 that touches no table.
+  const amountHeld = parseAmount(body.amount_held, 'amount_held');
 
   const { data: reservation, error: resErr } = await supabaseAdmin
     .from('re_reservations').select('id')
@@ -284,7 +284,6 @@ async function createHolding(req, body = {}) {
   const paymentId = trimOrNull(body.payment_id);
   if (paymentId) await assertPaymentOnReservation(req.orgId, paymentId, reservationId);
 
-  const amountHeld = parseAmount(body.amount_held);
   const { data, error } = await supabaseAdmin
     .from('re_escrow_holdings')
     .insert({
@@ -357,10 +356,11 @@ async function updateHolding(req, id, body = {}) {
 
 // ── Releases ───────────────────────────────────────────────────────────────
 async function recordRelease(req, holdingId, body = {}) {
+  // Judged before the holding is read (utils/amount.js): a 400 that touches no table.
+  const amount = parseAmount(body.amount);
   const holding = await loadHolding(req, holdingId);
   const recipient = trimOrNull(body.recipient);
   if (!recipient) throw httpError(400, 'recipient is required.');
-  const amount = parseAmount(body.amount);
 
   const { data, error } = await supabaseAdmin
     .from('re_escrow_releases')

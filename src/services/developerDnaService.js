@@ -9,8 +9,12 @@
 // this workspace's own trailing-12-month coefficient of variation instead).
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { mapWithConcurrency } = require('../utils/concurrency');
+const { lagosDateOf, lagosMonthOf, lagosTodayDate, monthStartOfDate, addMonths, lagosDayStartInstant } = require('../utils/lagosTime');
+const { toKobo, toNaira } = require('../utils/money');
+const { isPastDue } = require('./overdueService');
 const commissions = require('./commissionService');
 const paymentStress = require('./paymentStressService');
+const { isInstallmentPlan, reservationOfScheduleRow } = require('./saleKind');
 
 const MIN_PEER_ORGS = 5;
 
@@ -48,21 +52,23 @@ function coefficientOfVariation(values) {
 async function computeAvgDefaultRate(orgId) {
   const { data, error } = await supabaseAdmin
     .from('re_installment_schedule')
-    .select('status, due_date, paid_at, re_installment_plans!inner(organization_id)')
+    .select('status, due_date, paid_at, re_installment_plans!inner(organization_id, re_reservations(property_type))')
     .eq('re_installment_plans.organization_id', orgId);
   if (error) throw error;
 
   let due = 0;
   let defaulted = 0;
-  const today = new Date().toISOString().slice(0, 10);
   for (const row of data || []) {
+    // A default rate is a rate of INSTALLMENTS; a lump-sum outright sale is not one, paid or not (saleKind.js).
+    if (!isInstallmentPlan(reservationOfScheduleRow(row))) continue;
+    if (row.status === 'paid' && row.paid_at === null) continue; // payment date unknown
     if (row.status === 'paid') {
       due += 1;
-      const paidOn = String(row.paid_at || '').slice(0, 10);
+      const paidOn = lagosDateOf(row.paid_at);   // the Lagos day, not the UTC one
       if (!(paidOn && row.due_date && paidOn <= row.due_date)) defaulted += 1;
     } else if (row.status === 'overdue') {
       due += 1; defaulted += 1;
-    } else if (row.status === 'pending' && row.due_date < today) {
+    } else if (row.status === 'pending' && isPastDue(row.due_date)) {   // the one overdue definition
       due += 1; defaulted += 1;
     }
   }
@@ -175,30 +181,27 @@ async function computeStressShare(orgId) {
 // service, and this needs only the twelve totals, not that route's full
 // response), over the trailing 12 calendar months.
 async function computeCollectionsConsistency(orgId) {
-  const since = new Date();
-  since.setUTCDate(1);
-  since.setUTCMonth(since.getUTCMonth() - 11);
+  // Lagos months (lagosTime.js): the window opens at 00:00 Lagos on the 1st,
+  // and each payment lands in the Lagos month it was made in.
+  const since = addMonths(monthStartOfDate(lagosTodayDate()), -11);
 
   const { data, error } = await supabaseAdmin
     .from('re_payments')
     .select('amount, paid_at')
     .eq('organization_id', orgId)
-    .gte('paid_at', since.toISOString().slice(0, 10))
-    .is('voided_at', null);
+    .gte('paid_at', lagosDayStartInstant(since))
+    .is('voided_at', null)
+    .is('reallocated_from_payment_id', null);
   if (error) throw error;
 
   const buckets = new Map();
-  for (let i = 0; i < 12; i += 1) {
-    const date = new Date(since);
-    date.setUTCMonth(since.getUTCMonth() + i);
-    buckets.set(date.toISOString().slice(0, 7), 0);
-  }
+  for (let i = 0; i < 12; i += 1) buckets.set(addMonths(since, i).slice(0, 7), 0);
   for (const payment of data || []) {
-    const key = String(payment.paid_at || '').slice(0, 7);
-    if (buckets.has(key)) buckets.set(key, buckets.get(key) + Number(payment.amount || 0));
+    const key = lagosMonthOf(payment.paid_at);
+    if (buckets.has(key)) buckets.set(key, buckets.get(key) + toKobo(payment.amount));
   }
 
-  return coefficientOfVariation([...buckets.values()]);
+  return coefficientOfVariation([...buckets.values()].map(toNaira));
 }
 
 async function computeRepGini(orgId) {

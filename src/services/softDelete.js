@@ -31,6 +31,11 @@
 // would make listDeleted return nothing and restore find nothing.
 const { supabaseRaw: supabaseAdmin } = require('../middleware/orgContext');
 const { audit } = require('./auditService');
+const entitlements = require('./entitlements');
+
+// The deletable tables a plan counts. Neither is a child of another in CHILDREN, so restoring
+// one row brings back exactly one counted record (asserted in plans.test.js).
+const LIMITED_TABLES = { re_customers: 'buyers', re_projects: 'projects' };
 
 // Every table that carries deleted_at. Anything not here has no soft-delete
 // concept and cannot be reached through this module.
@@ -268,6 +273,10 @@ async function restore(req, table, id) {
 
   if (!row) return { notFound: true };
 
+  // A restore may not take the workspace past its plan's limit (403 plan_limit_reached).
+  // Asked before anything is written. Payments, voids and reads are not gated.
+  if (LIMITED_TABLES[table]) await entitlements.assertCanRestore(req.orgId, LIMITED_TABLES[table]);
+
   // Deleting a buyer or reservation releases its unit (softDelete above), so
   // by restore time the unit may have been reserved for somebody else.
   // Restoring the old reservation regardless used to fail part-way through
@@ -471,4 +480,4 @@ async function listDeleted(orgId, table, limit = 100) {
   return data || [];
 }
 
-module.exports = { live, softDelete, restore, listDeleted, previewImpact, DELETABLE, CHILDREN };
+module.exports = { live, softDelete, restore, listDeleted, previewImpact, DELETABLE, CHILDREN, LIMITED_TABLES };

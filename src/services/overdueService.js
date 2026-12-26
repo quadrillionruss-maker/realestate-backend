@@ -33,6 +33,7 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const env = require('../config/env');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const { toKobo, toNaira } = require('../utils/money');
+const { isInstallmentPlan, reservationOfScheduleRow } = require('./saleKind');
 
 const RECOMPUTE_CONCURRENCY = 8;
 
@@ -106,20 +107,41 @@ function describeDue(dueDate) {
 // orgId is optional: the cron sweeps every org, the smoke test scopes to one.
 // Soft-deleted rows are left alone — a deleted installment is not overdue,
 // it is not there.
-async function markOverdue(orgId = null) {
-  let query = supabaseAdmin
+//
+// An OUTRIGHT sale is never marked overdue (saleKind.js): its one row is a pay-by date, not an
+// installment, and a cash buyer who has not paid yet has missed nothing. The rows are chosen
+// here, in JS, because PostgREST cannot filter an UPDATE on a joined table; the UPDATE itself
+// then names the ids and re-checks `status = 'pending'`, so a payment that lands between the
+// two steps still wins.
+const MARK_CHUNK = 200;
+
+async function markOverdue(orgId = null, { now = new Date() } = {}) {
+  let candidatesQuery = supabaseAdmin
     .from('re_installment_schedule')
-    .update({ status: 'overdue' })
+    .select('id, re_installment_plans(re_reservations(property_type))')
     .eq('status', 'pending')
     .is('deleted_at', null)
-    .lte('due_date', overdueThroughDate());
+    .lte('due_date', overdueThroughDate(now));
+  if (orgId) candidatesQuery = candidatesQuery.eq('organization_id', orgId);
 
-  if (orgId) query = query.eq('organization_id', orgId);
+  const { data: candidates, error: candidatesError } = await candidatesQuery;
+  if (candidatesError) throw candidatesError;
 
-  const { data, error } = await query.select(
-    'id, organization_id, re_installment_plans(re_reservations(customer_id))'
-  );
-  if (error) throw error;
+  const ids = (candidates || [])
+    .filter((row) => isInstallmentPlan(reservationOfScheduleRow(row)))
+    .map((row) => row.id);
+
+  const data = [];
+  for (let i = 0; i < ids.length; i += MARK_CHUNK) {
+    const { data: flipped, error } = await supabaseAdmin
+      .from('re_installment_schedule')
+      .update({ status: 'overdue' })
+      .in('id', ids.slice(i, i + MARK_CHUNK))
+      .eq('status', 'pending')
+      .select('id, organization_id, re_installment_plans(re_reservations(customer_id))');
+    if (error) throw error;
+    data.push(...(flipped || []));
+  }
 
   // THE BUG — every row this sweep just flipped changes that buyer's credit
   // score (payment-consistency and default-history both read overdue rows
@@ -163,7 +185,7 @@ async function markOverdue(orgId = null) {
       url: '/#/payments?tab=overdue',
     })));
 
-  return data?.length || 0;
+  return data.length;
 }
 
 // ── THE OVERDUE FIGURE — one definition, every consumer ────────────────────

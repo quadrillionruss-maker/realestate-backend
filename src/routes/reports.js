@@ -15,8 +15,16 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const {
   requirePermission, assertPermission, can, isOwnRecordsOnly, salesRepIdsFor,
 } = require('../middleware/rbac');
+const { requireFeature } = require('../middleware/entitlements');
 const { lagosToday } = require('../services/overdueService');
+const finance = require('../services/financeFigures');
+const { lagosDateOf, lagosDayStartInstant } = require('../utils/lagosTime');
+const { isUndated } = require('../utils/paidDate');
+const { isInstallmentPlan, isOutright } = require('../services/saleKind');
+const outrightSale = require('../services/outrightSaleService');
 const { toCsv } = require('../utils/csv');
+const { toNaira } = require('../utils/money');
+const { readAllRows, orderRows } = require('../utils/paging');
 const { audit } = require('../services/auditService');
 const referrals = require('../services/referralService');
 const forecast = require('../services/forecastService');
@@ -234,12 +242,11 @@ router.get('/revenue-forecast/summary', forecastLimiter, requirePermission('fore
 router.get('/rental', requirePermission('reports.rental'), async (req, res, next) => {
   try {
     const today = lagosToday();
-    const monthStart = today.slice(0, 8) + '01';
     const horizon90 = new Date(Date.parse(today) + 90 * 86_400_000).toISOString().slice(0, 10);
 
-    const [units, rentals, rentalPayments, upcoming] = await Promise.all([
-      supabaseAdmin.from('re_units')
-        .select('status').eq('organization_id', req.orgId),
+    const [book, rentals, upcoming] = await Promise.all([
+      // Units and money from financeFigures, the same arithmetic as every other page.
+      finance.loadBook(req.orgId),
 
       // Every LIVE rental reservation, with its current plan's monthly rent
       // (total_amount / number_of_installments — the same arithmetic a
@@ -253,15 +260,6 @@ router.get('/rental', requirePermission('reports.rental'), async (req, res, next
         .eq('organization_id', req.orgId)
         .eq('property_type', 'rental')
         .in('status', ['reserved', 'confirmed']),
-
-      // Rental income specifically, this month — the number this report
-      // exists to answer, distinct from the sales collection figures above.
-      supabaseAdmin.from('re_payments')
-        .select('amount, paid_at, re_installment_schedule!inner(re_installment_plans!inner(re_reservations!inner(property_type)))')
-        .eq('organization_id', req.orgId)
-        .eq('re_installment_schedule.re_installment_plans.re_reservations.property_type', 'rental')
-        .gte('paid_at', monthStart)
-        .is('voided_at', null),
 
       // Renewals due in the next 90 days — the same fact
       // rentalService.checkTenancyRenewals() flags as a task at the 60-day
@@ -280,13 +278,19 @@ router.get('/rental', requirePermission('reports.rental'), async (req, res, next
         .order('tenancy_end_date'),
     ]);
 
-    for (const result of [units, rentals, rentalPayments, upcoming]) {
+    for (const result of [rentals, upcoming]) {
       if (result.error) throw result.error;
     }
 
-    const unitRows = units.data || [];
     const occupied = (rentals.data || []).length;
-    const vacant = unitRows.filter((u) => u.status === 'available').length;
+    const vacant = finance.unitsByStatus(book.units).available;
+    // Money received this Lagos month on rental reservations (never a reallocation, a
+    // voided or a refunded payment, or one whose date is unknown).
+    const rentalIds = new Set(book.rows.filter((r) => r.property_type === 'rental').map((r) => r.reservation_id));
+    const monthFrom = `${book.today.slice(0, 7)}-01`;
+    const rentalKobo = book.cash
+      .filter((c) => c.date && c.date >= monthFrom && c.date <= book.today && rentalIds.has(c.reservation_id))
+      .reduce((total, c) => total + c.kobo, 0);
 
     // A renewed tenancy carries BOTH its active and superseded plans in this
     // array (migrations/005) — the superseded one is history, and picking
@@ -323,7 +327,7 @@ router.get('/rental', requirePermission('reports.rental'), async (req, res, next
         // portfolio's purposes.
         rate: (occupied + vacant) > 0 ? Math.round((occupied / (occupied + vacant)) * 100) : 0,
       },
-      monthly_rental_income: round2(sum(rentalPayments.data || [], 'amount')),
+      monthly_rental_income: toNaira(rentalKobo),
       current_monthly_rent_roll: round2(
         (rentals.data || []).reduce((total, r) => total + monthlyRentOf(r), 0)
       ),
@@ -340,10 +344,9 @@ router.get('/rental', requirePermission('reports.rental'), async (req, res, next
 router.get('/vat', requirePermission('reports.vat'), async (req, res, next) => {
   try {
     const months = Math.max(1, Math.min(Number(req.query.months) || 12, 36));
-    const since = new Date();
-    since.setUTCDate(1);
-    since.setUTCMonth(since.getUTCMonth() - (months - 1));
-    const sinceIso = since.toISOString().slice(0, 10);
+    // Lagos months, counted back from this one.
+    const [year, month0] = lagosToday().split('-').map(Number);
+    const sinceIso = new Date(Date.UTC(year, month0 - months, 1)).toISOString().slice(0, 10);
     const projectId = req.query.project_id || null;
     if (projectId && !UUID_RE.test(projectId)) {
       return res.status(400).json({ error: 'project_id must be a valid id.' });
@@ -360,8 +363,10 @@ router.get('/vat', requirePermission('reports.vat'), async (req, res, next) => {
         : 'amount, vat_amount, vat_rate, vat_inclusive, paid_at')
       .eq('organization_id', req.orgId)
       .not('vat_amount', 'is', null)
-      .gte('paid_at', sinceIso)
+      .gte('paid_at', lagosDayStartInstant(sinceIso))
       .is('voided_at', null)
+      // A reallocation row is credit moving between installments, not another sale.
+      .is('reallocated_from_payment_id', null)
       .order('paid_at', { ascending: true });
     if (projectId) {
       query = query.eq('re_installment_schedule.re_installment_plans.re_reservations.re_units.project_id', projectId);
@@ -373,7 +378,7 @@ router.get('/vat', requirePermission('reports.vat'), async (req, res, next) => {
     const rows = payments || [];
     const byMonth = new Map();
     for (const row of rows) {
-      const month = String(row.paid_at).slice(0, 7); // YYYY-MM
+      const month = lagosDateOf(row.paid_at).slice(0, 7); // YYYY-MM, Lagos
       const entry = byMonth.get(month) || { month, vatable_sales: 0, vat_collected: 0, payment_count: 0 };
       entry.vatable_sales += Number(row.amount || 0);
       entry.vat_collected += Number(row.vat_amount || 0);
@@ -397,56 +402,28 @@ router.get('/vat', requirePermission('reports.vat'), async (req, res, next) => {
 
 // Month-by-month collections, for the chart on the reports screen and the
 // "are we speeding up or slowing down" question underneath it.
-router.get('/collections', requirePermission('reports.collections'), async (req, res, next) => {
+router.get('/collections', requirePermission('reports.collections'), requireFeature('collectionsDashboard'), async (req, res, next) => {
   try {
     const months = Math.max(1, Math.min(Number(req.query.months) || 12, 36));
     const projectId = req.query.project_id || null;
     if (projectId && !UUID_RE.test(projectId)) {
       return res.status(400).json({ error: 'project_id must be a valid id.' });
     }
-    const since = new Date();
-    // Clamp to the 1st BEFORE subtracting months, not after. setUTCMonth
-    // overflows silently when the current day-of-month doesn't exist in the
-    // target month (e.g. today the 31st, target month has 30 days) — it
-    // rolls into the following month instead, shifting the whole range (and
-    // every bucket built from it below) one month late, which both drops the
-    // oldest real month from the query and adds a bogus not-yet-happened one
-    // at the end. Every month has a 1st, so subtracting from a date already
-    // pinned there can never overflow.
-    since.setUTCDate(1);
-    since.setUTCMonth(since.getUTCMonth() - (months - 1));
+    const book = await finance.loadBook(req.orgId);
+    const scope = { projectId };
+    const figures = finance.summarize(book, scope);
 
-    let query = supabaseAdmin
-      .from('re_payments')
-      .select(projectId
-        ? 'amount, paid_at, method, re_installment_schedule!inner(re_installment_plans!inner(re_reservations!inner(re_units!inner(project_id))))'
-        : 'amount, paid_at, method')
-      .eq('organization_id', req.orgId)
-      .gte('paid_at', since.toISOString().slice(0, 10))
-      .is('voided_at', null)
-      .order('paid_at');
-    if (projectId) {
-      query = query.eq('re_installment_schedule.re_installment_plans.re_reservations.re_units.project_id', projectId);
-    }
-    const { data, error } = await query;
-    if (error) throw error;
-
-    const buckets = new Map();
-    for (let i = 0; i < months; i += 1) {
-      const date = new Date(since);
-      date.setUTCMonth(since.getUTCMonth() + i);
-      buckets.set(date.toISOString().slice(0, 7), { month: date.toISOString().slice(0, 7), amount: 0, count: 0 });
-    }
-
-    for (const payment of data || []) {
-      const key = String(payment.paid_at || '').slice(0, 7);
-      const bucket = buckets.get(key);
-      if (!bucket) continue;
-      bucket.amount = round2(bucket.amount + Number(payment.amount || 0));
-      bucket.count += 1;
-    }
-
-    res.json([...buckets.values()]);
+    // Every month in the window is present, oldest first; the all-time figure and the
+    // payments with no known date travel with it, so an empty chart is never read as
+    // "nothing was ever collected".
+    res.json({
+      as_of: figures.as_of,
+      months: finance.monthlyCollected(book, months, scope),
+      window_total: months === 12 ? figures.collected_last_12_months : undefined,
+      all_time: { amount: figures.cash_received, count: figures.payments_count },
+      undated: { amount: figures.undated_amount, count: figures.undated_count },
+      first_payment_date: figures.first_payment_date,
+    });
   } catch (e) { next(e); }
 });
 
@@ -506,38 +483,17 @@ router.get('/satisfaction', requirePermission('reports.satisfaction'), async (re
 // `columns` argument already expects everywhere else in this file, so a
 // field chosen by the caller maps straight onto a CSV column with no
 // translation step in between.
-function scheduleFigures(reservation) {
-  const plans = Array.isArray(reservation.re_installment_plans)
-    ? reservation.re_installment_plans
-    : [reservation.re_installment_plans].filter(Boolean);
-  const plan = plans.find((p) => p.status === 'active') || plans[0];
-  const contracted = Number(plan?.total_amount || reservation.re_units?.list_price || 0);
-
-  let paid = 0;
-  let overdue = 0;
-  let lastPaymentDate = null;
-  let nextDueDate = null;
-  for (const row of plan?.re_installment_schedule || []) {
-    if (row.status === 'paid') {
-      paid += Number(row.amount_due || 0);
-      const paidDate = String(row.paid_at || '').slice(0, 10);
-      if (paidDate && (!lastPaymentDate || paidDate > lastPaymentDate)) lastPaymentDate = paidDate;
-    } else if (row.status === 'overdue') {
-      overdue += Number(row.amount_due || 0);
-    }
-    if ((row.status === 'pending' || row.status === 'overdue')
-      && (!nextDueDate || row.due_date < nextDueDate)) {
-      nextDueDate = row.due_date;
-    }
-  }
-
+function scheduleFigures(reservation, ledger, lastPaymentDate) {
+  // The money columns are financeFigures' ledger for this reservation: the same numbers
+  // as Payments and Reports. Total paid includes any credit not yet used by an installment.
+  const nextDue = (ledger?.open_rows || []).reduce((min, row) => (!min || row.due_date < min ? row.due_date : min), null);
   return {
-    contracted: round2(contracted),
-    paid: round2(paid),
-    balance: round2(Math.max(0, contracted - paid)),
-    overdue: round2(overdue),
-    lastPaymentDate,
-    nextDueDate,
+    contracted: toNaira(ledger?.contracted || 0),
+    paid: toNaira((ledger?.collected || 0) + (ledger?.credit || 0)),
+    balance: toNaira(ledger?.outstanding || 0),
+    overdue: toNaira(ledger?.overdue || 0),
+    lastPaymentDate: lastPaymentDate || null,
+    nextDueDate: nextDue,
   };
 }
 
@@ -551,6 +507,9 @@ const CUSTOM_REPORT_FIELDS = {
   total_paid: ['Total paid', (r) => r.__figures.paid],
   balance: ['Balance', (r) => r.__figures.balance],
   overdue_amount: ['Overdue amount', (r) => r.__figures.overdue],
+  // Outright sales only (blank for an installment plan): Awaiting payment / Part paid / Paid /
+  // Past pay-by date — the same labels as the buyer drawer, the list and the dashboard.
+  payment_status: ['Outright status', (r) => r.__outright?.label || ''],
   // The Payment Stress category (attached to each row before the CSV is built:
   // `r.__stress`), not the 0-100 credit score. Insufficient Data carries the overdue
   // fact, as everywhere else it appears. Blank = not assessed (no fresh snapshot).
@@ -577,7 +536,27 @@ function buildCustomReportColumns(fieldsParam) {
   return unique.filter((f) => Object.prototype.hasOwnProperty.call(CUSTOM_REPORT_FIELDS, f)).map((f) => CUSTOM_REPORT_FIELDS[f]);
 }
 
-router.get('/custom-export', exportLimiter, requirePermission('reports.customExport'), async (req, res, next) => {
+// Every live reservation the custom export covers — all of them (utils/paging.js,
+// audit C1-H3), newest first as before.
+async function loadCustomReportRows(orgId) {
+  const rows = await readAllRows(() => supabaseAdmin
+    .from('re_reservations')
+    .select(`
+      id, status, property_type, reserved_at, escalation_stage,
+      customer_id,
+      re_customers(full_name, email, phone, referral_code),
+      re_units(unit_number, list_price, re_projects(name)),
+      re_sales_reps(users(full_name)),
+      re_installment_plans(
+        status, total_amount,
+        re_installment_schedule(status, amount_due, due_date, paid_at)
+      )`)
+    .eq('organization_id', orgId)
+    .neq('status', 'cancelled'));
+  return orderRows(rows, 'reserved_at', { ascending: false });
+}
+
+router.get('/custom-export', exportLimiter, requirePermission('reports.customExport'), requireFeature('exports'), async (req, res, next) => {
   try {
     const columns = buildCustomReportColumns(req.query.fields);
     if (!columns.length) {
@@ -586,26 +565,24 @@ router.get('/custom-export', exportLimiter, requirePermission('reports.customExp
       });
     }
 
-    const { data, error } = await supabaseAdmin
-      .from('re_reservations')
-      .select(`
-        reserved_at, escalation_stage,
-        customer_id,
-        re_customers(full_name, email, phone, referral_code),
-        re_units(unit_number, list_price, re_projects(name)),
-        re_sales_reps(users(full_name)),
-        re_installment_plans(
-          status, total_amount,
-          re_installment_schedule(status, amount_due, due_date, paid_at)
-        )`)
-      .eq('organization_id', req.orgId)
-      .neq('status', 'cancelled')
-      .order('reserved_at', { ascending: false });
-    if (error) throw error;
+    const data = await loadCustomReportRows(req.orgId);
 
     const wantsStress = String(req.query.fields || '').split(',').some((f) => ['payment_stress', 'credit_score'].includes(f.trim()));
     const stress = wantsStress ? await stressByCustomer(req, (data || []).map((r) => r.customer_id).filter(Boolean)) : new Map();
-    const rows = (data || []).map((r) => ({ ...r, __figures: scheduleFigures(r), __stress: stress.get(r.customer_id) || null }));
+    const wantsOutright = String(req.query.fields || '').split(',').some((f) => f.trim() === 'payment_status');
+    const outrightStatuses = wantsOutright ? await outrightSale.statusesFor(req.orgId, (data || []).filter(isOutright)) : new Map();
+    const book = await finance.loadBook(req.orgId);
+    const ledgers = new Map(book.rows.map((row) => [row.reservation_id, row]));
+    const lastPaid = new Map();
+    for (const c of book.cash) {
+      if (!c.reservation_id) continue;
+      const day = c.date || 'Date unknown';
+      const prev = lastPaid.get(c.reservation_id);
+      if (!prev || prev === 'Date unknown' || (c.date && c.date > prev)) lastPaid.set(c.reservation_id, day);
+    }
+    const rows = (data || []).map((r) => ({
+      ...r, __figures: scheduleFigures(r, ledgers.get(r.id), lastPaid.get(r.id)), __stress: stress.get(r.customer_id) || null, __outright: outrightStatuses.get(r.id) || null,
+    }));
     const stamp = new Date().toISOString().slice(0, 10);
 
     audit(req, {
@@ -632,7 +609,9 @@ router.get('/custom-export', exportLimiter, requirePermission('reports.customExp
 function bucketPaymentsByDayOfMonth(payments) {
   const days = Array.from({ length: 31 }, (_, i) => ({ day: i + 1, amount: 0, count: 0 }));
   for (const payment of payments || []) {
-    const dayOfMonth = Number(String(payment.paid_at || '').slice(8, 10));
+    // A payment whose date is unknown says nothing about which day buyers pay on.
+    if (!payment.paid_at || isUndated(payment)) continue;
+    const dayOfMonth = Number(lagosDateOf(payment.paid_at).slice(8, 10));
     if (dayOfMonth >= 1 && dayOfMonth <= 31) {
       const bucket = days[dayOfMonth - 1];
       bucket.amount = round2(bucket.amount + Number(payment.amount || 0));
@@ -655,7 +634,8 @@ router.get('/payment-heatmap', requirePermission('reports.heatmap'), async (req,
         ? 'amount, paid_at, re_installment_schedule!inner(re_installment_plans!inner(re_reservations!inner(re_units!inner(project_id))))'
         : 'amount, paid_at')
       .eq('organization_id', req.orgId)
-      .is('voided_at', null);
+      .is('voided_at', null)
+      .is('reallocated_from_payment_id', null);
     if (projectId) {
       query = query.eq('re_installment_schedule.re_installment_plans.re_reservations.re_units.project_id', projectId);
     }
@@ -683,24 +663,25 @@ const EXPORTS = {
     // second, near-identical loader: the columns and the data shape must
     // stay in lockstep with the unfiltered "Export buyers" button, and a
     // second copy is the one that drifts.
+    // Every export reads through readAllRows (utils/paging.js): all the rows, not
+    // the first "Max rows" PostgREST hands back (audit C1-H3), then the order the
+    // file has always had.
     async load(orgId, params = {}) {
-      let query = supabaseAdmin
-        .from('re_customers')
-        .select(`
-          id, full_name, phone, email, source, created_at,
-          re_reservations(
-            status,
-            re_units(unit_number, bedrooms, bathrooms, parking_spaces, floor_level, furnishing_status, re_projects(name))
-          )`)
-        .eq('organization_id', orgId)
-        .order('full_name');
-      if (params.ids) {
-        const ids = String(params.ids).split(',').map((id) => id.trim()).filter(Boolean);
+      const ids = params.ids ? String(params.ids).split(',').map((id) => id.trim()).filter(Boolean) : [];
+      const rows = await readAllRows(() => {
+        let query = supabaseAdmin
+          .from('re_customers')
+          .select(`
+            id, full_name, phone, email, source, created_at,
+            re_reservations(
+              status,
+              re_units(unit_number, bedrooms, bathrooms, parking_spaces, floor_level, furnishing_status, re_projects(name))
+            )`)
+          .eq('organization_id', orgId);
         if (ids.length) query = query.in('id', ids);
-      }
-      const { data, error } = await query;
-      if (error) throw error;
-      return data || [];
+        return query;
+      });
+      return orderRows(rows, 'full_name');
     },
     columns: [
       ['Full name', 'full_name'],
@@ -729,10 +710,10 @@ const EXPORTS = {
   payments: {
     filename: 'payments',
     async load(orgId) {
-      const { data, error } = await supabaseAdmin
+      const rows = await readAllRows(() => supabaseAdmin
         .from('re_payments')
         .select(`
-          amount, method, paystack_reference, paid_at, overpayment, reallocated_from_payment_id,
+          id, amount, method, paystack_reference, paid_at, overpayment, reallocated_from_payment_id,
           re_installment_schedule(
             installment_number, due_date, amount_due,
             re_installment_plans(
@@ -743,13 +724,11 @@ const EXPORTS = {
               )
             )
           )`)
-        .eq('organization_id', orgId)
-        .order('paid_at', { ascending: false });
-      if (error) throw error;
-      return data || [];
+        .eq('organization_id', orgId));
+      return orderRows(rows, 'paid_at', { ascending: false });
     },
     columns: [
-      ['Date paid', (r) => String(r.paid_at || '').slice(0, 10)],
+      ['Date paid', (r) => (isUndated(r) ? 'Date unknown' : lagosDateOf(r.paid_at) || '')],
       ['Buyer', (r) => reservationOf(r)?.re_customers?.full_name || ''],
       ['Phone', (r) => reservationOf(r)?.re_customers?.phone || ''],
       ['Project', (r) => reservationOf(r)?.re_units?.re_projects?.name || ''],
@@ -777,10 +756,10 @@ const EXPORTS = {
   schedule: {
     filename: 'payment-schedule',
     async load(orgId) {
-      const { data, error } = await supabaseAdmin
+      const rows = await readAllRows(() => supabaseAdmin
         .from('re_installment_schedule')
         .select(`
-          installment_number, due_date, amount_due, status, paid_at,
+          id, installment_number, due_date, amount_due, status, paid_at,
           re_installment_plans!inner(
             total_amount, number_of_installments,
             re_reservations!inner(
@@ -789,10 +768,8 @@ const EXPORTS = {
               re_units(unit_number, re_projects(name))
             )
           )`)
-        .eq('organization_id', orgId)
-        .order('due_date');
-      if (error) throw error;
-      return data || [];
+        .eq('organization_id', orgId));
+      return orderRows(rows, 'due_date');
     },
     columns: [
       ['Buyer', (r) => r.re_installment_plans?.re_reservations?.re_customers?.full_name || ''],
@@ -804,7 +781,7 @@ const EXPORTS = {
       ['Due date', 'due_date'],
       ['Amount due', 'amount_due'],
       ['Status', 'status'],
-      ['Paid at', (r) => String(r.paid_at || '').slice(0, 10)],
+      ['Paid at', (r) => (r.status === 'paid' && (!r.paid_at || isUndated(r)) ? 'Date unknown' : String(r.paid_at || '').slice(0, 10))],
       ['Escalation', (r) => r.re_installment_plans?.re_reservations?.escalation_stage || ''],
     ],
   },
@@ -822,17 +799,15 @@ const EXPORTS = {
     filename: 'hardship-requests',
     permission: 'hardship.review',
     async load(orgId) {
-      const { data, error } = await supabaseAdmin
+      const rows = await readAllRows(() => supabaseAdmin
         .from('re_hardship_requests')
         .select(`
-          status, pause_months, reason, requested_by_portal, reviewed_at, applied_at, created_at,
+          id, status, pause_months, reason, requested_by_portal, reviewed_at, applied_at, created_at,
           re_customers(full_name, phone),
           re_reservations(re_units(unit_number, re_projects(name)))
         `)
-        .eq('organization_id', orgId)
-        .order('created_at', { ascending: false });
-      if (error) throw error;
-      return data || [];
+        .eq('organization_id', orgId));
+      return orderRows(rows, 'created_at', { ascending: false });
     },
     columns: [
       ['Buyer', (r) => r.re_customers?.full_name || ''],
@@ -853,18 +828,16 @@ const EXPORTS = {
     filename: 'legal-cases',
     permission: 'legal.read',
     async load(orgId) {
-      const { data, error } = await supabaseAdmin
+      const rows = await readAllRows(() => supabaseAdmin
         .from('re_legal_cases')
         .select(`
-          status, lawyer_name, lawyer_phone, demand_letter_sent_at,
+          id, status, lawyer_name, lawyer_phone, demand_letter_sent_at,
           settlement_amount, settlement_date, notes, created_at,
           re_customers(full_name, phone),
           re_reservations(re_units(unit_number, re_projects(name)))
         `)
-        .eq('organization_id', orgId)
-        .order('created_at', { ascending: false });
-      if (error) throw error;
-      return data || [];
+        .eq('organization_id', orgId));
+      return orderRows(rows, 'created_at', { ascending: false });
     },
     columns: [
       ['Buyer', (r) => r.re_customers?.full_name || ''],
@@ -886,17 +859,15 @@ const EXPORTS = {
     filename: 'financing-requests',
     permission: 'financing.read',
     async load(orgId) {
-      const { data, error } = await supabaseAdmin
+      const rows = await readAllRows(() => supabaseAdmin
         .from('re_financing_requests')
         .select(`
-          bank_name, amount_requested, status, submitted_at, bank_reference, notes, created_at,
+          id, bank_name, amount_requested, status, submitted_at, bank_reference, notes, created_at,
           re_customers(full_name, phone),
           re_reservations(re_units(unit_number, re_projects(name)))
         `)
-        .eq('organization_id', orgId)
-        .order('created_at', { ascending: false });
-      if (error) throw error;
-      return data || [];
+        .eq('organization_id', orgId));
+      return orderRows(rows, 'created_at', { ascending: false });
     },
     columns: [
       ['Buyer', (r) => r.re_customers?.full_name || ''],
@@ -917,17 +888,15 @@ const EXPORTS = {
     filename: 'handover-checklists',
     permission: 'handover.manage',
     async load(orgId) {
-      const { data, error } = await supabaseAdmin
+      const rows = await readAllRows(() => supabaseAdmin
         .from('re_handover_checklists')
         .select(`
-          status, handover_date, keys_handed, created_at,
+          id, status, handover_date, keys_handed, created_at,
           re_reservations(re_customers(full_name, phone), re_units(unit_number, re_projects(name))),
           re_snagging_items(status)
         `)
-        .eq('organization_id', orgId)
-        .order('created_at', { ascending: false });
-      if (error) throw error;
-      return data || [];
+        .eq('organization_id', orgId));
+      return orderRows(rows, 'created_at', { ascending: false });
     },
     columns: [
       ['Buyer', (r) => r.re_reservations?.re_customers?.full_name || ''],
@@ -947,17 +916,15 @@ const EXPORTS = {
     filename: 'contractor-payments',
     permission: 'contractors.manage',
     async load(orgId) {
-      const { data, error } = await supabaseAdmin
+      const rows = await readAllRows(() => supabaseAdmin
         .from('re_contractor_payments')
         .select(`
-          amount, due_date, paid_date, status, description, created_at,
+          id, amount, due_date, paid_date, status, description, created_at,
           re_contractors(name, type),
           re_projects(name)
         `)
-        .eq('organization_id', orgId)
-        .order('due_date', { ascending: false });
-      if (error) throw error;
-      return data || [];
+        .eq('organization_id', orgId));
+      return orderRows(rows, 'due_date', { ascending: false });
     },
     columns: [
       ['Contractor', (r) => r.re_contractors?.name || ''],
@@ -976,18 +943,16 @@ const EXPORTS = {
     filename: 'community-posts',
     permission: 'community.moderate',
     async load(orgId) {
-      const { data, error } = await supabaseAdmin
+      const rows = await readAllRows(() => supabaseAdmin
         .from('re_community_posts')
         .select(`
-          content, pinned, moderated, created_at,
+          id, content, pinned, moderated, created_at,
           re_customers(full_name),
           re_projects(name),
           re_community_replies(id, deleted_at)
         `)
-        .eq('organization_id', orgId)
-        .order('created_at', { ascending: false });
-      if (error) throw error;
-      return data || [];
+        .eq('organization_id', orgId));
+      return orderRows(rows, 'created_at', { ascending: false });
     },
     columns: [
       ['Author', (r) => r.re_customers?.full_name || ''],
@@ -1021,7 +986,7 @@ function primaryUnit(customer) {
   return live?.re_units || null;
 }
 
-router.get('/export/:kind', exportLimiter, requirePermission('reports.export'), async (req, res, next) => {
+router.get('/export/:kind', exportLimiter, requirePermission('reports.export'), requireFeature('exports'), async (req, res, next) => {
   try {
     const spec = EXPORTS[req.params.kind];
     if (!spec) {
@@ -1132,3 +1097,5 @@ module.exports.periodRange = periodRange;
 module.exports.buildCustomReportColumns = buildCustomReportColumns;
 module.exports.bucketPaymentsByDayOfMonth = bucketPaymentsByDayOfMonth;
 module.exports.CUSTOM_REPORT_FIELDS = CUSTOM_REPORT_FIELDS;
+module.exports.EXPORTS = EXPORTS;
+module.exports.loadCustomReportRows = loadCustomReportRows;

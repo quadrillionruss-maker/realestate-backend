@@ -10,14 +10,17 @@
 // Every account is torn down and the teardown is verified.
 'use strict';
 const fs = require('fs');
+const projectRefs = require('../../src/config/projectRefs'); // the ONE place the project refs are written (src/config/projectRefs.js)
 const path = require('path');
 const { Stack, makeChecks, REPO, FRONT, API, sleep } = require('./support/waHarness');
 const { chromium } = require(path.join(REPO, 'node_modules', 'playwright'));
 
 const OUT = path.join(REPO, 'test-results', 'e2e'); // git-ignored
-const PRODUCTION = /localhost:4000|onrender\.com|vercel\.app|zerxjalgbsftiwhtiaim/;
+const PRODUCTION = projectRefs.productionEscapePattern({ vercel: true });
 const VIEWPORTS = [{ name: '1280', width: 1280, height: 900 }, { name: '390', width: 390, height: 844, mobile: true }];
 const GOOD = 'EAAGoodTokenForE2E000000000002';
+// The workspace's own Meta App Secret (#17): automatic sending cannot be switched on without one.
+const APP_SECRET = 'e2e-browser-app-secret-' + require('crypto').randomBytes(8).toString('hex');
 
 (async () => {
   fs.mkdirSync(OUT, { recursive: true });
@@ -160,9 +163,11 @@ const GOOD = 'EAAGoodTokenForE2E000000000002';
 
       await page.fill('#s-wa-phone', '100000000000002');
       await page.fill('#s-wa-token', GOOD);
+      await page.fill('#s-wa-app-secret', APP_SECRET);
       await page.locator('#form-whatsapp button[type=submit]').click();
       await page.waitForFunction(() => /Connection\s*Connected/.test(document.querySelector('#wa-automation .wa-status-rows')?.textContent || ''), null, { timeout: 15000 });
       await settle(page, 'save connection');
+      check('...the App Secret is not echoed anywhere in the page', !(await page.content()).includes(APP_SECRET));
       st = await panelState(page);
       check('saved: Connected, automatic sending Off', /Connected/.test(st.raw) && !/Not connected/.test(st.raw) && !st.on, st.raw);
       check('...Switch on stays disabled until a test succeeds, with the reason shown', await page.locator('#btn-wa-auto-on').isDisabled() && /test message/i.test(await text(panel)), await text(panel));

@@ -19,6 +19,7 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { requirePermission } = require('../middleware/rbac');
+const { requireFeature } = require('../middleware/entitlements');
 const inquiries = require('../services/inquiryService');
 
 const router = express.Router();
@@ -37,7 +38,7 @@ router.get('/config', requirePermission('inquiries.read'), async (req, res, next
   try { res.json(await inquiries.describe(req.orgId)); } catch (e) { next(e); }
 });
 
-router.put('/config', requirePermission('funnel.configure'), writeLimiter, async (req, res, next) => {
+router.put('/config', requirePermission('funnel.configure'), requireFeature('inquiries', { readsOpen: true }), writeLimiter, async (req, res, next) => {
   try { res.json(await inquiries.saveConfig(req, req.body)); } catch (e) { next(e); }
 });
 
@@ -55,7 +56,7 @@ router.get('/', requirePermission('inquiries.read'), async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-router.post('/', requirePermission('inquiries.write'), writeLimiter, async (req, res, next) => {
+router.post('/', requirePermission('inquiries.write'), requireFeature('inquiries', { readsOpen: true }), writeLimiter, async (req, res, next) => {
   try { res.status(201).json(await inquiries.log(req, req.body)); } catch (e) { next(e); }
 });
 
@@ -63,23 +64,23 @@ router.get('/:id', requirePermission('inquiries.read'), async (req, res, next) =
   try { res.json(await inquiries.detail(req, req.params.id)); } catch (e) { next(e); }
 });
 
-router.patch('/:id', requirePermission('inquiries.write'), writeLimiter, async (req, res, next) => {
+router.patch('/:id', requirePermission('inquiries.write'), requireFeature('inquiries', { readsOpen: true }), writeLimiter, async (req, res, next) => {
   try { res.json(await inquiries.update(req, req.params.id, req.body)); } catch (e) { next(e); }
 });
 
-router.post('/:id/stage', requirePermission('inquiries.write'), writeLimiter, async (req, res, next) => {
+router.post('/:id/stage', requirePermission('inquiries.write'), requireFeature('inquiries', { readsOpen: true }), writeLimiter, async (req, res, next) => {
   try { res.status(201).json(await inquiries.recordStage(req, req.params.id, req.body)); } catch (e) { next(e); }
 });
 
-router.post('/:id/lost', requirePermission('inquiries.write'), writeLimiter, async (req, res, next) => {
+router.post('/:id/lost', requirePermission('inquiries.write'), requireFeature('inquiries', { readsOpen: true }), writeLimiter, async (req, res, next) => {
   try { res.status(201).json(await inquiries.markLost(req, req.params.id, req.body)); } catch (e) { next(e); }
 });
 
-router.post('/:id/events/:eventId/void', requirePermission('inquiries.write'), writeLimiter, async (req, res, next) => {
+router.post('/:id/events/:eventId/void', requirePermission('inquiries.write'), requireFeature('inquiries', { readsOpen: true }), writeLimiter, async (req, res, next) => {
   try { res.json(await inquiries.voidEvent(req, req.params.id, req.params.eventId, req.body?.reason)); } catch (e) { next(e); }
 });
 
-router.post('/:id/void', requirePermission('inquiries.write'), writeLimiter, async (req, res, next) => {
+router.post('/:id/void', requirePermission('inquiries.write'), requireFeature('inquiries', { readsOpen: true }), writeLimiter, async (req, res, next) => {
   try { res.json(await inquiries.voidInquiry(req, req.params.id, req.body?.reason)); } catch (e) { next(e); }
 });
 

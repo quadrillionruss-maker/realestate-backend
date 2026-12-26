@@ -22,6 +22,13 @@ const OVERRIDES = {
   re_inquiry_stage_events: { stage_key: 'qualified' },
   // A narration has a body exactly when it succeeded (migrations/117); a failed one needs none.
   re_velocity_narrations: { status: 'failed' },
+  // A pilot row is free (re_subscriptions_pilot_free, migrations/120); the generic rule picks 'pilot' with a positive amount.
+  re_subscriptions: { plan: 'starter' },
+  // A discount adds up to the kobo: discount = list - agreed, and agreed is below list (migrations/118).
+  re_outright_discounts: { list_price: 100, agreed_price: 90, discount_amount: 10, discount_percent: 10 },
+  // A closure is a cancellation with an outcome, made with money recorded, from a different status (migrations/125).
+  re_reservation_closures: { from_status: 'confirmed', to_status: 'cancelled', outcome: 'refunded', reason: 'seeded closure reason', money_recorded: 1 },
+  re_payment_provider_events: { provider: 'paystack', event_type: 'refund.processed', event_key: 'seeded-refund', transaction_reference: 'REINST-seeded', currency: 'NGN', amount: 1 },
 };
 
 // Nullable columns a row still cannot do without. An inquiry has no person only once it

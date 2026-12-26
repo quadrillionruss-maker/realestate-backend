@@ -47,12 +47,13 @@ async function run(orgId) {
     .from('re_documents')
     .select(`
       id, doc_type, status, generated_at,
-      re_reservations(customer_id, re_customers(id, full_name, phone, whatsapp_opt_out))
+      re_reservations(customer_id, re_customers(id, full_name, phone, whatsapp_opt_out, portal_token_version))
     `)
     .eq('organization_id', orgId)
     .in('doc_type', documents.SIGNABLE_DOC_TYPES)
     .in('status', ['generated', 'sent'])
-    .is('signed_at', null);
+    .is('signed_at', null)
+    .is('superseded_at', null);
   if (error) throw error;
 
   let remindersSent = 0;
@@ -75,7 +76,8 @@ async function run(orgId) {
 
     if ((await daysSinceLastReminder(orgId, doc.id)) < REMINDER_INTERVAL_DAYS) return;
 
-    const signingUrl = documents.issueSigningUrl({ id: doc.id, organization_id: orgId });
+    // #18: the link carries the buyer's link version, so revoking their links revokes this one.
+    const signingUrl = documents.issueSigningUrl({ id: doc.id, organization_id: orgId }, customer);
     if (!signingUrl) return; // no APP_URL configured — nothing usable to send
 
     const label = doc.doc_type.replace(/_/g, ' ');

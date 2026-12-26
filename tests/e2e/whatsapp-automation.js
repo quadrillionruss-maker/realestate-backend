@@ -9,6 +9,10 @@
 'use strict';
 const crypto = require('crypto');
 const { Stack, makeChecks, sleep } = require('./support/waHarness');
+// A plan that starts 30 days after today in Lagos, so its first installment is always in the
+// future. A fixed date here turned this suite red once that date passed.
+const { lagosDateOf, addDays } = require('../../src/utils/lagosTime');
+const FUTURE_START = addDays(lagosDateOf(new Date()), 30);
 
 const wa = (phone) => '234' + String(phone).replace(/^0/, '');
 const naira = (n) => Number(n);
@@ -56,7 +60,7 @@ const naira = (n) => Number(n);
     const mkReservation = async (customerId, unitNo) => {
       const unit = { id: idOf((await call(A.owner, 'POST', '/re/units', { project_id: project.id, unit_number: unitNo, list_price: 2000000 })).body, 'unit') };
       const r = await call(A.owner, 'POST', '/re/reservations', { unit_id: unit.id, customer_id: customerId,
-        plan: { total_amount: 2000000, number_of_installments: 2, frequency: 'monthly', start_date: '2027-01-15' } });
+        plan: { total_amount: 2000000, number_of_installments: 2, frequency: 'monthly', start_date: FUTURE_START } });
       if (r.status >= 300) throw new Error(`reservation ${unitNo}: ${r.status} ${JSON.stringify(r.body)}`);
       const resId = idOf(r.body, 'reservation');
       const sr = await call(A.owner, 'GET', `/re/payments/schedule?limit=100&reservation_id=${resId}`);
@@ -75,6 +79,9 @@ const naira = (n) => Number(n);
     const setConn = (body) => call(A.owner, 'PUT', '/re/settings/whatsapp', body);
     const GOOD = 'EAAGoodTokenForE2E000000000001';
     const PHONE_ID = '100000000000001';
+    // Each workspace's own Meta App Secret (#17): an inbound delivery is accepted only signed with it.
+    const APP_SECRET_A = 'e2e-app-secret-A-' + crypto.randomBytes(8).toString('hex');
+    const APP_SECRET_B = 'e2e-app-secret-B-' + crypto.randomBytes(8).toString('hex');
     const notifs = async (acct = A.owner, q = '?channel=whatsapp&limit=200') => (await call(acct, 'GET', '/re/audit/notifications' + q)).body;
     const auditLog = async (q) => (await call(A.owner, 'GET', '/re/audit?limit=200' + (q || ''))).body;
     const tasks = async (acct = A.owner) => (await call(acct, 'GET', '/re/tasks')).body;
@@ -94,8 +101,11 @@ const naira = (n) => Number(n);
     r = await call(A.owner, 'POST', W('/test'), { to: '08031110001' });
     check('test message refused while not connected, and nothing is sent', r.status === 200 && r.body.valid === false && stack.calls('whatsapp').length === 0, r.body);
 
-    r = await setConn({ whatsapp_phone_number_id: PHONE_ID, whatsapp_token: GOOD });
+    r = await setConn({ whatsapp_phone_number_id: 'not-a-number-id', whatsapp_token: GOOD });
+    check('#17: a phone number id that is not digits is refused (400), nothing saved', r.status === 400 && !(await autoState()).connected, r);
+    r = await setConn({ whatsapp_phone_number_id: ` ${PHONE_ID} `, whatsapp_token: GOOD });
     check('connect: phone number id + token saved', r.status === 200, r);
+    check('...the number id is stored trimmed', r.body.whatsapp_phone_number_id === PHONE_ID, r.body.whatsapp_phone_number_id);
     check('...response never contains the token', !JSON.stringify(r.body).includes(GOOD), r.body);
     s = await autoState();
     check('connected, still OFF, no test yet', s.connected === true && s.automation_enabled === false && !s.test_succeeded_at, s);
@@ -111,6 +121,15 @@ const naira = (n) => Number(n);
     check('test message to a valid number succeeds', r.status === 200 && r.body.valid === true, r.body);
     check('...exactly one Meta call, to 2348031110001, the hello_world template', testCalls.length === 1 && testCalls[0].to === wa('08031110001') && testCalls[0].template === 'hello_world', testCalls);
     check('...state now shows a test time', !!(r.body.state && r.body.state.test_succeeded_at), r.body.state);
+
+    s = await autoState();
+    check('#17: no App Secret yet → replies cannot be verified, so it cannot be switched on', s.inbound_verifiable === false && s.can_enable === false && (s.blockers || []).some((b) => b.code === 'no_app_secret'), s);
+    r = await call(A.owner, 'PUT', W('/automation'), { enabled: true });
+    check('...enable refused (409), saying to add the App Secret', r.status === 409 && /App Secret/i.test(JSON.stringify(r.body)), r);
+    r = await setConn({ whatsapp_app_secret: APP_SECRET_A });
+    s = await autoState();
+    check('...App Secret saved: replies verifiable, and the earlier test still counts (the secret is not a sending credential)', r.status === 200 && r.body.whatsapp_app_secret_configured === true && s.inbound_verifiable === true && s.can_enable === true, s);
+    check('...the response never contains the secret', !JSON.stringify(r.body).includes(APP_SECRET_A));
 
     r = await call(A.owner, 'PUT', W('/automation'), { enabled: 'yes' });
     check('PUT with a non-boolean is a 400', r.status === 400, r);
@@ -317,7 +336,11 @@ const naira = (n) => Number(n);
     check('B\'s automation state is its own: not connected, OFF', s.connected === false && s.automation_enabled === false, s);
     r = await call(B.owner, 'PUT', W('/automation'), { enabled: true });
     check('B cannot switch automation on (no connection of its own) even though A is connected', r.status === 409, r);
-    r = await call(B.owner, 'PUT', '/re/settings/whatsapp', { whatsapp_token: 'EAAB-token-for-B-0000000000', whatsapp_phone_number_id: '200000000000002' });
+    r = await call(B.owner, 'PUT', '/re/settings/whatsapp', { whatsapp_token: 'EAAB-token-for-B-0000000000', whatsapp_phone_number_id: PHONE_ID });
+    check('#17: B cannot save A\'s number id (409 whatsapp_number_taken), and is not told which workspace has it', r.status === 409 && r.body.code === 'whatsapp_number_taken' && !JSON.stringify(r.body).includes(A.owner.workspace), r);
+    s = await autoState();
+    check('...A\'s connection is untouched by the attempt', s.connected === true, s);
+    r = await call(B.owner, 'PUT', '/re/settings/whatsapp', { whatsapp_token: 'EAAB-token-for-B-0000000000', whatsapp_phone_number_id: '200000000000002', whatsapp_app_secret: APP_SECRET_B });
     s = await autoState();
     check('B connecting its own number leaves A\'s connection and switch untouched', r.status === 200 && s.connected === true, s);
     // a workspace header naming B, sent with A's token
@@ -371,14 +394,21 @@ const naira = (n) => Number(n);
     const skippedReceipt = nl.find((n) => n.template === 'payment_receipt_whatsapp' && n.status === 'skipped');
     check('...it is logged as skipped, saying why', !!skippedReceipt && /switched off|off/i.test(skippedReceipt.error || ''), skippedReceipt || nl.slice(0, 3));
     
-    // legal notice
+    // legal notice — audit C1-L12: opening a case never messages the buyer, automation on or off.
+    // It files a task holding a drafted message for the person who opened it.
     m = stack.mark();
     r = await call(A.owner, 'POST', '/re/legal-cases', { customer_id: C.resv1, reservation_id: R.resv1.id, lawyer_name: 'E2E Lawyer' });
     await sleep(1500);
-    check('legal case opened (HTTP 201)', r.status === 201, r);
-    check('...no WhatsApp legal notice with automation OFF', stack.since(m, 'whatsapp').length === 0, stack.since(m, 'whatsapp'));
+    check('legal case opened (HTTP 201), demand letter queued, a task filed', r.status === 201 && r.body.demand_letter_status === 'queued' && !!r.body.task_id, r);
+    check('...no WhatsApp legal notice', stack.since(m, 'whatsapp').length === 0, stack.since(m, 'whatsapp'));
     nl = await notifs();
-    check('...logged skipped', nl.some((n) => n.template === 'legal_case_opened' && n.status === 'skipped'), nl.filter((n) => n.template === 'legal_case_opened'));
+    check('...and none even attempted (no legal_case_opened notification at all)', !nl.some((n) => n.template === 'legal_case_opened'), nl.filter((n) => n.template === 'legal_case_opened'));
+    {
+      const tl = (await call(A.owner, 'GET', '/re/tasks')).body;
+      const t = (Array.isArray(tl) ? tl : []).find((x) => x.id === r.body.task_id);
+      check('...the task is the owner\'s, on the reservation, and says nothing was sent',
+        !!t && t.assigned_to === A.owner.id && t.related_reservation_id === R.resv1.id && /Nothing has been sent/.test(t.notes || '') && /escalated to legal recovery/.test(t.notes || ''), t);
+    }
 
     // signing link
     m = stack.mark();
@@ -398,7 +428,14 @@ const naira = (n) => Number(n);
     }
 
     // inbound
-    const inbound = (from, text, id) => stack.call('POST', '/webhooks/whatsapp', { body: { object: 'whatsapp_business_account', entry: [{ changes: [{ value: { metadata: { phone_number_id: PHONE_ID }, messages: [{ from, id: id || 'wamid.in.' + crypto.randomBytes(4).toString('hex'), text: { body: text } }] } }] }] } });
+    // Signed the way Meta signs: HMAC-SHA256 of the exact bytes, with the App Secret of the App
+    // the number is on (#17). `secret: null` sends it unsigned.
+    const inbound = (from, text, id, { secret = APP_SECRET_A, phoneId = PHONE_ID } = {}) => {
+      const raw = JSON.stringify({ object: 'whatsapp_business_account', entry: [{ changes: [{ value: { metadata: { phone_number_id: phoneId }, messages: [{ from, id: id || 'wamid.in.' + crypto.randomBytes(4).toString('hex'), text: { body: text } }] } }] }] });
+      const headers = { 'Content-Type': 'application/json' };
+      if (secret) headers['X-Hub-Signature-256'] = 'sha256=' + crypto.createHmac('sha256', secret).update(raw).digest('hex');
+      return stack.call('POST', '/webhooks/whatsapp', { raw, headers });
+    };
     m = stack.mark();
     const tasksN = (await tasks()).length;
     r = await inbound(wa('08031110006'), 'Hello, what is my balance?');
@@ -430,6 +467,22 @@ const naira = (n) => Number(n);
     await inbound(wa('08031110010'), 'STOP', dup); await sleep(6000);
     check('a redelivered webhook message (same id) is processed once', stack.since(m, 'whatsapp').length === afterFirst && afterFirst === 1, { afterFirst, total: stack.since(m, 'whatsapp').length });
     await put(A.owner, C.stopper, { status: 'granted', method: 'whatsapp_reply' }).catch(() => {});
+
+    // #17 — the C2-H1 forgery: another workspace's secret, or none, cannot speak for A's number.
+    const beforeForgery = (await consent(A.owner, C.stopper)).body;
+    m = stack.mark();
+    r = await inbound(wa('08031110010'), 'STOP', null, { secret: APP_SECRET_B });
+    check('#17: a STOP for A\'s number signed with B\'s own App Secret → 401', r.status === 401, r);
+    r = await inbound(wa('08031110010'), 'STOP', null, { secret: null });
+    check('#17: the same STOP unsigned → 401', r.status === 401, r);
+    r = await inbound(wa('08031110010'), 'STOP', null, { secret: APP_SECRET_A, phoneId: '999999999999999' });
+    check('#17: a number no workspace holds → 401', r.status === 401, r);
+    await sleep(3000);
+    r = await consent(A.owner, C.stopper);
+    check('...A\'s buyer\'s consent is exactly as it was, and nothing was sent',
+      r.body.whatsapp_consent_status === beforeForgery.whatsapp_consent_status && r.body.whatsapp_opt_out === beforeForgery.whatsapp_opt_out
+      && r.body.whatsapp_consent_changed_at === beforeForgery.whatsapp_consent_changed_at && stack.since(m, 'whatsapp').length === 0,
+      { before: beforeForgery.whatsapp_consent_status, after: r.body.whatsapp_consent_status, calls: stack.since(m, 'whatsapp').length });
 
     // campaign
     r = await call(A.owner, 'POST', '/re/campaigns', { name: 'e2e wa', type: 'whatsapp', message_body: 'Hello from the e2e', audience: { all: true } });
@@ -513,20 +566,21 @@ const naira = (n) => Number(n);
     const again = await stack.runAgent('sales', A.owner.workspace);
     check('running it again the same day sends nothing new (once per template per day)', again.ok && again.result.sent === 0 && stack.since(m, 'whatsapp').length === 0, { again, calls: stack.since(m, 'whatsapp').length });
 
-    // Meta refuses credentials on an automated send
+    // Meta refuses credentials on an automated send (a Paystack receipt to a GRANTED buyer;
+    // opening a legal case no longer sends anything — audit C1-L12)
     m = stack.mark();
     stack.setGraph('oauth');
-    r = await call(A.owner, 'POST', '/re/legal-cases', { customer_id: C.resv2, reservation_id: R.resv2.id, lawyer_name: 'E2E Lawyer' });
+    await wh(PSK, R.resv2.scheduleId, 20000000);
     await sleep(6000);
     s = await autoState();
     check('automated send refused by Meta with a credentials error: automation switched OFF by the system', s.automation_enabled === false && /credentials/i.test(s.automation_disabled_reason || ''), s);
-    check('...the failed send is logged as failed, not sent', (await notifs()).some((n) => n.template === 'legal_case_opened' && n.status === 'failed'), 'see notifications');
+    check('...the failed send is logged as failed, not sent', (await notifs()).some((n) => n.template === 'payment_receipt_whatsapp' && n.status === 'failed' && n.recipient && n.recipient.includes('8031110008')), 'see notifications');
     stack.setGraph('ok');
     s = await autoState();
     check('...fixing Meta does not switch it back on', s.automation_enabled === false);
     m = stack.mark();
-    r = await call(A.owner, 'POST', '/re/legal-cases', { customer_id: C.resv4, reservation_id: R.resv4.id });
-    await sleep(2000);
+    await wh(PSK, R.resv2.scheduleId, 10000000);
+    await sleep(6000);
     check('...and a later automated send is refused while OFF', stack.since(m, 'whatsapp').length === 0);
 
     // Disconnected: no sending even for compliance

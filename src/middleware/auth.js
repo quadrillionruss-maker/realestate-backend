@@ -13,6 +13,12 @@ const jwt = require('jsonwebtoken');
 const env = require('../config/env');
 const { supabaseAdmin } = require('./orgContext');
 const { callerIp } = require('../services/auditService');
+const { IMPERSONATION_MARK, IMPERSONATION_TTL_SECONDS } = require('../services/authService');
+const requestContext = require('../utils/requestContext');
+
+// A minute of clock skew between the signing and the checking.
+const IMPERSONATION_SKEW_SECONDS = 60;
+const IMPERSONATED_DEVICE = 'Archta administrator (impersonating)';
 
 // SECTION 3 — session visibility. Hashed, never the raw token: this table
 // is readable from GET /auth/sessions, and a token_hash is useless to
@@ -78,6 +84,20 @@ async function authenticate(req, res, next) {
     return res.status(401).json({ success: false, error: 'This token is not valid for the operator API.' });
   }
 
+  // ── An administrator's impersonation token (audit C1-M13) ──────────────
+  // Marked by adminService.impersonateWorkspace and never longer than 30 minutes. A
+  // marked token whose lifetime is longer, or whose mark is anything else, is refused
+  // outright: the mark is what makes everything done with it the administrator's.
+  let impersonation = null;
+  if (decoded.imp !== undefined) {
+    const lifetime = Number(decoded.exp) - Number(decoded.iat);
+    if (decoded.imp !== IMPERSONATION_MARK || !Number.isFinite(lifetime)
+      || lifetime > IMPERSONATION_TTL_SECONDS + IMPERSONATION_SKEW_SECONDS) {
+      return res.status(401).json({ success: false, error: 'This administrator session is not valid.' });
+    }
+    impersonation = { by: IMPERSONATION_MARK, expires_at: new Date(Number(decoded.exp) * 1000).toISOString() };
+  }
+
   // `sub` is the standard JWT claim and what Supabase Auth issues; `id` is
   // what hand-rolled auth services commonly use. Accept either so this API
   // works with whichever one is put in front of it.
@@ -102,14 +122,30 @@ async function authenticate(req, res, next) {
   // cache it — do not remove it.
   let tokenVersionOk = true;
   let emailVerifiedAt = null;
+  // The account's address as stored now (audit C1-L14), not the token's email claim,
+  // which is the address the token was minted under and can be stale.
+  let storedEmail = null;
+  // Whether this account has two-factor sign-in on (audit C1-L15): read in the same
+  // users read, for middleware/twoFactor.js's "this workspace requires 2FA" gate.
+  let totpEnabled = false;
+  // Sign-up approval (migrations/134): read in the same users read, for middleware/signupGate.js.
+  // Absent on a database without 134, which reads as approved (nobody can be pending there).
+  let signupStatus = 'approved';
   try {
     // email_verified_at rides along in the same read the session check already
     // needs, so gating on verification costs no extra round trip.
-    const { data: account, error } = await supabaseAdmin
+    const ACCOUNT_COLUMNS = 'token_version, email_verified_at, email, totp_enabled';
+    const readAccount = (columns) => supabaseAdmin
       .from('users')
-      .select('token_version, email_verified_at')
+      .select(columns)
       .eq('id', userId)
       .maybeSingle();
+    let { data: account, error } = await readAccount(`${ACCOUNT_COLUMNS}, signup_status`);
+    // Only the 134 column is missing: read again without it, so the token_version check below
+    // never fails open just because one migration has not been applied yet.
+    if (error && (error.code === '42703' || error.code === 'PGRST204') && /signup_status/.test(String(error.message || ''))) {
+      ({ data: account, error } = await readAccount(ACCOUNT_COLUMNS));
+    }
 
     if (error) {
       // 42703/42P01 = undefined column/table: a database that has not run
@@ -132,6 +168,9 @@ async function authenticate(req, res, next) {
       return res.status(401).json({ success: false, error: 'This account no longer exists.' });
     } else {
       emailVerifiedAt = account.email_verified_at || null;
+      storedEmail = account.email || null;
+      totpEnabled = account.totp_enabled === true;
+      if (typeof account.signup_status === 'string' && account.signup_status) signupStatus = account.signup_status;
       if (Number(decoded.tv || 0) !== Number(account.token_version || 0)) {
         tokenVersionOk = false;
       }
@@ -261,32 +300,28 @@ async function authenticate(req, res, next) {
       // branch (a device does not change mid-session); ip_address and
       // last_used_at are refreshed every time regardless.
       const orgIdForSession = teamId || userId;
-      supabaseAdmin
-        .from('re_sessions')
-        .upsert(
-          {
-            token_hash: tokenHash,
-            user_id: userId,
-            organization_id: orgIdForSession,
-            device_info: parseDeviceInfo(req.headers['user-agent']),
-            ip_address: callerIp(req),
-            last_used_at: new Date().toISOString(),
-          },
-          { onConflict: 'token_hash', ignoreDuplicates: false }
-        )
-        .then(
-          () => {},
-          (err) => console.warn('[auth] could not record session activity:', err.message)
-        );
+      const sessionRow = {
+        token_hash: tokenHash,
+        user_id: userId,
+        organization_id: orgIdForSession,
+        device_info: impersonation ? IMPERSONATED_DEVICE : parseDeviceInfo(req.headers['user-agent']),
+        ip_address: callerIp(req),
+        last_used_at: new Date().toISOString(),
+        // Audit C1-M13: the owner's Sessions list shows this one as the administrator's.
+        ...(impersonation ? { impersonated_by: IMPERSONATION_MARK } : {}),
+      };
+      recordSession(sessionRow);
     }
   } catch (err) {
     console.error('[auth] session check threw, refusing the request:', err.message);
     return res.status(503).json({ success: false, error: 'Could not verify this session. Try again shortly.' });
   }
 
+  if (impersonation) impersonation = { ...impersonation, owner_user_id: userId, owner_email: storedEmail || decoded.email || null };
+
   req.user = {
     id: userId,
-    email: decoded.email || null,
+    email: storedEmail || decoded.email || null,
     team_id: teamId,
     role,
     // The owner's toggles for a branch_manager in THIS workspace (migrations/
@@ -298,13 +333,54 @@ async function authenticate(req, res, next) {
     // Read by orgContext, which is what actually blocks the API for an
     // unverified address. Set here so there is one users lookup, not two.
     email_verified_at: emailVerifiedAt,
+    totp_enabled: totpEnabled,
+    // 'approved' | 'pending' | 'rejected' | 'invited' — read by middleware/signupGate.js and /auth/me.
+    signup_status: signupStatus,
   };
   // SECTION 3 — so a route can identify (and revoke) THIS request's own
   // session without the client ever having to know or send its id — see
   // GET /auth/me's current_session_id and the sign-out flow that uses it.
   req.tokenHash = tokenHash;
+  // Audit C1-M13: set only for an administrator's impersonation token. The rest of the
+  // request runs inside requestContext, so every audit entry written below it — by a
+  // route or by a service — names the administrator (auditService.write).
+  req.impersonation = impersonation;
 
+  if (impersonation) return requestContext.run({ impersonation }, () => next());
   next();
 }
 
-module.exports = { authenticate };
+// Fire-and-forget: never blocks the request, never fails it. The marked column
+// (impersonated_by, migrations/130) is dropped and the row written without it on a
+// database that does not have it yet.
+function recordSession(row) {
+  const upsert = (fields) => supabaseAdmin
+    .from('re_sessions')
+    .upsert(fields, { onConflict: 'token_hash', ignoreDuplicates: false });
+  Promise.resolve(upsert(row))
+    .then((result) => {
+      const error = result && result.error;
+      if (error && row.impersonated_by && ['42703', 'PGRST204'].includes(error.code)) {
+        const { impersonated_by: _dropped, ...rest } = row;
+        return upsert(rest);
+      }
+      if (error) console.warn('[auth] could not record session activity:', error.message);
+      return null;
+    })
+    .catch((err) => console.warn('[auth] could not record session activity:', err.message));
+}
+
+// Audit C1-M13: what an administrator's impersonation session may never do — the
+// owner's password, email, 2FA, sign-in methods, sessions and ownership. Answers 403
+// and returns true when it refused; the route returns at once.
+function refuseWhileImpersonating(req, res, what) {
+  if (!req.impersonation) return false;
+  res.status(403).json({
+    success: false,
+    code: 'IMPERSONATION_FORBIDDEN',
+    error: `An administrator session cannot ${what}. Only the account owner can, signed in as themselves.`,
+  });
+  return true;
+}
+
+module.exports = { authenticate, refuseWhileImpersonating, IMPERSONATED_DEVICE };
