@@ -274,7 +274,7 @@ async function toWebp(encoderPage, pngBuffer, width, quality) {
     }
     const proof = planned.shift();
     const rec = ok(await api('POST', `/re/payments/${proof.row.id}/record`, { token, body: { amount: proof.amount, method: 'bank_transfer', reference: 'DEMO-API-' + crypto.randomBytes(3).toString('hex').toUpperCase(), payer_name: proof.r.customer.full_name } }), 'record payment (API proof)');
-    let e = (await sb.from('re_payments').update({ paid_at: proof.paidAt, created_at: proof.paidAt }).eq('id', rec.id)).error;
+    let e = (await sb.from('re_payments').update({ paid_at: proof.paidAt, created_at: proof.paidAt, received_on: proof.paidAt.slice(0, 10) }).eq('id', rec.id)).error;
     if (e) throw new Error('back-dating the API-recorded payment failed: ' + e.message);
     if (proof.full) { e = (await sb.from('re_installment_schedule').update({ paid_at: proof.paidAt }).eq('id', proof.row.id)).error; if (e) throw new Error(e.message); }
 

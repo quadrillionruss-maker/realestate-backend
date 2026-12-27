@@ -571,7 +571,9 @@
   function groupClientErrors(rows) {
     var byKey = new Map();
     rows.forEach(function (r) {
-      var key = r.app + '|' + (r.screen || '') + '|' + normalizeErrorMessage(r.message);
+      // A refused origin keeps its digits (two origins are two problems); only its count varies.
+      var refused = /^Refused origin (\S+) /.exec(r.message || '');
+      var key = r.app + '|' + (r.screen || '') + '|' + (refused ? refused[1] : normalizeErrorMessage(r.message));
       if (!byKey.has(key)) {
         byKey.set(key, {
           key: key, app: r.app, screen: r.screen, message: r.message,
@@ -1761,6 +1763,12 @@
         : '') + '</div>';
   }
 
+  // APP_URL's origin is not on the API's CORS allow-list: people following our own links are refused.
+  function appUrlWarning(a) {
+    if (!a || !a.problem) return '';
+    return '<div class="notice-warn" id="app-url-warning"><strong>Check APP_URL.</strong> ' + esc(a.problem) + '</div>';
+  }
+
   function paintHealth() {
     var d = healthCache;
     var migrations = d.migrations.slice();
@@ -1775,6 +1783,7 @@
 
     view.innerHTML =
       pageTitleRow('Health') +
+      appUrlWarning(d.app_url) +
       schemaCard(d.schema) +
       alertsCard(d.alerts) +
       '<div class="kpi-grid">' +

@@ -13334,6 +13334,8 @@ async function runPdfPoolTests() {
   await require('./prepilotG.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
   await require('./prepilotH.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
   await require('./prepilotI.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
+  await require('./refusedOrigin.logic').run({ assert, testAsync, test, section });
+  await require('./tokenLeak.logic').run({ assert, testAsync, test, section });
   await require('./migrationGap.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
 
   // ── Report ─────────────────────────────────────────────────────────────

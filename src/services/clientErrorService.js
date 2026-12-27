@@ -9,14 +9,14 @@
 // should still be recorded, just capped.
 
 const { supabaseRaw } = require('../middleware/orgContext');
-const { redactLinkTokens } = require('../utils/linkTokens');
+const { redactSecrets, safePath } = require('../utils/linkTokens');
 
 const MAX_MESSAGE = 1000;
 const MAX_STACK = 4000;
 const MAX_SHORT = 500;
 
-// Cut to length, and never with a sign-in link in it: a page's address can carry one.
-const trunc = (value, max) => (value == null ? null : redactLinkTokens(String(value)).slice(0, max));
+// Cut to length, and never with a token in it: a page's address, a message or a stack can carry one.
+const trunc = (value, max) => (value == null ? null : redactSecrets(String(value)).slice(0, max));
 
 async function report({ orgId, userId, app, message, stack, screen, url, userAgent }) {
   const { error } = await supabaseRaw.from('re_client_errors').insert({
@@ -105,7 +105,7 @@ let windowStart = 0;
 let windowCount = 0;
 
 function scrubMessage(message) {
-  return String(message == null ? '' : message)
+  return redactSecrets(String(message == null ? '' : message))
     .replace(/[^\s@"'<>]+@[^\s@"'<>]+\.[^\s@"'<>]+/g, '[email]')
     .replace(/\d{7,}/g, '[number]')
     .slice(0, MAX_MESSAGE);
@@ -116,10 +116,11 @@ function scrubMessage(message) {
 function routePattern(req) {
   try {
     if (req && req.route && req.route.path != null) {
+      // A route's own pattern ('/:token'), never the values in it.
       return `${req.baseUrl || ''}${typeof req.route.path === 'string' ? req.route.path : ''}`.slice(0, MAX_SHORT);
     }
     const path = String((req && (req.path || '')) || '').split('?')[0];
-    return path
+    return safePath(path)
       .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ':id')
       .replace(/\/\d+(?=\/|$)/g, '/:n')
       .slice(0, MAX_SHORT);
@@ -128,7 +129,75 @@ function routePattern(req) {
   }
 }
 
+// ── Refused origins (CORS) ─────────────────────────────────────────────────
+// services/originGuard.js calls this for every request server.js refused. Same table and feed
+// (app = 'server'), shown as "CORS <method> <route pattern>". One row per (origin, route) per
+// DEDUPE_WINDOW_MS; later refusals are counted and written into that row's message, at most
+// once per COUNT_FLUSH_MS (and once more by a timer, so the last count is not lost).
+//
+// It has its OWN row cap: anybody can send any Origin, and sharing GLOBAL_MAX_PER_WINDOW would
+// let a bot use it up and hide real server errors.
+const ORIGIN_MAX_ROWS_PER_WINDOW = 20;
+const COUNT_FLUSH_MS = 30 * 1000;
+const refusals = new Map(); // key -> { at, count, written, flushedAt, id, message, timer }
+let originWindowStart = 0;
+let originWindowCount = 0;
+
+const refusalMessage = (origin, count) => `Refused origin ${origin} : ${count} ${count === 1 ? 'request' : 'requests'} in 10 minutes. `
+  + 'If it is ours, add it to ALLOWED_ORIGINS or fix APP_URL.';
+
+async function flushRefusal(entry, origin, now) {
+  if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+  if (!entry.id || entry.written === entry.count) return;
+  entry.written = entry.count;
+  entry.flushedAt = now;
+  const { error } = await supabaseRaw.from('re_client_errors')
+    .update({ message: refusalMessage(origin, entry.count) }).eq('id', entry.id);
+  if (error) throw error;
+}
+
+// `origin` and `route` are already reduced by originGuard (scheme and host; a route pattern).
+// Always resolves: { recorded, reason?, count? }.
+async function reportRefusedOrigin({ origin, route }, { now = Date.now() } = {}) {
+  try {
+    const clean = scrubMessage(origin);
+    const screen = `CORS ${route}`.slice(0, MAX_SHORT);
+    const key = `${clean}|${screen}`;
+    const prior = refusals.get(key);
+    if (prior && now - prior.at < DEDUPE_WINDOW_MS) {
+      prior.count += 1;
+      if (now - prior.flushedAt >= COUNT_FLUSH_MS) await flushRefusal(prior, clean, now);
+      else if (!prior.timer) {
+        prior.timer = setTimeout(() => flushRefusal(prior, clean, Date.now()).catch(() => {}), COUNT_FLUSH_MS);
+        if (prior.timer.unref) prior.timer.unref();
+      }
+      return { recorded: false, reason: 'duplicate', count: prior.count };
+    }
+    if (now - originWindowStart > DEDUPE_WINDOW_MS) { originWindowStart = now; originWindowCount = 0; }
+    if (originWindowCount >= ORIGIN_MAX_ROWS_PER_WINDOW) return { recorded: false, reason: 'rate-limited' };
+    originWindowCount += 1;
+    if (refusals.size >= MAX_FINGERPRINTS) refusals.delete(refusals.keys().next().value);
+    const entry = { at: now, count: 1, written: 1, flushedAt: now, id: null, timer: null };
+    refusals.set(key, entry);
+
+    const { data, error } = await supabaseRaw.from('re_client_errors').insert({
+      organization_id: null, user_id: null, app: 'server', message: refusalMessage(clean, 1),
+      stack: null, screen, url: null, user_agent: null,
+    }).select('id').single();
+    if (error) throw error;
+    entry.id = data && data.id;
+    return { recorded: true, count: 1 };
+  } catch (e) {
+    console.warn('[server-errors] could not record a refused origin:', e && e.message);
+    return { recorded: false, reason: 'failed' };
+  }
+}
+
 function resetServerErrorState() {
+  for (const entry of refusals.values()) if (entry.timer) clearTimeout(entry.timer);
+  refusals.clear();
+  originWindowStart = 0;
+  originWindowCount = 0;
   seen.clear();
   windowStart = 0;
   windowCount = 0;
@@ -227,6 +296,7 @@ async function reportProcessEvent(kind, summary, { now = Date.now() } = {}) {
 }
 
 module.exports = {
-  report, list, resolve, reportServerError, reportJobWarning, reportProcessEvent, resetServerErrorState, scrubMessage,
-  SERVER_ERROR_LIMITS: { DEDUPE_WINDOW_MS, GLOBAL_MAX_PER_WINDOW, MAX_FINGERPRINTS },
+  report, list, resolve, reportServerError, reportJobWarning, reportProcessEvent, reportRefusedOrigin,
+  resetServerErrorState, scrubMessage,
+  SERVER_ERROR_LIMITS: { DEDUPE_WINDOW_MS, GLOBAL_MAX_PER_WINDOW, MAX_FINGERPRINTS, ORIGIN_MAX_ROWS_PER_WINDOW, COUNT_FLUSH_MS },
 };

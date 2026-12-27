@@ -154,13 +154,12 @@ const corsOptions = {
     // No Origin header: server-to-server, curl, health checks.
     if (!origin) return callback(null, true);
     if (allowedOrigins.has(origin)) return callback(null, true);
-    // Log the actual origin server-side only. The error message returned to
-    // the caller must stay a constant string — errorHandler returns a sub-500
+    // The origin is recorded server-side only (originGuard, mounted below). The error
+    // message returned to the caller must stay a constant string — errorHandler returns a sub-500
     // message verbatim, and this endpoint is unauthenticated, so interpolating
     // the raw Origin header here would make it a reflector for arbitrary
     // attacker-supplied text.
-    console.warn(`CORS: rejected origin '${origin}'`);
-    callback(Object.assign(new Error('Origin not allowed.'), { statusCode: 403 }));
+    callback(Object.assign(new Error('Origin not allowed.'), { statusCode: 403, refusedOrigin: origin }));
   },
   // PATCH is not optional here — every status transition in this API
   // (/reservations/:id/status, /tasks/:id/status, /documents/:id/status) uses
@@ -192,6 +191,19 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
+
+// A refusal is told to the platform operator (admin error feed; a platform alert for the buyer
+// portal, signing and sign-in). See services/originGuard.js. The 403 itself is unchanged.
+const originGuard = require('./src/services/originGuard');
+originGuard.configure({
+  allowedOrigins,
+  appUrl: env.appUrl,
+  mounts: [
+    ['/api/webhooks', webhookRoutes], ['/api/auth', authRoutes], ['/api/portal', portalRoutes],
+    ['/api/sign', signRoutes], ['/api/admin', adminRoutes], ['/api/re', reRoutes],
+  ],
+});
+app.use(originGuard.recordRefusals);
 
 // ── Rate limiting ──────────────────────────────────────────────────────────
 app.use(rateLimit({
@@ -387,6 +399,8 @@ const server = app.listen(env.port, () => {
   if (env.debugErrors) {
     console.warn('  !  RE_DEBUG_ERRORS=true: 5xx answers include the error message and stack. Never on a production server.');
   }
+  const appUrlProblem = originGuard.appUrlStatus().problem;
+  if (appUrlProblem) console.warn(`  !  WARNING: ${appUrlProblem}`);
   console.log('');
 
   // Audit C2-L11: is the OpenAI model this deployment names one the key can use?

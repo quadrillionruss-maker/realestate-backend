@@ -1,4 +1,5 @@
 const express = require('express');
+const { redactSecrets, safePath } = require('../utils/linkTokens');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, requirePermission, isOwnRecordsOnly, assertPermission, MATCHES_NOTHING } = require('../middleware/rbac');
 const { requireFeature, requireRoom } = require('../middleware/entitlements');
@@ -48,7 +49,7 @@ router.param('id', (req, res, next, id) => {
     // because this is the one clue to which SCREEN sent a malformed id —
     // the referer header, never row data, safe under CLAUDE.md's logging
     // rule — for tracing the frontend bug that produced it.
-    console.warn(`[${new Date().toISOString()}] rejected non-uuid customer id "${id}" from ${req.get('referer') || 'unknown referer'}`);
+    console.warn(`[${new Date().toISOString()}] rejected non-uuid customer id "${redactSecrets(id)}" from ${safePath(req.get('referer')) || 'unknown referer'}`);
     return res.status(400).json({ error: 'Invalid customer id.' });
   }
   next();

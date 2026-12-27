@@ -6,6 +6,7 @@
 // anything without one is an unexpected failure and becomes a 500.
 
 const env = require('../config/env');
+const { redactSecrets, safePath } = require('../utils/linkTokens');
 const clientErrors = require('../services/clientErrorService');
 const schemaGuard = require('../services/schemaGuard');
 
@@ -55,7 +56,7 @@ function errorHandler(err, req, res, next) {
   // message, "request entity too large", tells an operator nothing they can
   // act on; say what to do instead.
   if (err.type === 'entity.too.large') {
-    console.warn(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl} → 413: body exceeded ${err.limit} bytes`);
+    console.warn(`[${new Date().toISOString()}] ${req.method} ${safePath(req.originalUrl)} → 413: body exceeded ${err.limit} bytes`);
     return res.status(413).json({
       success: false,
       error: 'That upload is too large. Images must be under 6MB (logos and photos of yourself under 2MB) — resize or compress it and try again.',
@@ -67,7 +68,7 @@ function errorHandler(err, req, res, next) {
   // returned that raw text as a 500. It is a temporary outage, not a bug in
   // the request, so answer with a stable 503 the client can tell to retry.
   if (isUpstreamUnavailable(err)) {
-    console.error(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl} → 503: upstream unreachable (${err.cause?.code || err.message})`);
+    console.error(`[${new Date().toISOString()}] ${req.method} ${safePath(req.originalUrl)} → 503: upstream unreachable (${err.cause?.code || redactSecrets(err.message)})`);
     recordServerError(req, err, 503);
     res.set('Retry-After', '30');
     return res.status(503).json({
@@ -83,7 +84,7 @@ function errorHandler(err, req, res, next) {
   const pendingObject = schemaGuard.migrationForError(err);
   if (pendingObject) {
     const message = schemaGuard.pendingMessage([pendingObject.migration]);
-    console.error(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl} → 503: ${message}`);
+    console.error(`[${new Date().toISOString()}] ${req.method} ${safePath(req.originalUrl)} → 503: ${message}`);
     try { schemaGuard.guard().noteMissing(pendingObject.migration); } catch (e) { /* never in the way of the answer */ }
     recordServerError(req, err, 503);
     res.set('Retry-After', '30');
@@ -95,7 +96,8 @@ function errorHandler(err, req, res, next) {
   const statusCode = Number(err.statusCode) || Number(err.status) || 500;
 
   // Always log server-side with enough context to find it in Render's logs.
-  console.error(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl} → ${statusCode}: ${err.message}`);
+  // err.logPath (a refused origin) replaces the URL, which can carry a signing or invite token.
+  console.error(`[${new Date().toISOString()}] ${req.method} ${err.logPath || safePath(req.originalUrl)} → ${statusCode}: ${redactSecrets(err.message)}`);
   // Routes throughout this codebase throw supabase-js's plain
   // {message, details, hint, code} object, not an Error instance — it has no
   // .stack, so logging err.stack alone silently logs "undefined" for the most
@@ -104,7 +106,7 @@ function errorHandler(err, req, res, next) {
   // "Data retention" section), so it's what's left to log when there's no
   // stack.
   if (statusCode >= 500) {
-    console.error(err.stack || `code=${err.code || 'n/a'}`);
+    console.error(redactSecrets(err.stack) || `code=${err.code || 'n/a'}`);
     recordServerError(req, err, statusCode);
   }
 
@@ -150,8 +152,8 @@ function createError(statusCode, message) {
 function notFound(req, res) {
   // Same reflector concern as the CORS rejection message above: this is an
   // unauthenticated path, and req.originalUrl is attacker-controlled input.
-  // Log it server-side only; the response body stays a constant string.
-  console.warn(`[${new Date().toISOString()}] 404: ${req.method} ${req.originalUrl}`);
+  // Log it server-side only, without query or token segments (safePath); the response body stays a constant string.
+  console.warn(`[${new Date().toISOString()}] 404: ${req.method} ${safePath(req.originalUrl)}`);
   res.status(404).json({ success: false, error: 'Not found.' });
 }
 

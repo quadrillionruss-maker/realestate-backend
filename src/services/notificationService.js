@@ -239,7 +239,7 @@ function whatsAppSignatureMatches(rawBody, signatureHeader, secret) {
 // number from another country, written with a + or 00, goes out as its country
 // code and number. Everything else is refused.
 const phoneRules = require('../utils/phone');
-const { redactLinkTokens } = require('../utils/linkTokens');
+const { redactLinkTokens, redactSecrets } = require('../utils/linkTokens');
 
 // Digits a message may go to: 234 + 10 for a Nigerian number, country code +
 // number for a plausible international one, null for anything else.
@@ -260,7 +260,10 @@ function resolveRecipient(to) {
 async function record(entry) {
   try {
     // Every channel's log goes through here: a sign-in link is sent, never kept.
-    await supabaseAdmin.from('re_notifications').insert({ ...entry, body: redactLinkTokens(entry.body) });
+    const clean = { ...entry, body: redactSecrets(redactLinkTokens(entry.body)) };
+    // A provider's refusal can quote the message it refused, link and all.
+    for (const key of ['subject', 'error']) if (typeof clean[key] === 'string') clean[key] = redactSecrets(clean[key]);
+    await supabaseAdmin.from('re_notifications').insert(clean);
   } catch (err) {
     // The log failing must not take the caller down with it.
     console.warn('[notify] could not write notification log:', err.message);

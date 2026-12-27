@@ -911,6 +911,8 @@ async function health() {
     // Audit C2-L11: whether the OpenAI model named by OPENAI_BRIEF_MODEL is one the key
     // can use, as checked at startup (POST /admin/ai-model-check checks again).
     ai_model: require('./aiModelCheck').status(),
+    // Would this server's CORS rule refuse the app's own address (APP_URL)? (originGuard.js)
+    app_url: require('./originGuard').appUrlStatus(),
   };
 }
 

@@ -395,7 +395,7 @@ function alertEmail(alert, firstSeen) {
 }
 
 const sendMail = (m) => require('./notificationService').sendPlatformEmail(m);
-const short = (s) => String(s || '').slice(0, 300);
+const short = (s) => require('../utils/linkTokens').redactSecrets(String(s || '')).slice(0, 300);
 
 // Email one newly opened alert, unless email is off, the cap is reached, or it was emailed.
 async function emailAlert(alertId, alert, { send = sendMail } = {}) {
@@ -428,6 +428,23 @@ async function fallbackEmail(alert, { send = sendMail, now = Date.now() } = {}) 
   fallback.times.push(now);
   const r = await send({ to: env.adminNotifyEmail, ...alertEmail(alert, new Date(now).toISOString()) });
   return r && r.status === 'sent' ? 'sent' : 'failed';
+}
+
+// An alert raised by something that happened (originGuard: a refused origin), not by the check
+// cycle. Same store, same one-live-row rule and the same email rules. Never throws.
+async function raiseNow(alert, { send = sendMail } = {}) {
+  try {
+    const { data: res, error } = await supabaseRaw.rpc('re_raise_alert', {
+      p_key: alert.key, p_kind: alert.kind, p_severity: alert.severity, p_scope: alert.scope || 'database',
+      p_title: alert.title, p_detail: alert.detail,
+    });
+    if (error) throw error;
+    const email = res && res.opened ? await emailAlert(res.id, alert, { send }) : null;
+    return { raised: true, opened: Boolean(res && res.opened), email };
+  } catch (err) {
+    if (!isMissingSchema(err)) console.warn(`[alerts] could not raise ${alert.kind}: ${safeCode(err)}`);
+    return { raised: false };
+  }
 }
 
 // ── The dead-man's switch ─────────────────────────────────────────────────────────
@@ -521,6 +538,20 @@ async function runCycle({ now = Date.now(), send = sendMail, doPing = true, gath
       if (firing.length) q = q.not('alert_key', 'in', quoteList(firing));
       const { data: gone, error } = await q.select('id');
       if (error) summary.errors.push(`resolve: ${safeCode(error)}`); else summary.resolved += (gone || []).length;
+    }
+    // Refused origins (originGuard) are raised by requests, not by a check above: one resolves
+    // after ORIGIN_QUIET_MS with no further refusal, or once this server allows the origin.
+    {
+      const originGuard = require('./originGuard');
+      const resolveOrigins = async (narrow) => {
+        const q = supabaseRaw.from('re_platform_alerts').update({ status: 'resolved', resolved_at: nowIso })
+          .neq('status', 'resolved').eq('kind', 'origin_refused');
+        const { data: gone, error } = await narrow(q).select('id');
+        if (error) summary.errors.push(`resolve: ${safeCode(error)}`); else summary.resolved += (gone || []).length;
+      };
+      await resolveOrigins((q) => q.lt('last_seen_at', new Date(now - originGuard.LIMITS.ORIGIN_QUIET_MS).toISOString()));
+      const allowed = originGuard.allowedAlertKeys();
+      if (allowed.length) await resolveOrigins((q) => q.in('alert_key', allowed));
     }
     if (doPing && !summary.errors.length) await ping();
     return summary;
@@ -663,6 +694,6 @@ async function recordStart() {
 module.exports = {
   LIMITS, JOB_LABELS, INSTANCE_ID,
   windowFor, scheduledJobs, gather, evaluate, emailProblem, alertEmail, digestEmail,
-  runCycle, sendDigest, list, acknowledge, recordStart, ping, isMissingSchema,
+  runCycle, sendDigest, list, acknowledge, recordStart, ping, isMissingSchema, raiseNow,
   _pingState: pingState, _fallback: fallback,
 };

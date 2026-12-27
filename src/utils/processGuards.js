@@ -29,6 +29,8 @@ const state = {
   last_unhandled_rejection: null,   // the masked one-line description, never a value
 };
 
+const { redactSecrets } = require('./linkTokens');
+
 function mask(text) {
   try { return require('../services/clientErrorService').scrubMessage(text); } catch { return String(text || ''); }
 }
@@ -70,7 +72,7 @@ function install({
     state.last_unhandled_rejection_at = new Date().toISOString();
     state.last_unhandled_rejection = summary;
     log.error(`[process] unhandled rejection #${state.unhandled_rejections} since ${state.started_at} — logged and reported; the process keeps running: ${summary}`);
-    if (stack) log.error(stack);
+    if (stack) log.error(redactSecrets(stack));
     try {
       Promise.resolve(report('unhandledRejection', summary)).catch(() => {});
     } catch { /* reporting must never throw out of here */ }
@@ -79,7 +81,7 @@ function install({
   function onUncaughtException(err) {
     const { summary, stack } = describe(err);
     log.error(`[process] uncaught exception — exiting so the platform restarts a clean process: ${summary}`);
-    if (stack) log.error(stack);
+    if (stack) log.error(redactSecrets(stack));
     let done = false;
     const finish = () => { if (!done) { done = true; exit(1); } };
     const timer = setTimeout(finish, waitMs);
