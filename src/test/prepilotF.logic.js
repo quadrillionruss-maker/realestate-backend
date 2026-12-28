@@ -716,7 +716,7 @@ async function runReplacedFilesTests({ assert, testAsync, section }) {
       await serveRouter('/settings', require('../routes/settings'), () => ({ orgId: ORG, userId: ME, orgRole: 'owner', user: { id: ME, team_id: ORG, email: 'me@example.com' } }), async (call) => {
         const res = await call('POST', '/settings/logo', { content: png, content_type: 'image/png' });
         assert.strictEqual(res.status, 200, JSON.stringify(res.body));
-        assert.match(res.body.logo_url, new RegExp(`/logos/${ORG}/logo-\\d+\\.png$`));
+        assert.match(res.body.logo_url, new RegExp(`/logos/${ORG}/logo-\\d+-[0-9a-f]{12}\\.png$`));
         assert.strictEqual(storage.uploads.length, 1);
       });
       for (let i = 0; i < 50 && db.tables.re_audit_log.length < 1; i++) await new Promise((r) => setTimeout(r, 10));

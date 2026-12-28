@@ -119,7 +119,10 @@ router.patch('/:id', requirePermission('inventory.write'), async (req, res, next
     // Only send the fields the caller actually supplied — spreading undefined
     // over a partial update would blank columns they never mentioned.
     const updates = {};
-    if (name !== undefined) updates.name = name;
+    if (name !== undefined) {
+      if (!String(name).trim()) return res.status(400).json({ error: 'Give the project a name.' });
+      updates.name = String(name).trim();
+    }
     if (location !== undefined) updates.location = location;
     if (total_units !== undefined) updates.total_units = total_units;
     if (status !== undefined) updates.status = status;

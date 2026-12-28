@@ -4,7 +4,7 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const { can, requirePermission, isOwnRecordsOnly, assertPermission, MATCHES_NOTHING } = require('../middleware/rbac');
 const { requireFeature, requireRoom } = require('../middleware/entitlements');
 const entitlements = require('../services/entitlements');
-const { issuePortalToken, portalUrl } = require('../services/portalService');
+const { issuePortalToken, portalUrl, countActiveLinks } = require('../services/portalService');
 const notify = require('../services/notificationService');
 const { audit } = require('../services/auditService');
 const { sanitizeSearchTerm } = require('../utils/searchFilter');
@@ -20,6 +20,7 @@ const { lagosToday } = require('../services/overdueService');
 const { isOutright } = require('../services/saleKind');
 const outrightSale = require('../services/outrightSaleService');
 const { loadReviewFlags } = require('../services/paystackService');
+const { creditUsedByRestructure } = require('../services/restructureService');
 const paymentStress = require('../services/paymentStressService');
 const { toKobo, toNaira } = require('../utils/money');
 const finance = require('../services/financeFigures');
@@ -426,6 +427,15 @@ router.get('/:id', requirePermission('customers.read'), async (req, res, next) =
       }
     }
 
+    // Beside "Revoke links", for those who may revoke. A count that cannot be read never
+    // stops the buyer from opening; the screen then shows no number.
+    if (can(req, 'customers.portalAccess')) {
+      data.active_portal_links = await countActiveLinks(req.orgId, data.id).catch((e) => {
+        console.warn('[portal] active link count failed:', e.message);
+        return null;
+      });
+    }
+
     // Contracted, paid, outstanding and overdue for this buyer, from the same arithmetic as
     // every other page (superseded plans are never added twice).
     {
@@ -670,8 +680,10 @@ async function findUnallocatedCredit(orgId, customer) {
     .in('reallocated_from_payment_id', overpaid.map((p) => p.id))
     .is('voided_at', null);
   const spentIds = new Set((spent || []).map((s) => s.reallocated_from_payment_id));
+  // A restructure carries the whole payment into the new plan, credit included.
+  const carriedIds = await creditUsedByRestructure(orgId, overpaid.map((p) => p.id));
 
-  const live = overpaid.find((p) => !spentIds.has(p.id));
+  const live = overpaid.find((p) => !spentIds.has(p.id) && !carriedIds.has(p.id));
   if (!live) return null;
 
   return { payment_id: live.id, amount: Number(live.overpayment) };
@@ -820,10 +832,20 @@ router.patch('/:id', requirePermission('customers.update'), async (req, res, nex
   try {
     const { full_name, email, phone, source, whatsapp_opt_out } = req.body || {};
     const updates = {};
-    if (full_name !== undefined) updates.full_name = full_name;
-    if (email !== undefined) updates.email = email;
-    if (phone !== undefined) updates.phone = phone;
-    if (source !== undefined) updates.source = source;
+    // The same cleaning as a typed form needs: trimmed, and an emptied box means "none".
+    const clean = (value) => String(value ?? '').trim() || null;
+    if (full_name !== undefined) {
+      if (!clean(full_name)) return res.status(400).json({ error: 'A name is required.' });
+      updates.full_name = clean(full_name);
+    }
+    if (email !== undefined) {
+      updates.email = clean(email);
+      if (updates.email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(updates.email)) {
+        return res.status(400).json({ error: 'That email address is not valid.' });
+      }
+    }
+    if (phone !== undefined) updates.phone = clean(phone);
+    if (source !== undefined) updates.source = clean(source);
     // AUDIT FIX (NF2) — narrower than customers.update (SELLERS, includes a
     // sales_rep): a consent setting affecting every automated send is a
     // director-level decision, checked inline rather than route-gated since
@@ -851,6 +873,17 @@ router.patch('/:id', requirePermission('customers.update'), async (req, res, nex
     // the update's own WHERE clause, so someone else's row simply doesn't
     // match rather than needing a separate read-then-check.
     if (isOwnRecordsOnly(req.orgRole)) query = query.eq('created_by_user_id', req.userId);
+
+    // A buyer whose data is being erased keeps only what the financial record
+    // needs; writing details back onto them would undo that.
+    const { data: before, error: beforeError } = await supabaseAdmin
+      .from('re_customers').select('*')
+      .eq('id', req.params.id).eq('organization_id', req.orgId)
+      .maybeSingle();
+    if (beforeError) throw beforeError;
+    if (before && (before.erasure_partial_at || before.anonymised_at) && Object.keys(updates).some((k) => k !== 'whatsapp_opt_out')) {
+      return res.status(409).json({ error: 'This buyer\'s data has been erased. Their details cannot be edited.' });
+    }
 
     const { data, error } = await query.select().maybeSingle();
     if (error) throw error;
@@ -1270,6 +1303,8 @@ router.post('/:id/portal-revoke', requirePermission('customers.portalAccess'), a
     const { data: customer } = await query.maybeSingle();
     if (!customer) return res.status(404).json({ error: 'Customer not found' });
 
+    const linksRevoked = await countActiveLinks(req.orgId, customer.id).catch(() => null);
+
     const { data, error } = await supabaseAdmin
       .from('re_customers')
       .update({ portal_token_version: Number(customer.portal_token_version || 0) + 1 })
@@ -1284,9 +1319,10 @@ router.post('/:id/portal-revoke', requirePermission('customers.portalAccess'), a
       entityType: 're_customers',
       entityId: customer.id,
       summary: `Portal access revoked for ${customer.full_name}`,
+      metadata: { links_revoked: linksRevoked },
     });
 
-    res.json({ revoked: true, portal_token_version: data.portal_token_version });
+    res.json({ revoked: true, portal_token_version: data.portal_token_version, links_revoked: linksRevoked });
   } catch (e) { next(e); }
 });
 

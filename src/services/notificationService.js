@@ -240,6 +240,7 @@ function whatsAppSignatureMatches(rawBody, signatureHeader, secret) {
 // code and number. Everything else is refused.
 const phoneRules = require('../utils/phone');
 const { redactLinkTokens, redactSecrets } = require('../utils/linkTokens');
+const { nairaDecimals } = require('../utils/money');
 
 // Digits a message may go to: 234 + 10 for a Nigerian number, country code +
 // number for a plausible international one, null for anything else.
@@ -768,7 +769,7 @@ const stripTags = (html) => String(html).replace(/<[^>]*>/g, ' ').replace(/\s+/g
 
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 
 // One shell for every transactional email, so a receipt and a reset link look

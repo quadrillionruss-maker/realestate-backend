@@ -22,6 +22,7 @@ const sentimentService = require('./sentimentService');
 const pushService = require('./pushService');
 const featureUsage = require('./featureUsageService');
 const aiUsage = require('./aiUsage');
+const { nairaDecimals } = require('../utils/money');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 
@@ -87,7 +88,7 @@ const BRIEF_SCHEMA = {
 
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 
 const daysBetween = (fromISO, toISO) =>

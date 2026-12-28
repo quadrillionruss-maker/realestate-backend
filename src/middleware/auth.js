@@ -224,7 +224,11 @@ async function authenticate(req, res, next) {
       .eq('user_id', userId)
       .eq('status', 'active')
       .order('joined_at', { ascending: true });
-    let { data: rows, error } = await membershipQuery('team_id, role, branch_permissions');
+    // teams(archived_at): an archived branch is not a place to work (migrations/137).
+    let { data: rows, error } = await membershipQuery('team_id, role, branch_permissions, teams(archived_at)');
+    if (error && ['42703', 'PGRST200', 'PGRST204'].includes(error.code)) {
+      ({ data: rows, error } = await membershipQuery('team_id, role, branch_permissions'));
+    }
     if (error && error.code === '42703') {
       ({ data: rows, error } = await membershipQuery('team_id, role'));
     }
@@ -248,7 +252,19 @@ async function authenticate(req, res, next) {
         return res.status(503).json({ success: false, error: 'Could not verify this session. Try again shortly.' });
       }
     } else {
-      memberships = rows || [];
+      const all = rows || [];
+      memberships = all.filter((m) => !m.teams?.archived_at).map(({ teams: _state, ...m }) => m);
+      // Only archived branches left. NOT the solo-account path below: that would hand a
+      // branch's staff an empty workspace of their own as its owner.
+      // One call stays open: accepting an invitation is how such a person gets a workspace again.
+      const accepting = /\/auth\/invite\/accept\/?$/.test(String(req.originalUrl || '').split('?')[0]);
+      if (all.length && !memberships.length && !accepting) {
+        return res.status(403).json({
+          success: false,
+          code: 'BRANCH_ARCHIVED',
+          error: 'This branch has been archived by your company. Ask the owner to restore it. Nothing in it has been deleted.',
+        });
+      }
     }
   } catch (err) {
     // Same transient category as a non-schema query error above — fail closed.

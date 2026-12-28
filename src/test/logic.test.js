@@ -1256,8 +1256,21 @@ test('sums to the exact total when it does not divide cleanly', () => {
     totalAmount: 10_000_000, numberOfInstallments: 3, startDate: '2026-01-31',
   });
   assert.strictEqual(sumOf(rows), 10_000_000);
-  assert.strictEqual(rows[0].amount_due, 3_333_333.33);
-  assert.strictEqual(rows[2].amount_due, 3_333_333.34); // remainder lands last
+  assert.strictEqual(rows[0].amount_due, 3_333_333);
+  assert.strictEqual(rows[2].amount_due, 3_333_334); // remainder lands last
+});
+
+test('bills whole naira on every installment but the last, which takes the rest to the kobo', () => {
+  const rows = buildSchedule({ totalAmount: 52_000_000, numberOfInstallments: 24, startDate: '2026-01-01' });
+  assert.ok(rows.slice(0, 23).every((r) => r.amount_due === 2_166_666));
+  assert.strictEqual(rows[23].amount_due, 2_166_682);
+  const kobo = buildSchedule({ totalAmount: 100.5, numberOfInstallments: 4, startDate: '2026-01-01' });
+  assert.deepStrictEqual(kobo.map((r) => r.amount_due), [25, 25, 25, 25.5]);
+});
+
+test('an exact equal split is left as it is, kobo and all', () => {
+  const rows = buildSchedule({ totalAmount: 1_200_006, numberOfInstallments: 12, startDate: '2026-01-01' });
+  assert.ok(rows.every((r) => r.amount_due === 100_000.5));
 });
 
 test('handles kobo-level totals without drift across 36 installments', () => {
@@ -2849,7 +2862,7 @@ async function runPhoneTests() {
   // MUTATION. Put the old loose behaviour back into the real source and the same assertions
   // must fail. If this test ever passes with the mutation applied, the suite above has gone blind.
   test('mutation: restoring the loose "any 13 digits after 234" check makes the rules fail', () => {
-    const src = fs.readFileSync(pathMod.join(__dirname, '../../frontend/phone.js'), 'utf8');
+    const src = require('./support/sourceText').readSourceLf(pathMod.join(__dirname, '../../frontend/phone.js'));
     const strict = "var NG_NATIONAL = /^[789]\\d{9}$/;";
     assert.strictEqual(src.split(strict).length - 1, 1, 'the mutation target must exist exactly once');
     const mutate = (text) => {
@@ -7653,9 +7666,9 @@ async function runPortalGapsTests() {
     assert.ok(html.includes('STMT-ABCDEF12'));
   });
 
-  test('the filename carries the unit and the Lagos date and is safe in a header', () => {
-    const name = statementService.statementFilename({ re_units: { unit_number: 'Block C / 12"' } }, '2026-07-01');
-    assert.strictEqual(name, 'Statement-Block-C-12-2026-07-01.pdf');
+  test('the filename carries the buyer and the Lagos date and is safe in a header', () => {
+    const name = statementService.statementFilename({ re_customers: { full_name: 'Ada /"Obi"' } }, '2026-07-01');
+    assert.strictEqual(name, 'Statement - Ada Obi - 2026-07-01.pdf');
   });
 
   test('the portal statement route scopes to the token\'s own buyer and is rate-limited per buyer', () => {
@@ -8437,7 +8450,7 @@ async function runEscrowForecastTests() {
   // cannot pass this suite.
   function compileMutant(replaceFrom, replaceTo) {
     const file = require.resolve('../services/forecastService');
-    const original = nodeFs.readFileSync(file, 'utf8');
+    const original = require('./support/sourceText').readSourceLf(file);
     assert.strictEqual(original.split(replaceFrom).length - 1, 1, `mutation target must exist exactly once: ${replaceFrom}`);
     const m = new Module(file, module);
     m.filename = file;
@@ -8665,7 +8678,7 @@ async function runPaystackWebhookEndToEndTests() {
     if (mutateRoute) {
       // A mutant of the real route, compiled in place, to prove a test can fail.
       const Module = require('module');
-      const mutated = mutateRoute(nodeFs.readFileSync(routerPath, 'utf8'));
+      const mutated = mutateRoute(require('./support/sourceText').readSourceLf(routerPath));
       const m = new Module(routerPath, module);
       m.filename = routerPath;
       m.paths = Module._nodeModulePaths(require('path').dirname(routerPath));
@@ -9283,7 +9296,8 @@ async function runSmallFixesBatchTests() {
     const screens = readFrontend('screens.js');
     assert.ok(/row\.review_reason && !row\.voided_at/.test(screens), 'Payments history row');
     assert.ok(/reviewFlagHtml\(s\.flagged_payments\)/g.test(screens) && screens.match(/reviewFlagHtml\(s\.flagged_payments\)/g).length === 2, 'buyer drawer row and schedule drawer row');
-    assert.ok(/R\.can\('payments\.review'\)\s*\?\s*'<button type="button" class="btn-quiet" data-review-mark=|!done && R\.can\('payments\.review'\)/.test(screens));
+    assert.ok(/R\.ctl\('payment\.review', '<button type="button" class="btn-quiet" data-review-mark=/.test(screens));
+    assert.deepStrictEqual(require('../../frontend/controls').CONTROLS['payment.review'].needs, ['payments.review']);
     assert.ok(/wireReviewFlags\(panel\.body, function \(\) \{ openCustomer\(id\); \}\)/.test(screens));
     assert.ok(/wireReviewFlags\(view, function \(id, result\)/.test(screens), 'Payments history re-renders in place');
     assert.ok(/needReview \? 'Hide' : 'Show'/.test(screens), 'a flagged paid installment is not hidden behind the folded group');
@@ -9326,7 +9340,7 @@ async function runSmallFixesBatchTests() {
   });
 
   test('MUTATION: the old rule (any local port but 4000 → http://localhost:4000/api) is caught by the check above', () => {
-    const real = readFrontend('config.js');
+    const real = require('./support/sourceText').lf(readFrontend('config.js'));
     const target = "window.__API_BASE__ = (sameOrigin || isLocal) ? '/api' : PRODUCTION_API;";
     assert.strictEqual(real.split(target).length - 1, 1);
     const old = real.replace(target, "window.__API_BASE__ = sameOrigin ? '/api' : (isLocal ? 'http://localhost:4000/api' : PRODUCTION_API);");
@@ -11358,7 +11372,8 @@ async function runPaymentStressTests() {
     const screens = readFrontend('screens.js');
     // Batch G (audit C3-M4): the list is paged on the server, which says whether anything is assessed.
     assert.ok(/showStress && !stressVisible && list\.total/.test(screens) && /var stressVisible = showStress && list\.stress_assessed;/.test(screens), 'shown only while nothing is assessed');
-    assert.ok(/R\.can\('paymentStress\.assess'\)\s*\? ' <button class="btn" id="btn-assess-now"/.test(screens), 'the button needs paymentStress.assess; others just read the sentence');
+    assert.ok(/R\.ctl\('stress\.assess', ' <button class="btn" id="btn-assess-now"/.test(screens), 'the button needs paymentStress.assess; others just read the sentence');
+    assert.deepStrictEqual(require('../../frontend/controls').CONTROLS['stress.assess'].needs, ['paymentStress.assess']);
     assert.ok(/R\.onClick\(view, '#btn-assess-now'/.test(screens) && /api\.post\('\/payment-stress\/assess'\)/.test(screens));
     assert.ok(/It is assessed every morning for buyers with an open balance/.test(screens));
     assertShellCacheAtLeast();
@@ -12789,7 +12804,7 @@ async function runCronHardeningTests() {
     assert.strictEqual(pkg.scripts.test, 'node scripts/run-tests.js');
     assert.ok(!/&&/.test(pkg.scripts.test));
     const { SUITES } = require('../../scripts/run-tests');
-    assert.deepStrictEqual(SUITES.map(([name]) => name), ['syntax', 'logic', 'funnel', 'velocity', 'brand', 'plans', 'cron', 'guards', 'amounts', 'finance', 'schema-guard', 'function-privileges', 'schema']);
+    assert.deepStrictEqual(SUITES.map(([name]) => name), ['syntax', 'logic', 'controls', 'portal-links', 'logo', 'pdf-names', 'pay-link', 'funnel', 'velocity', 'brand', 'plans', 'cron', 'guards', 'amounts', 'finance', 'schema-guard', 'function-privileges', 'schema']);
     for (const [, file] of SUITES) assert.ok(nodeFs.existsSync(path.join(__dirname, '..', '..', file)), file);
     assert.strictEqual(pkg.scripts['test:schema'], 'node src/test/schema.test.js', 'each suite is still runnable alone');
     assert.strictEqual(pkg.scripts['test:cron'], 'node src/test/cron.test.js');
@@ -12833,7 +12848,7 @@ async function runPdfPoolTests() {
   // can be proven to FAIL when the behaviour it guards is removed.
   function loadMutatedAdapter(from, to) {
     const file = require.resolve('../services/pdfAdapter');
-    const src = nodeFs.readFileSync(file, 'utf8');
+    const src = require('./support/sourceText').readSourceLf(file);
     assert.ok(src.includes(from), `mutation target not found in pdfAdapter.js: ${from}`);
     const m = new Module(file, module);
     m.filename = file;
@@ -13325,6 +13340,8 @@ async function runPdfPoolTests() {
   await runPhoneTests();
   await require('./whatsapp.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
   await require('./outright.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });
+  await require('./pilotBlockers.logic').run({ assert, test, testAsync, section, withFakeStore });
+  await require('./branches.logic').run({ assert, testAsync, section, withFakeStore });
   await require('./prepilot.logic').run({ assert, test, testAsync, section });
   await require('./prepilotB.logic').run({ assert, test, testAsync, section, withFakeStore });
   await require('./prepilotC.logic').run({ assert, test, testAsync, section, withFakeStore, atClock });

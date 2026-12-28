@@ -157,6 +157,16 @@ const REQUIRED_SCHEMA = [
     columns: {},
     functions: [],
   },
+  {
+    n: 137,
+    file: '137_group_branches.sql',
+    tables: {},
+    columns: {
+      teams: ['location', 'archived_at', 'archived_by', 'removed_from_group_id', 'removed_from_group_at', 'creation_key'],
+      team_members: ['invited_name'],
+    },
+    functions: ['re_create_branch'],
+  },
 ];
 
 module.exports = { FIRST_CHECKED_MIGRATION, REQUIRED_SCHEMA };

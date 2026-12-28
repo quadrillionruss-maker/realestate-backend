@@ -15,16 +15,18 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const { renderHtmlToPdf } = require('./pdfAdapter');
 const { resolveBranding, safeLogoUrl, contactLine } = require('./brandingService');
 const { uploadPdf, createSignedUrl } = require('./documentStorage');
+const { documentFileName, receiptNumberFor } = require('./documentNames');
 const { escapeHtml } = require('../utils/escapeHtml');
 const { amountInWords } = require('../utils/amountInWords');
-const { toKobo, toNaira } = require('../utils/money');
+const { toKobo, toNaira, nairaDecimals } = require('../utils/money');
+const { contractValue, carriedWaivedKobo } = require('./restructureService');
 const { isUndated } = require('../utils/paidDate');
 
 const TEMPLATE_PATH = path.join(__dirname, '../templates/receipt.html');
 
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 
 // AUDIT FIX (N3) — the headline {{AMOUNT_FORMATTED}} figure used to round
@@ -69,7 +71,7 @@ async function loadPaymentContext(orgId, paymentId) {
       re_installment_schedule(
         id, installment_number, due_date, amount_due, status,
         re_installment_plans(
-          id, total_amount, number_of_installments,
+          id, total_amount, number_of_installments, status, original_total_amount, carried_amount_paid, superseded_by,
           re_reservations(
             id, commission_rate, status, property_type,
             re_customers(id, full_name, email, phone, whatsapp_opt_out),
@@ -112,6 +114,20 @@ async function loadPaymentContext(orgId, paymentId) {
   if (payErr) throw payErr;
   if (rowErr) throw rowErr;
 
+  // A plan a restructure replaced: its successor says what had been waived by then
+  // (the old rows the restructure set aside are not waived money).
+  let successor = null;
+  if (plan.status === 'superseded' && plan.superseded_by && reservation.property_type !== 'rental') {
+    const { data: next, error: nextErr } = await supabaseAdmin
+      .from('re_installment_plans')
+      .select('total_amount, original_total_amount, carried_amount_paid')
+      .eq('organization_id', orgId)
+      .eq('id', plan.superseded_by)
+      .maybeSingle();
+    if (nextErr) throw nextErr;
+    successor = next;
+  }
+
   return {
     payment: data,
     schedule,
@@ -121,7 +137,7 @@ async function loadPaymentContext(orgId, paymentId) {
     unit: reservation.re_units || {},
     project: reservation.re_units?.re_projects || {},
     salesRep: reservation.re_sales_reps || null,
-    ...receiptFigures(data, planPayments || [], planRows || []),
+    ...receiptFigures(data, planPayments || [], planRows || [], { plan, successor }),
   };
 }
 
@@ -133,25 +149,35 @@ async function loadPaymentContext(orgId, paymentId) {
 //   * AS OF this payment being recorded — only payments recorded at or before it
 //     count, so regenerating last March's receipt in June prints March's figures,
 //     not June's, and the receipt says which moment its figures describe.
+//   * the WHOLE contract, not only the plan the payment sits on (pilot audit B5):
+//     after a restructure the new plan bills what was left, so what was paid
+//     before it is added back and the total is the full contract value;
 // A reallocation row moves credit that was already counted once, on the payment
 // it came from — summing it again would show the buyer they paid more than they
 // transferred. A voided row is a payment that turned out not to be real.
-function receiptFigures(payment, planPayments, planRows) {
+function receiptFigures(payment, planPayments, planRows, { plan = null, successor = null } = {}) {
   const asOf = payment.created_at || payment.paid_at || null;
   const cutoff = asOf ? Date.parse(asOf) : Infinity;
   const paidKobo = planPayments
     .filter((row) => !row.reallocated_from_payment_id && !row.voided_at)
     .filter((row) => !row.created_at || !Number.isFinite(cutoff) || Date.parse(row.created_at) <= cutoff)
     .reduce((sum, row) => sum + toKobo(row.amount || 0), 0);
+  const carriedKobo = plan?.original_total_amount === null || plan?.original_total_amount === undefined
+    ? 0 : toKobo(plan.carried_amount_paid || 0);
   let payableKobo = 0;
-  let waivedKobo = 0;
-  for (const row of planRows) {
-    if (row.status === 'waived') waivedKobo += toKobo(row.amount_due || 0);
-    else payableKobo += toKobo(row.amount_due || 0);
+  let waivedKobo = plan ? carriedWaivedKobo(plan) : 0;
+  if (successor) {
+    waivedKobo = carriedWaivedKobo(successor);
+    payableKobo = Math.max(0, toKobo(contractValue(plan)) - waivedKobo) - carriedKobo;
+  } else {
+    for (const row of planRows) {
+      if (row.status === 'waived') waivedKobo += toKobo(row.amount_due || 0);
+      else payableKobo += toKobo(row.amount_due || 0);
+    }
   }
   return {
-    totalPaid: toNaira(paidKobo),
-    planPayable: toNaira(payableKobo),
+    totalPaid: toNaira(carriedKobo + paidKobo),
+    planPayable: toNaira(carriedKobo + payableKobo),
     waivedTotal: toNaira(waivedKobo),
     balance: toNaira(Math.max(0, payableKobo - paidKobo)),
     figuresAsOf: asOf,
@@ -302,6 +328,9 @@ async function resolveReceiptTemplate(orgId) {
 async function generateReceipt(orgId, paymentId) {
   const context = await loadPaymentContext(orgId, paymentId);
   if (!context) return { notFound: true };
+  // Credit moved from an earlier payment is not money received, so it gets no
+  // receipt: the payment the money arrived on already has one.
+  if (context.payment.reallocated_from_payment_id) return { movedCredit: true, context };
 
   const { data: existing } = await supabaseAdmin
     .from('re_documents')
@@ -343,7 +372,7 @@ async function generateReceipt(orgId, paymentId) {
   }
   if (!documentId) return { notFound: true };
 
-  const receiptNumber = `RCPT-${String(documentId).slice(0, 8).toUpperCase()}`;
+  const receiptNumber = receiptNumberFor(documentId);
   const [branding, receiptTemplate] = await Promise.all([
     resolveBranding(orgId),
     resolveReceiptTemplate(orgId),
@@ -367,9 +396,11 @@ async function generateReceipt(orgId, paymentId) {
     .single();
   if (updateError) throw updateError;
 
+  const fileName = await documentFileName(orgId, documentId);
   return {
     document: updated,
-    download_url: await createSignedUrl(storagePath),
+    download_url: await createSignedUrl(storagePath, { fileName }),
+    file_name: fileName,
     pdf,
     receipt_number: receiptNumber,
     was_regeneration: wasRegeneration,

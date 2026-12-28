@@ -29,7 +29,7 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission } = require('../middleware/rbac');
 const { requireFeature } = require('../middleware/entitlements');
 const entitlements = require('../services/entitlements');
-const { parseCsvToObjects, parseAmount, parseDate } = require('../utils/csv');
+const { parseCsvToObjects, parseAmount, parseDate, dateProblem, blankIfPlaceholder } = require('../utils/csv');
 const { moneyCell } = require('../utils/amount');
 const { createPlanWithSchedule } = require('../services/installmentService');
 const { audit } = require('../services/auditService');
@@ -224,6 +224,10 @@ router.post('/units', importLimiter, requirePermission('imports.write'), require
   } catch (e) { next(e); }
 });
 
+// A date as the preview says it, so day and month cannot be mistaken for each other.
+const readableDate = (value) => new Date(`${value}T12:00:00Z`)
+  .toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Africa/Lagos' });
+
 // ── Sale type ──────────────────────────────────────────────────────────────
 // A row is an off-plan installment sale unless it says otherwise. Anything it says that is not
 // one of the two is refused with the value quoted — a typo must never quietly become an
@@ -272,12 +276,10 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
     const projectByName = new Map((projects || []).map((p) => [p.name.trim().toLowerCase(), p]));
     // Phone is the reliable key in this market — two buyers share a surname
     // far more often than a phone number, and email is frequently blank.
-    const customerByPhone = new Map();
-    const customerByEmail = new Map();
-    for (const customer of existingCustomers || []) {
-      if (digits(customer.phone)) customerByPhone.set(digits(customer.phone), customer);
-      if (customer.email) customerByEmail.set(customer.email.toLowerCase(), customer);
-    }
+    const known = buyerIndex();
+    for (const customer of existingCustomers || []) known.add(customer);
+    // The same rules replayed over this file, so the preview says which rows are one buyer.
+    const inFile = buyerIndex();
 
     // So a dry run can flag "B12 is already reserved by Chidi Okafor" up front,
     // rather than the developer only discovering the conflict once the real
@@ -303,6 +305,9 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
     const plan = [];
     const errors = [];
     const warnings = [];
+    // Units this file has already taken, so a second row for one fails in the preview
+    // (and creates nothing) instead of at write time.
+    const claimedInFile = new Map();
 
     for (const record of records) {
       const fullName = (record.full_name || record.name || '').trim();
@@ -323,8 +328,8 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
         row: record.__row,
         sale_type: saleType.value,
         full_name: fullName,
-        phone: (record.phone || '').trim() || null,
-        email: (record.email || '').trim().toLowerCase() || null,
+        phone: blankIfPlaceholder(record.phone) || null,
+        email: blankIfPlaceholder(record.email).toLowerCase() || null,
         source: (record.source || '').trim() || null,
         existing_customer: null,
         unit_number: (record.unit_number || '').trim() || null,
@@ -346,13 +351,32 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
         warnings.push({ row: record.__row, warning: `phone "${entry.phone}": ${phoneIssue.note}` });
       }
 
-      const match = (digits(entry.phone) && customerByPhone.get(digits(entry.phone)))
-        || (entry.email && customerByEmail.get(entry.email));
+      // Not an address at all: the buyer is still imported, without it, and it matches nobody.
+      if (entry.email && !EMAIL_SHAPE.test(entry.email)) {
+        warnings.push({ row: record.__row, warning: `email "${entry.email}" is not an email address — left blank` });
+        entry.email = null;
+      }
+
+      const match = known.find(entry);
+      const sameInFile = match ? null : inFile.find(entry);
+      const reused = match || sameInFile;
       if (match) {
         entry.existing_customer = match.id;
         entry.actions.push('customer already exists — will be reused, not duplicated');
+      } else if (sameInFile) {
+        entry.actions.push(`same buyer as row ${sameInFile.row} — will not be added twice`);
       } else {
         entry.actions.push('create customer');
+      }
+      // A shared number is one buyer here, so a different name on it has to be seen before it is
+      // imported: this row's unit and money would go on the other name.
+      if (reused?.full_name && nameKey(reused.full_name) !== nameKey(fullName)) {
+        warnings.push({
+          row: record.__row,
+          warning: `same phone or email as ${reused.full_name}${reused.row ? ` (row ${reused.row})` : ''} — `
+            + `this row will be added to ${reused.full_name}, not to a new buyer called ${fullName}. `
+            + 'If they are two people, give each their own phone number.',
+        });
       }
 
       if (entry.unit_number) {
@@ -380,8 +404,12 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
         }
         entry.project = { id: resolved.id, name: resolved.name };
 
-        const existingUnit = unitByKey.get(`${resolved.id}|${entry.unit_number.toLowerCase()}`);
-        if (existingUnit && existingUnit.status !== 'available') {
+        const unitKey = `${resolved.id}|${entry.unit_number.toLowerCase()}`;
+        const existingUnit = unitByKey.get(unitKey);
+        if (claimedInFile.has(unitKey)) {
+          entry.conflict = `unit ${entry.unit_number} in ${resolved.name} is also on row ${claimedInFile.get(unitKey)} of this file`;
+          errors.push({ row: record.__row, error: entry.conflict });
+        } else if (existingUnit && existingUnit.status !== 'available') {
           const holder = holderByUnitId.get(existingUnit.id);
           entry.conflict = `unit ${entry.unit_number} in ${resolved.name} is already ${existingUnit.status}` +
             (holder ? ` (held by ${holder})` : '');
@@ -407,7 +435,7 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
       const receivedOn = !outright && paidOnRaw ? parseDate(paidOnRaw) : null;
       if (!outright && paidOnRaw) {
         if (!isBareDate(receivedOn)) {
-          errors.push({ row: record.__row, error: `paid_date "${paidOnRaw}" is not a date (write it as 2026-03-01 or 01/03/2026)` });
+          errors.push({ row: record.__row, error: dateProblem('paid_date', paidOnRaw) });
           continue;
         }
         if (receivedOn > lagosToday()) {
@@ -442,11 +470,11 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
         const payBy = payByRaw ? parseDate(payByRaw) : null;
         const paidOn = paidOnRaw ? parseDate(paidOnRaw) : null;
         if (payByRaw && !isBareDate(payBy)) {
-          errors.push({ row: record.__row, error: `pay_by_date "${payByRaw}" is not a date (write it as 2026-03-01 or 01/03/2026)` });
+          errors.push({ row: record.__row, error: dateProblem('pay_by_date', payByRaw) });
           continue;
         }
         if (paidOnRaw && !isBareDate(paidOn)) {
-          errors.push({ row: record.__row, error: `paid_date "${paidOnRaw}" is not a date (write it as 2026-03-01 or 01/03/2026)` });
+          errors.push({ row: record.__row, error: dateProblem('paid_date', paidOnRaw) });
           continue;
         }
         if (paidOn && paidOn > lagosToday()) {
@@ -460,9 +488,7 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
         }
         if (paidOn) entry.amount_paid = price;
 
-        if (entry.conflict) {
-          errors.push({ row: record.__row, error: `unit ${entry.unit_number} conflict — outright sale not created for this row` });
-        } else {
+        if (!entry.conflict) {
           const payByDate = payByRaw ? payBy : (paidOn || addDays(lagosToday(), await outrightSale.getPayByDays(req.orgId)));
           const status = outrightStatus({ amountDue: price, paid: entry.amount_paid, payBy: payByDate });
           entry.plan = {
@@ -471,8 +497,8 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
           };
           entry.outright_status = status.label;
           entry.actions.push(status.key === 'paid'
-            ? `outright sale ₦${price.toLocaleString('en-NG')}, paid in full${paidOn ? ` on ${paidOn}` : ''}`
-            : `outright sale ₦${price.toLocaleString('en-NG')}, pay by ${payByDate} — ${status.label}` +
+            ? `outright sale ₦${price.toLocaleString('en-NG')}, paid in full${paidOn ? ` on ${readableDate(paidOn)}` : ''}`
+            : `outright sale ₦${price.toLocaleString('en-NG')}, pay by ${readableDate(payByDate)} — ${status.label}` +
               (status.part_paid ? ` (₦${status.balance.toLocaleString('en-NG')} balance)` : ''));
           entry.outcome = 'outright_sale';
         }
@@ -489,6 +515,10 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
           errors.push({ row: record.__row, error: `total_amount parsed as ₦0 from "${record.total_amount}" — check this value` });
           continue;
         }
+        if ((record.start_date || '').trim() && !startDate) {
+          errors.push({ row: record.__row, error: dateProblem('start_date', record.start_date) });
+          continue;
+        }
         if (!total || !count || !startDate) {
           errors.push({ row: record.__row, error: 'a payment plan needs total_amount, number_of_installments AND start_date' });
           continue;
@@ -501,9 +531,7 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
           errors.push({ row: record.__row, error: 'a payment plan needs a unit_number to attach to' });
           continue;
         }
-        if (entry.conflict) {
-          errors.push({ row: record.__row, error: `unit ${entry.unit_number} conflict — payment plan not created for this row` });
-        } else {
+        if (!entry.conflict) {
           entry.plan = {
             total_amount: total,
             number_of_installments: count,
@@ -511,11 +539,11 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
               ? record.frequency.toLowerCase() : 'monthly',
             start_date: startDate,
           };
-          entry.actions.push(`${count} ${entry.plan.frequency} installments totalling ₦${total.toLocaleString('en-NG')}`);
+          entry.actions.push(`${count} ${entry.plan.frequency} installments totalling ₦${total.toLocaleString('en-NG')}, first due ${readableDate(startDate)}`);
           entry.outcome = 'buyer_and_plan';
           if (entry.amount_paid > 0) {
             entry.plan.paid_on = receivedOn;
-            entry.actions.push(`apply ₦${entry.amount_paid.toLocaleString('en-NG')} already paid${receivedOn ? ` (received ${receivedOn})` : ' — payment date unknown'}`);
+            entry.actions.push(`apply ₦${entry.amount_paid.toLocaleString('en-NG')} already paid${receivedOn ? ` (received ${readableDate(receivedOn)})` : ' — payment date unknown'}`);
           }
         }
       }
@@ -526,23 +554,32 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
         warnings.push({ row: record.__row, warning: 'no paid_date — the amount paid will be recorded with its date unknown. It counts in all-time totals, not in any month. You can add the date later.' });
       }
 
+      // A row with a problem creates nothing at all — not even the buyer. It stays in the
+      // preview, marked, so it is seen.
+      if (entry.conflict) {
+        entry.outcome = 'skipped';
+        entry.actions = [`nothing will be created: ${entry.conflict}`];
+      } else if (entry.unit_number) {
+        claimedInFile.set(`${entry.project.id}|${entry.unit_number.toLowerCase()}`, record.__row);
+      }
+
       plan.push(entry);
+      if (!entry.conflict && !reused) {
+        inFile.add({ full_name: entry.full_name, phone: entry.phone, email: entry.email, row: entry.row });
+      }
     }
+    const ready = plan.filter((entry) => !entry.conflict);
 
     // Plans: how many NEW buyers this file would create, replaying the run's own reuse rules
     // (a later row with an earlier row's phone or email reuses that buyer). If that goes past
     // the workspace's buyer limit the preview says so, and the real run writes NOTHING — not
     // the part that would have fit.
-    const simPhones = new Set();
-    const simEmails = new Set();
+    const simulated = buyerIndex();
     let newBuyers = 0;
-    for (const entry of plan) {
-      if (entry.existing_customer) continue;
-      const p = digits(entry.phone);
-      if ((p && simPhones.has(p)) || (entry.email && simEmails.has(entry.email))) continue;
+    for (const entry of ready) {
+      if (entry.existing_customer || simulated.find(entry)) continue;
       newBuyers += 1;
-      if (p) simPhones.add(p);
-      if (entry.email) simEmails.add(entry.email);
+      simulated.add(entry);
     }
     const buyerRoom = newBuyers
       ? await entitlements.checkAdd(req.orgId, 'buyers', { adding: newBuyers, batch: true })
@@ -559,7 +596,7 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
     if (dry_run) {
       return res.json({
         dry_run: true,
-        rows: plan.length,
+        rows: ready.length,
         plan_limit: planLimit,
         errors,
         warnings,
@@ -569,7 +606,7 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
       });
     }
 
-    if (!plan.length) return res.status(400).json({ error: 'Nothing valid to import.', errors });
+    if (!ready.length) return res.status(400).json({ error: 'Nothing valid to import.', errors });
     if (!buyerRoom.allowed) return res.status(403).json(entitlements.denialBody(buyerRoom));
 
     const result = { customers_created: 0, customers_reused: 0, reservations: 0, plans: 0, payments: 0, outright_sales: 0, errors: [...errors], warnings };
@@ -589,18 +626,88 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
     await audit(req, {
       action: 'import.customers.started',
       entityType: 're_customers',
-      summary: `Import started: ${plan.length} rows queued`,
-      metadata: { rows: plan.length },
+      summary: `Import started: ${ready.length} rows queued`,
+      metadata: { rows: ready.length },
     });
     const PROGRESS_CHECKPOINT_INTERVAL = 50;
 
     // Row by row rather than in bulk: a reservation needs the customer's id,
     // and a plan needs the reservation's. One bad row is skipped with its
-    // reason rather than failing the other 149.
-    for (const [index, entry] of plan.entries()) {
+    // reason rather than failing the other 149, and it leaves nothing behind:
+    // whatever that row had already created is removed again.
+    for (const [index, entry] of ready.entries()) {
+      // What THIS row has made so far, undone newest first if it fails.
+      const undo = [];
+      const counted = [];
+      const count = (key) => { result[key] += 1; counted.push(key); };
       try {
         let customerId = entry.existing_customer;
+        let unit = null;
 
+        // The unit first: it is what most often refuses a row, and refusing before the
+        // buyer is written means there is no buyer to take back.
+        if (entry.unit_number) {
+          // Find the unit, or create it — a developer importing buyers usually
+          // has not entered inventory yet, and refusing the row for that reason
+          // would make them do the work twice.
+          ({ data: unit } = await supabaseAdmin
+            .from('re_units').select('id, status')
+            .eq('organization_id', req.orgId)
+            .eq('project_id', entry.project.id)
+            .eq('unit_number', entry.unit_number)
+            .maybeSingle());
+
+          if (!unit) {
+            const { data: created, error } = await supabaseAdmin
+              .from('re_units')
+              .insert({
+                organization_id: req.orgId,
+                project_id: entry.project.id,
+                unit_number: entry.unit_number,
+                list_price: entry.plan?.total_amount || 0, // an outright row's price is its list price here
+              })
+              .select('id, status')
+              .single();
+            if (error) throw error;
+            unit = created;
+            undo.push(() => supabaseAdmin.from('re_units').delete().eq('id', created.id).eq('organization_id', req.orgId));
+          }
+
+          if (unit.status !== 'available') {
+            // Fetched fresh rather than from the dry-run prefetch: a unit can be
+            // claimed by someone else between the preview and the real run.
+            const { data: holderRow } = await supabaseAdmin
+              .from('re_reservations')
+              .select('re_customers(full_name)')
+              .eq('organization_id', req.orgId)
+              .eq('unit_id', unit.id)
+              .neq('status', 'cancelled')
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle();
+            const holder = holderRow?.re_customers?.full_name;
+            throw new Error(`unit ${entry.unit_number} is already ${unit.status}` + (holder ? ` (held by ${holder})` : ''));
+          }
+
+          // Same conditional claim the reservations route uses: the unique
+          // partial index on live reservations applies to imports too.
+          const unitId = unit.id;
+          const { data: claimed } = await supabaseAdmin
+            .from('re_units').update({ status: 'reserved' })
+            .eq('id', unitId).eq('organization_id', req.orgId).eq('status', 'available')
+            .select('id');
+          if (!claimed?.length) throw new Error(`unit ${entry.unit_number} was taken by another row`);
+          undo.push(() => supabaseAdmin.from('re_units').update({ status: 'available' })
+            .eq('id', unitId).eq('organization_id', req.orgId));
+        }
+
+        if (!customerId) {
+          // An earlier row of this file may have created this buyer since the preview.
+          const earlier = known.find(entry);
+          if (earlier) customerId = earlier.id;
+        }
+
+        let newBuyer = false;
         if (!customerId) {
           const buyer = {
             organization_id: req.orgId,
@@ -621,219 +728,148 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
             },
           });
           if (error) throw error;
-          const customer = written[0];
-          customerId = customer.id;
-          result.customers_created += 1;
-          if (digits(entry.phone)) customerByPhone.set(digits(entry.phone), { id: customerId });
-          // Mirrors the phone-based extension above — without it, a buyer
-          // listed twice by email with no phone number created a second,
-          // permanent customer row rather than being reused.
-          if (entry.email) customerByEmail.set(entry.email, { id: customerId });
+          customerId = written[0].id;
+          newBuyer = true;
+          count('customers_created');
+          undo.push(() => supabaseAdmin.from('re_customers').delete().eq('id', written[0].id).eq('organization_id', req.orgId));
         } else {
-          result.customers_reused += 1;
+          count('customers_reused');
         }
 
-        if (!entry.unit_number) continue;
-
-        // Find the unit, or create it — a developer importing buyers usually
-        // has not entered inventory yet, and refusing the row for that reason
-        // would make them do the work twice.
-        let { data: unit } = await supabaseAdmin
-          .from('re_units').select('id, status')
-          .eq('organization_id', req.orgId)
-          .eq('project_id', entry.project.id)
-          .eq('unit_number', entry.unit_number)
-          .maybeSingle();
-
-        if (!unit) {
-          const { data: created, error } = await supabaseAdmin
-            .from('re_units')
-            .insert({
-              organization_id: req.orgId,
-              project_id: entry.project.id,
-              unit_number: entry.unit_number,
-              list_price: entry.plan?.total_amount || 0, // an outright row's price is its list price here
-            })
-            .select('id, status')
-            .single();
-          if (error) throw error;
-          unit = created;
-        }
-
-        if (unit.status !== 'available') {
-          // Fetched fresh rather than from the dry-run prefetch: a unit can be
-          // claimed by an earlier row in this very file between the preview
-          // and the real run.
-          const { data: holderRow } = await supabaseAdmin
+        if (unit) {
+          // created_via marks this row as history brought in, not a sale made in the app
+          // (migrations/113), so velocity figures can leave it out. Before 113 is applied
+          // the column does not exist: the same insert without it.
+          const insertReservation = (withMarker) => supabaseAdmin
             .from('re_reservations')
-            .select('re_customers(full_name)')
-            .eq('organization_id', req.orgId)
-            .eq('unit_id', unit.id)
-            .neq('status', 'cancelled')
-            .order('created_at', { ascending: false })
-            .limit(1)
-            .maybeSingle();
-          const holder = holderRow?.re_customers?.full_name;
-          result.errors.push({
-            row: entry.row,
-            error: `unit ${entry.unit_number} is already ${unit.status}` + (holder ? ` (held by ${holder})` : ''),
-          });
-          continue;
-        }
-
-        // Same conditional claim the reservations route uses: the unique
-        // partial index on live reservations applies to imports too, and an
-        // import is exactly when a spreadsheet contains the same unit twice.
-        const { data: claimed } = await supabaseAdmin
-          .from('re_units').update({ status: 'reserved' })
-          .eq('id', unit.id).eq('organization_id', req.orgId).eq('status', 'available')
-          .select('id');
-        if (!claimed?.length) {
-          result.errors.push({ row: entry.row, error: `unit ${entry.unit_number} was taken by another row` });
-          continue;
-        }
-
-        // created_via marks this row as history brought in, not a sale made in the app
-        // (migrations/113), so velocity figures can leave it out. Before 113 is applied
-        // the column does not exist: the same insert without it.
-        const insertReservation = (withMarker) => supabaseAdmin
-          .from('re_reservations')
-          .insert({
-            organization_id: req.orgId, unit_id: unit.id, customer_id: customerId,
-            ...(entry.plan?.outright ? { property_type: 'outright' } : {}),
-            ...(withMarker ? { created_via: 'import' } : {}),
-          })
-          .select('id')
-          .single();
-        let { data: reservation, error: resErr } = await insertReservation(true);
-        if (resErr && (resErr.code === '42703' || resErr.code === 'PGRST204')) {
-          ({ data: reservation, error: resErr } = await insertReservation(false));
-        }
-        if (resErr) {
-          await supabaseAdmin.from('re_units').update({ status: 'available' })
-            .eq('id', unit.id).eq('organization_id', req.orgId);
-          throw resErr;
-        }
-        result.reservations += 1;
-
-        if (!entry.plan) continue;
-
-        let schedule;
-        try {
-          ({ schedule } = await createPlanWithSchedule(req.orgId, {
-            reservationId: reservation.id,
-            totalAmount: entry.plan.total_amount,
-            numberOfInstallments: entry.plan.number_of_installments,
-            frequency: entry.plan.frequency,
-            startDate: entry.plan.start_date,
-          }));
-        } catch (planErr) {
-          // Mirrors routes/reservations.js's own POST handler exactly: a
-          // reservation with a broken payment plan is worse than no
-          // reservation, because the schedule is what everything else
-          // counts. Without this, a bad row's plan failure left the
-          // reservation AND the unit claim behind — permanently stranding
-          // that unit as 'reserved' with nobody actually holding it.
-          await supabaseAdmin.from('re_reservations').delete().eq('id', reservation.id);
-          await supabaseAdmin.from('re_units').update({ status: 'available' })
-            .eq('id', unit.id).eq('organization_id', req.orgId);
-          result.reservations -= 1;
-          audit(req, {
-            action: 'reservation.rollback',
-            entityType: 're_reservations',
-            entityId: reservation.id,
-            summary: `Imported reservation for unit ${entry.unit_number} rolled back — plan creation failed: ${planErr.message}`,
-            metadata: { unit_id: unit.id, customer_id: customerId, reason: planErr.message, row: entry.row },
-          });
-          result.errors.push({ row: entry.row, error: `plan creation failed: ${planErr.message}` });
-          continue;
-        }
-        result.plans += 1;
-
-        // Historical money, applied oldest installment first — which is how it
-        // was actually paid, and the only ordering that leaves the right rows
-        // outstanding at the end. Batched rather than one insert plus one
-        // status re-check per installment: these are brand-new schedule rows
-        // with nothing else recorded against them yet, so "is this one fully
-        // paid" is exactly "did today's backfill cover its amount_due" —
-        // arithmetic this loop already has, not something worth a round trip
-        // to ask the database. For an importer's stated case (150 buyers,
-        // each with several months already paid) this turns what was
-        // hundreds of sequential queries into two.
-        let remaining = entry.amount_paid;
-        const paymentRows = [];
-        const fullyPaidScheduleIds = [];
-        for (const row of schedule) {
-          if (remaining <= 0) break;
-          const applied = Math.min(remaining, Number(row.amount_due));
-
-          paymentRows.push({
-            organization_id: req.orgId,
-            schedule_id: row.id,
-            amount: applied,
-            method: 'bank_transfer',
-            // The date the file gives, else "date unknown" (utils/paidDate.js). Never the
-            // due date: that is when money was owed, not when it came in.
-            paid_at: entry.plan.paid_on || UNDATED_PAID_AT,
-          });
-          // Kobo comparison, like everywhere else money is compared here —
-          // floating point equality would leave a fully-paid row stuck
-          // 'pending' by a fraction of a kobo.
-          if (Math.round(applied * 100) >= Math.round(Number(row.amount_due) * 100)) {
-            fullyPaidScheduleIds.push(row.id);
+            .insert({
+              organization_id: req.orgId, unit_id: unit.id, customer_id: customerId,
+              ...(entry.plan?.outright ? { property_type: 'outright' } : {}),
+              ...(withMarker ? { created_via: 'import' } : {}),
+            })
+            .select('id')
+            .single();
+          let { data: reservation, error: resErr } = await insertReservation(true);
+          if (resErr && (resErr.code === '42703' || resErr.code === 'PGRST204')) {
+            ({ data: reservation, error: resErr } = await insertReservation(false));
           }
-          remaining -= applied;
-        }
+          if (resErr) throw resErr;
+          // Its plan and schedule go with it (on delete cascade).
+          undo.push(() => supabaseAdmin.from('re_reservations').delete().eq('id', reservation.id).eq('organization_id', req.orgId));
+          count('reservations');
 
-        // Money paid beyond the whole schedule's total — the loop above
-        // simply stops once every row is covered, and until now whatever was
-        // left over was never written anywhere: no payment row, no
-        // overpayment field. Every other money path in this codebase
-        // (recordManualPayment, handleRealEstateCharge, reallocateOverpayment
-        // — paystackService.js) persists an explicit overpayment figure
-        // rather than letting an excess vanish; a backfilled historical
-        // payment is no different just because the transfer predates this
-        // system. Recorded on the LAST payment row for this reservation, same
-        // shape recordManualPayment writes: `amount` is the full sum of that
-        // payment event, `overpayment` is however much of it exceeded what
-        // was actually due.
-        if (remaining > 0 && paymentRows.length) {
-          const last = paymentRows[paymentRows.length - 1];
-          last.amount = Math.round((last.amount + remaining) * 100) / 100;
-          last.overpayment = Math.round(remaining * 100) / 100;
-        }
+          if (entry.plan) {
+            let schedule;
+            try {
+              // Mirrors routes/reservations.js's own POST handler: a reservation with a
+              // broken payment plan is worse than no reservation, because the schedule
+              // is what everything else counts.
+              ({ schedule } = await createPlanWithSchedule(req.orgId, {
+                reservationId: reservation.id,
+                totalAmount: entry.plan.total_amount,
+                numberOfInstallments: entry.plan.number_of_installments,
+                frequency: entry.plan.frequency,
+                startDate: entry.plan.start_date,
+              }));
+            } catch (planErr) {
+              audit(req, {
+                action: 'reservation.rollback',
+                entityType: 're_reservations',
+                entityId: reservation.id,
+                summary: `Imported reservation for unit ${entry.unit_number} rolled back — plan creation failed: ${planErr.message}`,
+                metadata: { unit_id: unit.id, customer_id: customerId, reason: planErr.message, row: entry.row },
+              });
+              throw new Error(`plan creation failed: ${planErr.message}`);
+            }
+            count('plans');
 
-        if (paymentRows.length) {
-          const { data: insertedPayments, error: payErr } = await supabaseAdmin
-            .from('re_payments').insert(paymentRows).select('id');
-          if (payErr) throw payErr;
-          result.payments += paymentRows.length;
-          importedPaymentIds.push(...(insertedPayments || []).map((row) => row.id));
+            // Historical money, applied oldest installment first — which is how it
+            // was actually paid, and the only ordering that leaves the right rows
+            // outstanding at the end. In kobo, and batched: these are brand-new
+            // schedule rows with nothing else recorded against them, so "is this one
+            // fully paid" is arithmetic this loop already has.
+            let remaining = toKobo(entry.amount_paid || 0);
+            const paymentRows = [];
+            const fullyPaidScheduleIds = [];
+            for (const row of schedule) {
+              if (remaining <= 0) break;
+              const due = toKobo(row.amount_due);
+              let applied = Math.min(remaining, due);
+              // Under ₦1 left over is a rounding difference in the source file, not a
+              // payment towards the next installment: it stays with this one.
+              if (remaining - applied < 100) applied = remaining;
+              paymentRows.push({
+                organization_id: req.orgId,
+                schedule_id: row.id,
+                amount: toNaira(applied),
+                // Every row carries it: one row of a bulk insert with a column the others
+                // lack sends NULL for them, and the database refuses the whole batch.
+                overpayment: 0,
+                method: 'bank_transfer',
+                // The date the file gives, else "date unknown" (utils/paidDate.js). Never the
+                // due date: that is when money was owed, not when it came in.
+                paid_at: entry.plan.paid_on || UNDATED_PAID_AT,
+              });
+              if (applied >= due) fullyPaidScheduleIds.push(row.id);
+              remaining -= applied;
+            }
 
-          if (fullyPaidScheduleIds.length) {
-            const { error: statusErr } = await supabaseAdmin
-              .from('re_installment_schedule')
-              .update({ status: 'paid', paid_at: entry.plan.paid_on || null })
-              .in('id', fullyPaidScheduleIds)
-              .eq('organization_id', req.orgId);
-            if (statusErr) throw statusErr;
+            // Money paid beyond the whole schedule's total is kept on the LAST payment
+            // row, the shape recordManualPayment writes: `amount` is the whole sum,
+            // `overpayment` the part that exceeded what was due.
+            if (remaining > 0 && paymentRows.length) {
+              const last = paymentRows[paymentRows.length - 1];
+              last.amount = toNaira(toKobo(last.amount) + remaining);
+              last.overpayment = toNaira(remaining);
+            }
+
+            if (paymentRows.length) {
+              const { data: insertedPayments, error: payErr } = await supabaseAdmin
+                .from('re_payments').insert(paymentRows).select('id');
+              if (payErr) throw payErr;
+              // Payments are append-only: once they exist the row is kept, never undone.
+              undo.length = 0;
+              result.payments += paymentRows.length;
+              importedPaymentIds.push(...(insertedPayments || []).map((row) => row.id));
+
+              if (fullyPaidScheduleIds.length) {
+                const { error: statusErr } = await supabaseAdmin
+                  .from('re_installment_schedule')
+                  .update({ status: 'paid', paid_at: entry.plan.paid_on || null })
+                  .in('id', fullyPaidScheduleIds)
+                  .eq('organization_id', req.orgId);
+                if (statusErr) throw statusErr;
+              }
+            }
+
+            if (entry.plan.outright) {
+              count('outright_sales');
+              // Paid in full: the sale is complete, so the reservation reads completed and the unit sold
+              // (what paymentEvents.completeOutrightSale does for a live payment). No allocation letter is
+              // rendered here — like receipts, a PDF per imported row is not what a history import is for;
+              // one can be generated from Documents.
+              if (fullyPaidScheduleIds.length) {
+                await supabaseAdmin.from('re_reservations').update({ status: 'completed' })
+                  .eq('id', reservation.id).eq('organization_id', req.orgId);
+                await supabaseAdmin.from('re_units').update({ status: 'sold' })
+                  .eq('id', unit.id).eq('organization_id', req.orgId);
+              }
+            }
           }
         }
 
-        if (entry.plan.outright) {
-          result.outright_sales += 1;
-          // Paid in full: the sale is complete, so the reservation reads completed and the unit sold
-          // (what paymentEvents.completeOutrightSale does for a live payment). No allocation letter is
-          // rendered here — like receipts, a PDF per imported row is not what a history import is for;
-          // one can be generated from Documents.
-          if (fullyPaidScheduleIds.length) {
-            await supabaseAdmin.from('re_reservations').update({ status: 'completed' })
-              .eq('id', reservation.id).eq('organization_id', req.orgId);
-            await supabaseAdmin.from('re_units').update({ status: 'sold' })
-              .eq('id', unit.id).eq('organization_id', req.orgId);
-          }
+        // Remembered only once the row has succeeded, so a later row never points at a
+        // buyer that was taken back.
+        if (newBuyer) {
+          known.add({ id: customerId, full_name: entry.full_name, phone: entry.phone, email: entry.email });
         }
       } catch (err) {
+        const removed = undo.length;
+        for (const step of undo.reverse()) {
+          const { error } = await step();
+          if (error) console.warn(`[import] could not undo part of row ${entry.row}: ${error.message}`);
+        }
+        if (removed) for (const key of counted) result[key] -= 1;
         result.errors.push({ row: entry.row, error: err.message });
       }
 
@@ -844,13 +880,13 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
       // aborted mid-import, whichever checkpoint most recently completed is
       // the trace of what actually got created.
       const processed = index + 1;
-      if (processed % PROGRESS_CHECKPOINT_INTERVAL === 0 || processed === plan.length) {
+      if (processed % PROGRESS_CHECKPOINT_INTERVAL === 0 || processed === ready.length) {
         await audit(req, {
           action: 'import.customers.progress',
           entityType: 're_customers',
-          summary: `Import progress: ${processed}/${plan.length} rows processed — `
+          summary: `Import progress: ${processed}/${ready.length} rows processed — `
             + `${result.customers_created} buyers, ${result.reservations} reservations, ${result.payments} payments so far`,
-          metadata: { processed, total: plan.length, ...result },
+          metadata: { processed, total: ready.length, ...result },
         });
       }
     }
@@ -873,6 +909,37 @@ router.post('/customers', importLimiter, requirePermission('imports.write'), req
 // were "the same buyer", and any garbage with ten digits at its end matched. A
 // number that is not valid has no key and matches nothing.
 const digits = (value) => require('../utils/phone').toWhatsAppDigits(value);
+
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// "Mrs Adaeze Nwosu", "Adaeze NWOSU" and "Nwosu, Adaeze" are one name written three ways; a
+// warning on those would bury the one row where the name really is somebody else's.
+const TITLES = /^(mr|mrs|ms|miss|mallam|chief|dr|prof|engr|arc|barr|pastor|rev|alhaji|alhaja|hon)$/;
+const nameKey = (name) => String(name || '').toLowerCase().split(/[\s,.]+/)
+  .filter((word) => word && !TITLES.test(word)).sort().join(' ');
+
+// Which buyer a row is. The phone decides. An email decides only when one side has no usable
+// number: two people with different numbers who share an address (a couple, a company, an agent
+// entering their own) stay two buyers.
+function buyerIndex() {
+  const byPhone = new Map();
+  const byEmail = new Map();
+  return {
+    add(buyer) {
+      const phone = digits(buyer.phone);
+      const email = String(buyer.email || '').trim().toLowerCase();
+      if (phone && !byPhone.has(phone)) byPhone.set(phone, buyer);
+      if (EMAIL_SHAPE.test(email) && !byEmail.has(email)) byEmail.set(email, buyer);
+    },
+    find(row) {
+      const phone = digits(row.phone);
+      if (phone && byPhone.has(phone)) return byPhone.get(phone);
+      const found = row.email ? byEmail.get(row.email) : null;
+      if (!found) return null;
+      return phone && digits(found.phone) ? null : found;
+    },
+  };
+}
 
 module.exports = router;
 // For src/test/logic.test.js: the key two imported buyers are compared by.

@@ -35,6 +35,7 @@ const escrow = require('./escrowService');
 const outcomes = require('./outcomeService');
 const aiUsage = require('./aiUsage');
 const recoveryPlaybook = require('./recoveryPlaybookService');
+const { nairaDecimals } = require('../utils/money');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
@@ -97,7 +98,7 @@ function round2(n) {
   return Math.round(Number(n || 0) * 100) / 100;
 }
 function naira(n) {
-  return '₦' + Math.abs(Number(n || 0)).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return '₦' + Math.abs(Number(n || 0)).toLocaleString('en-NG', nairaDecimals(n));
 }
 
 // ── Buyer ref tokenization — see this file's own header ──────────────────

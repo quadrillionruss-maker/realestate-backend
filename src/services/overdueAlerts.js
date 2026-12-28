@@ -22,6 +22,7 @@ const notify = require('./notificationService');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const outcomes = require('./outcomeService');
 const { isInstallmentPlan } = require('./saleKind');
+const { nairaDecimals } = require('../utils/money');
 
 // Termii calls, one per buyer — a developer with a couple hundred buyers
 // three days from due plus a couple hundred who just missed used to send
@@ -31,7 +32,7 @@ const SMS_CONCURRENCY = 5;
 
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 
 const formatDate = (value) =>

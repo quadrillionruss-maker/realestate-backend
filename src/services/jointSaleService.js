@@ -13,9 +13,12 @@
 // competing sources of truth for the same money.
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { renderHtmlToPdf } = require('./pdfAdapter');
+const { pdfFileName } = require('../utils/pdfFileName');
+const { lagosDateOf } = require('../utils/lagosTime');
 const notify = require('./notificationService');
 const { escapeHtml } = require('../utils/escapeHtml');
 const { parsePercent } = require('../utils/amount');
+const { nairaDecimals } = require('../utils/money');
 
 const PARTY_TYPES = ['internal_rep', 'external_agent'];
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
@@ -27,7 +30,7 @@ const round2 = (value) => Math.round(Number(value) * 100) / 100;
 // whole naira with a leading one ("-₦1,234").
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 
 async function getForReservation(orgId, reservationId) {
@@ -160,7 +163,7 @@ function splitCommission(commissionAmount, parties) {
   }));
 }
 
-function statementHtml({ companyName, customerName, unitLabel, party, shareAmount, commissionAmount, paymentAmount, paidAt }) {
+function statementHtml({ companyName, customerName, unitLabel, party, shareAmount, commissionAmount, paymentAmount, paidAt, movedCredit }) {
   const name = escapeHtml(party.agent_name || 'Agent');
   return `<!doctype html><html><head><meta charset="utf-8"><style>
     body { font-family: Georgia, serif; color: #1D1B17; padding: 40px; }
@@ -172,7 +175,7 @@ function statementHtml({ companyName, customerName, unitLabel, party, shareAmoun
     <table>
       <tr><td>Buyer</td><td>${escapeHtml(customerName || '—')}</td></tr>
       <tr><td>Unit</td><td>${escapeHtml(unitLabel || '—')}</td></tr>
-      <tr><td>Payment received</td><td>${naira(paymentAmount)} on ${escapeHtml(String(paidAt).slice(0, 10))}</td></tr>
+      <tr><td>${movedCredit ? 'Earlier credit applied' : 'Payment received'}</td><td>${naira(paymentAmount)} on ${escapeHtml(String(paidAt).slice(0, 10))}</td></tr>
       <tr><td>Total commission on this payment</td><td>${naira(commissionAmount)}</td></tr>
       <tr><td>Your split</td><td>${party.commission_split_percentage}%</td></tr>
       <tr><td><strong>Amount due to you</strong></td><td><strong>${naira(shareAmount)}</strong></td></tr>
@@ -189,7 +192,7 @@ function statementHtml({ companyName, customerName, unitLabel, party, shareAmoun
 // describes, same rule every other paymentEvents step follows.
 async function notifyExternalParties(orgId, {
   reservation, customer, unit, project, payment, commissionAmount, companyName,
-  commissionAccrued = true, accrualReason = null,
+  commissionAccrued = true, accrualReason = null, movedCredit = false,
 }) {
   try {
     const joint = await getForReservation(orgId, reservation.id);
@@ -225,17 +228,21 @@ async function notifyExternalParties(orgId, {
         const pdf = await renderHtmlToPdf(statementHtml({
           companyName, customerName: customer?.full_name, unitLabel, party,
           shareAmount: party.share_amount, commissionAmount, paymentAmount: payment.amount, paidAt: payment.paid_at,
+          movedCredit,
         }), { orgId });
         await notify.sendEmail({
           orgId,
           to: party.agent_email,
           subject: `Commission statement — ${naira(party.share_amount)}`,
-          html: `<p>Hi ${escapeHtml(party.agent_name)},</p><p>Attached is your commission statement for a payment just received on ${escapeHtml(unitLabel)}.</p>`,
+          html: `<p>Hi ${escapeHtml(party.agent_name)},</p><p>Attached is your commission statement for ${movedCredit ? 'earlier credit just applied' : 'a payment just received'} on ${escapeHtml(unitLabel)}.</p>`,
           text: `Your commission share on this payment: ${naira(party.share_amount)}.`,
           template: 'joint_sale_statement',
           relatedType: 're_reservations',
           relatedId: reservation.id,
-          attachments: [{ filename: `commission-statement-${payment.id}.pdf`, content: pdf }],
+          attachments: [{
+            filename: pdfFileName({ type: 'commission_statement', buyerName: customer?.full_name, date: lagosDateOf(payment.paid_at || new Date()) }),
+            content: pdf,
+          }],
         });
         notified += 1;
       } catch (err) {

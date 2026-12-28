@@ -444,6 +444,15 @@ async function run({ assert, test, testAsync, section, withFakeStore, atClock })
     assert.strictEqual(tables.re_tasks.length, 0);
   }));
 
+  await testAsync('sweepPastPayBy: an archived branch gets no task; restored, it does', () => at(NOW, async () => {
+    const tables = taskTables({ teams: [{ id: ORG, archived_at: '2026-12-01T00:00:00Z' }] });
+    await withFakeStore(tables, async () => { await outrightSale.sweepPastPayBy(null, { now: new Date() }); });
+    assert.strictEqual(tables.re_tasks.length, 0);
+    tables.teams[0].archived_at = null;
+    await withFakeStore(tables, async () => { await outrightSale.sweepPastPayBy(null, { now: new Date() }); });
+    assert.strictEqual(tables.re_tasks.length, 2);
+  }));
+
   test('the sweep is wired into the daily job under its own name, so Admin Health lists it', () => {
     const job = fs.readFileSync(path.join(__dirname, '../jobs/daily.js'), 'utf8');
     assert.ok(/makeHandler\('outright_pay_by', runOutrightPayBy/.test(job));
@@ -996,7 +1005,7 @@ async function run({ assert, test, testAsync, section, withFakeStore, atClock })
     assert.strictEqual(outright.sale_type, 'outright');
     assert.strictEqual(outright.outcome, 'outright_sale');
     assert.strictEqual(outright.outright_status, 'Awaiting payment');
-    assert.ok(/outright sale ₦45,000,000, pay by 2026-12-30/.test(outright.actions.join(';')), outright.actions.join(';'));
+    assert.ok(/outright sale ₦45,000,000, pay by 30 December 2026/.test(outright.actions.join(';')), outright.actions.join(';'));
     assert.strictEqual(outright.plan.number_of_installments, 1);
     assert.strictEqual(offPlan.sale_type, 'off_plan');
     assert.strictEqual(offPlan.outcome, 'buyer_and_plan');
@@ -1032,7 +1041,7 @@ async function run({ assert, test, testAsync, section, withFakeStore, atClock })
     assert.ok(/sale_type "freehold" is not recognised — use off_plan or outright/.test(msgs[0]), msgs[0]);
     assert.ok(/no installments/.test(msgs[1]), msgs[1]);
     assert.ok(/needs its price/.test(msgs[2]), msgs[2]);
-    assert.ok(/pay_by_date "not-a-date" is not a date/.test(msgs[3]), msgs[3]);
+    assert.ok(/pay_by_date "not-a-date" is not a real date/.test(msgs[3]), msgs[3]);
     assert.ok(/paid_date 2027-06-01 is in the future/.test(msgs[4]), msgs[4]);
     assert.ok(/paid_date means paid in full/.test(msgs[5]), msgs[5]);
     assert.ok(/pay_by_date is for outright sales/.test(msgs[6]), msgs[6]);

@@ -400,7 +400,21 @@ async function applyAfterWrite(scheduleId, what, { orgId = null, wait = (ms) => 
 // matters most for the buyer portal: without it Paystack uses the account-wide
 // default, and a buyer who has just paid lands on some generic page with no
 // route back to their own schedule.
-async function initInstallmentPayment(orgId, scheduleId, customerEmail, { callbackUrl = null } = {}) {
+async function initInstallmentPayment(orgId, scheduleId, customerEmail, { callbackUrl = null, expectedAmount = null } = {}) {
+  const { secretKey, outstandingKobo } = await paymentLinkQuote(orgId, scheduleId);
+  // Staff confirm a figure before the link is made; the link is for that figure or not at all.
+  if (expectedAmount !== null && expectedAmount !== undefined && toKobo(expectedAmount) !== outstandingKobo) {
+    throw Object.assign(
+      new Error(`The amount owed on this installment is now ₦${toNaira(outstandingKobo).toLocaleString('en-NG', { maximumFractionDigits: 2 })}. Press Link again to confirm it.`),
+      { statusCode: 409, code: 'AMOUNT_CHANGED' },
+    );
+  }
+  return createPaymentLink(orgId, scheduleId, customerEmail, { callbackUrl, secretKey, outstandingKobo });
+}
+
+// Can a link be made for this installment, and for how much? Charges nothing and
+// calls nobody: the same checks initInstallmentPayment makes, in the same order.
+async function paymentLinkQuote(orgId, scheduleId) {
   // This workspace's own key if it has configured one, otherwise the
   // platform's — see resolvePaystackSecretKey above.
   const secretKey = await resolvePaystackSecretKey(orgId);
@@ -441,7 +455,10 @@ async function initInstallmentPayment(orgId, scheduleId, customerEmail, { callba
   if (outstandingKobo <= 0) {
     throw Object.assign(new Error('Installment already fully covered'), { statusCode: 409 });
   }
+  return { secretKey, outstandingKobo };
+}
 
+async function createPaymentLink(orgId, scheduleId, customerEmail, { callbackUrl, secretKey, outstandingKobo }) {
   const reference = buildReference(scheduleId);
   let response;
   try {
@@ -1046,6 +1063,15 @@ async function reallocateOverpayment(orgId, sourcePaymentId, toScheduleId) {
     throw Object.assign(new Error('This payment has no unallocated credit.'), { statusCode: 409 });
   }
 
+  // Required here, not at the top: restructureService sits above this file.
+  const { creditUsedByRestructure } = require('./restructureService');
+  if ((await creditUsedByRestructure(orgId, [source.id])).has(source.id)) {
+    throw Object.assign(
+      new Error('This credit was counted when the payment plan was restructured: the new plan is already smaller by it.'),
+      { statusCode: 409 }
+    );
+  }
+
   const { data: schedule, error: schedErr } = await supabaseAdmin
     .from('re_installment_schedule')
     .select('id, amount_due, status')
@@ -1338,6 +1364,7 @@ module.exports = {
   excessKoboOf,
   RECEIVED_WINDOW_DAYS,
   initInstallmentPayment,
+  paymentLinkQuote,
   handleRealEstateCharge,
   settlePaystackCharge,
   recordManualPayment,

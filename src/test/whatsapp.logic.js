@@ -25,7 +25,7 @@ const REP = '44444444-4444-4444-8444-444444444444';
 // requires from the real file's directory (so it shares the test's fake store).
 function loadMutated(relativeFile, mutate) {
   const file = path.join(ROOT, relativeFile);
-  const original = fs.readFileSync(file, 'utf8');
+  const original = require('./support/sourceText').readSourceLf(file);
   const source = mutate(original);
   if (source === original) throw new Error(`mutation did not change ${relativeFile} — the anchor text moved`);
   const m = new Module(file, module);

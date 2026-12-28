@@ -15,6 +15,7 @@ const jointSale = require('../services/jointSaleService');
 const projectTimeline = require('../services/projectTimelineService');
 const statements = require('../services/statementService');
 const clientErrors = require('../services/clientErrorService');
+const { contentDisposition } = require('../utils/pdfFileName');
 const inquiryService = require('../services/inquiryService');
 const outrightSale = require('../services/outrightSaleService');
 const { isOutright } = require('../services/saleKind');
@@ -701,7 +702,7 @@ router.get('/:id/statement', requirePermission('payments.read'), statementLimite
 
     res.set({
       'Content-Type': 'application/pdf',
-      'Content-Disposition': `attachment; filename="${result.filename}"`,
+      'Content-Disposition': contentDisposition(result.filename),
       'Cache-Control': 'no-store',
     }).send(result.pdf);
   } catch (e) {

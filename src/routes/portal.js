@@ -15,6 +15,7 @@ const express = require('express');
 const rateLimit = require('express-rate-limit');
 const portal = require('../services/portalService');
 const { getDownloadUrl } = require('../services/documentService');
+const { contentDisposition } = require('../utils/pdfFileName');
 const { initInstallmentPayment } = require('../services/paystackService');
 const { auditSystem } = require('../services/auditService');
 const hardship = require('../services/hardshipService');
@@ -349,7 +350,7 @@ router.get('/statement/:reservationId', statementLimiter, async (req, res, next)
 
     res.set({
       'Content-Type': 'application/pdf',
-      'Content-Disposition': `attachment; filename="${result.filename}"`,
+      'Content-Disposition': contentDisposition(result.filename),
       'Cache-Control': 'no-store',
     }).send(result.pdf);
   } catch (e) {

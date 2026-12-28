@@ -16,6 +16,7 @@ const automation = require('./whatsappAutomationService');
 const consent = require('./whatsappConsentService');
 const phoneRules = require('../utils/phone');
 const { createSignedUrl } = require('./documentStorage');
+const { documentFileName } = require('./documentNames');
 const { initInstallmentPayment } = require('./paystackService');
 const { isOutright } = require('./saleKind');
 // collectionsAgent never requires this file back, so there is no cycle to
@@ -24,6 +25,7 @@ const { isOutright } = require('./saleKind');
 const collectionsAgent = require('./collectionsAgent');
 const sentimentService = require('./sentimentService');
 const aiUsage = require('./aiUsage');
+const { nairaDecimals } = require('../utils/money');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
@@ -33,7 +35,7 @@ const INTENTS = ['check_balance', 'next_payment', 'pay_now', 'get_receipt', 'spe
 
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 const fmtDate = (value) =>
   new Date(value).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
@@ -338,9 +340,8 @@ async function handleGetReceipt(orgId, customer) {
   const latest = docs?.[0];
   if (!latest?.storage_path) return { text: `Hi ${customer.full_name}, we don't have any receipts on file for you yet.` };
 
-  return {
-    document: { url: await createSignedUrl(latest.storage_path), filename: `Receipt-${fmtDate(latest.generated_at).replace(/\s/g, '-')}.pdf` },
-  };
+  const fileName = await documentFileName(orgId, latest.id);
+  return { document: { url: await createSignedUrl(latest.storage_path, { fileName }), filename: fileName } };
 }
 
 async function fileAgentRequestTask(orgId, customer, messageText) {

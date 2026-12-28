@@ -9,4 +9,12 @@
 const toKobo = (naira) => Math.round(Number(naira) * 100);
 const toNaira = (kobo) => Number(kobo) / 100;
 
-module.exports = { toKobo, toNaira };
+// How many decimals an amount is SHOWN with: none for whole naira, two when it has
+// kobo. Kobo are never rounded out of sight — ₦2,166,666.66 shown as ₦2,166,667
+// leaves a buyer who pays that figure arguing about ₦0.34.
+const nairaDecimals = (naira) => {
+  const digits = Math.round(Math.abs(Number(naira) || 0) * 100) % 100 ? 2 : 0;
+  return { minimumFractionDigits: digits, maximumFractionDigits: digits };
+};
+
+module.exports = { toKobo, toNaira, nairaDecimals };

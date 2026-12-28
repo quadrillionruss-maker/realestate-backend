@@ -16,6 +16,11 @@
 //   5. wind back escalation if the plan is current again
 //   6. write the audit entry
 //
+// Credit moved from an earlier payment (reallocated_from_payment_id) is NOT money
+// received: no receipt, nothing sent to the buyer, no "payment received" push or
+// bell and no second "recovered" outcome. What follows from the installment being
+// settled (commission, promise, escalation, scores, completion) still happens.
+//
 // NOTHING HERE THROWS. The payment is already in the database by the time
 // this runs; a receipt that failed to render must not turn a recorded ₦5m
 // into a 500 and a retried double-payment. Every step is caught, and the
@@ -41,10 +46,11 @@ const { generateDocument } = require('./documentService');
 const outcomes = require('./outcomeService');
 const decisionLedger = require('./decisionLedgerService');
 const projectTimeline = require('./projectTimelineService');
+const { nairaDecimals } = require('../utils/money');
 
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 
 const formatDate = (value) =>
@@ -103,6 +109,7 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
   };
 
   let receipt = null;
+  let loaded = null;
 
   // ── Receipt ──────────────────────────────────────────────────────────────
   // Rendered first because its context query is also the cheapest way to load
@@ -113,6 +120,8 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
       const result = await withTimeout(pending, RECEIPT_TIMEOUT_MS, RECEIPT_TIMEOUT_MESSAGE);
       if (result.notFound) {
         outcome.receipt = 'failed: payment context not found';
+      } else if (result.movedCredit) {
+        loaded = result.context;
       } else {
         receipt = result;
         outcome.receipt = 'generated';
@@ -131,10 +140,16 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
     }
   }
 
-  const context = receipt?.context || (await safeContext(orgId, paymentId));
+  const context = receipt?.context || loaded || (await safeContext(orgId, paymentId));
   if (!context) return outcome;
 
   const { payment, schedule, plan, reservation, customer, unit, project, salesRep } = context;
+  // No money arrived: see the note at the top of this file.
+  const movedCredit = Boolean(payment.reallocated_from_payment_id);
+  if (movedCredit) {
+    outcome.moved_credit = true;
+    outcome.receipt = 'skipped: credit moved, no money received';
+  }
   const settings = await orgSettings(orgId);
 
   // ── Commission ───────────────────────────────────────────────────────────
@@ -151,8 +166,10 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
   // accrualReason let it tell a genuine "nothing to split" apart from a
   // likely misconfiguration and log accordingly — see that function's own
   // header.
-  await jointSale.notifyExternalParties(orgId, {
-    reservation, customer, unit, project, payment,
+  // A co-seller's share follows the commission, so moved credit that earned none
+  // has nothing to tell them.
+  if (!movedCredit || accrual.accrued) await jointSale.notifyExternalParties(orgId, {
+    reservation, customer, unit, project, payment, movedCredit,
     commissionAmount: accrual.accrued ? accrual.commission.amount : 0,
     commissionAccrued: accrual.accrued,
     accrualReason: accrual.accrued ? null : accrual.reason,
@@ -160,7 +177,7 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
   });
 
   // ── Tell the buyer ───────────────────────────────────────────────────────
-  if (settings.notify_on_payment !== false) {
+  if (!movedCredit && settings.notify_on_payment !== false) {
     const projectLine = [project.name, unit.unit_number && `Unit ${unit.unit_number}`]
       .filter(Boolean).join(' · ');
 
@@ -202,7 +219,7 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
         relatedType: 're_payments',
         relatedId: paymentId,
         attachments: receipt?.pdf
-          ? [{ filename: `${receipt.receipt_number}.pdf`, content: receipt.pdf }]
+          ? [{ filename: receipt.file_name || `${receipt.receipt_number}.pdf`, content: receipt.pdf }]
           : null,
       });
       outcome.buyer_email = result.status;
@@ -293,12 +310,12 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
   // WhatsApp, an email, a logged call, a campaign send) is still open and
   // most recent for this buyer — best-effort correlation, not proof that
   // action caused this payment, per outcomeService's own header.
-  await outcomes.recordPaymentOutcome(orgId, customer.id, Number(payment.amount));
+  if (!movedCredit) await outcomes.recordPaymentOutcome(orgId, customer.id, Number(payment.amount));
 
   // Decision Ledger — same attribution as the outcome database above:
   // whichever ledger row is still open and most recent for this buyer
   // closes as 'paid'.
-  await decisionLedger.closeOutcome(orgId, customer.id, { outcomeType: 'paid', amountRecovered: Number(payment.amount) });
+  if (!movedCredit) await decisionLedger.closeOutcome(orgId, customer.id, { outcomeType: 'paid', amountRecovered: Number(payment.amount) });
 
   // ── Outright sale completion (FEATURE — outright sales) ──────────────────
   // An outright reservation always has a one-row plan due immediately (see
@@ -341,30 +358,32 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
   // payment — see referralService.handleFirstPayment's own comment for how
   // that is detected without counting payments. Never throws, per this
   // file's own rule.
-  const referralCompleted = await referrals.handleFirstPayment(orgId, customer.id);
+  const referralCompleted = !movedCredit && await referrals.handleFirstPayment(orgId, customer.id);
   if (referralCompleted) featureUsage.track(orgId, 'referral_made');
 
-  // ── Push notification (SECTION 1) ────────────────────────────────────────
-  // Owner + whichever sales rep is assigned to this reservation (a reservation
-  // with no rep assigned notifies the owner only — resolveUserIdsByRole
-  // already returns nothing for a role with no members). pushService itself
-  // never throws (a configured-but-unreachable push service degrades the
-  // same way a bounced email does), so no try/catch is needed here either.
-  const pushRecipientIds = await pushService.resolveUserIdsByRole(orgId, ['owner']);
-  if (salesRep?.users?.id) pushRecipientIds.push(salesRep.users.id);
-  await pushService.notify(orgId, pushRecipientIds, {
-    title: 'Payment received',
-    body: `${naira(payment.amount)} from ${customer.full_name || 'a buyer'}`,
-    url: '/#/payments',
-  });
+  if (!movedCredit) {
+    // ── Push notification (SECTION 1) ────────────────────────────────────────
+    // Owner + whichever sales rep is assigned to this reservation (a reservation
+    // with no rep assigned notifies the owner only — resolveUserIdsByRole
+    // already returns nothing for a role with no members). pushService itself
+    // never throws (a configured-but-unreachable push service degrades the
+    // same way a bounced email does), so no try/catch is needed here either.
+    const pushRecipientIds = await pushService.resolveUserIdsByRole(orgId, ['owner']);
+    if (salesRep?.users?.id) pushRecipientIds.push(salesRep.users.id);
+    await pushService.notify(orgId, pushRecipientIds, {
+      title: 'Payment received',
+      body: `${naira(payment.amount)} from ${customer.full_name || 'a buyer'}`,
+      url: '/#/payments',
+    });
 
-  // SECTION 20 — the buyer's own portal bell, separate from the staff push
-  // above: the recipient, the channel and the wording are all different,
-  // which is why this is its own call rather than folded into the one above.
-  await portalNotifications.notify(orgId, customer.id, 'payment_recorded',
-    'Payment received', `We received ${naira(payment.amount)}. Thank you!`);
+    // SECTION 20 — the buyer's own portal bell, separate from the staff push
+    // above: the recipient, the channel and the wording are all different,
+    // which is why this is its own call rather than folded into the one above.
+    await portalNotifications.notify(orgId, customer.id, 'payment_recorded',
+      'Payment received', `We received ${naira(payment.amount)}. Thank you!`);
 
-  featureUsage.track(orgId, 'payment_recorded');
+    featureUsage.track(orgId, 'payment_recorded');
+  }
 
   // ── History ──────────────────────────────────────────────────────────────
   await auditSystem({
@@ -374,8 +393,10 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
     action: 'payment.recorded',
     entityType: 're_payments',
     entityId: paymentId,
-    summary: `${naira(payment.amount)} received from ${customer.full_name || 'buyer'} `
-      + `for installment ${schedule.installment_number} (${payment.method})`
+    summary: (movedCredit
+      ? `${naira(payment.amount)} of ${customer.full_name || 'buyer'}'s earlier credit moved to installment ${schedule.installment_number}`
+      : `${naira(payment.amount)} received from ${customer.full_name || 'buyer'} `
+        + `for installment ${schedule.installment_number} (${payment.method})`)
       // Named in the summary, not buried in metadata: an unexplained credit is
       // exactly the fact somebody will come looking for in this log.
       + (outcome.overpayment > 0 ? ` — ${naira(outcome.overpayment)} OVER the amount due` : ''),
@@ -389,6 +410,7 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
       receipt: outcome.receipt,
       commission: outcome.commission,
       overpayment: outcome.overpayment || undefined,
+      moved_credit_from_payment_id: payment.reallocated_from_payment_id || undefined,
     },
     // FEATURE — system log with undo. Undoing a recorded payment means
     // voiding it — undoService.js calls the exact same voidPayment()
@@ -398,8 +420,9 @@ async function onPaymentRecorded({ orgId, paymentId, source = 'manual', actor = 
     reversalData: { payment_id: paymentId, commission_id: accrual.accrued ? accrual.commission.id : null },
   });
 
-  // SECTION 7 (feature expansion) — longitudinal project timeline.
-  if (project.id) {
+  // SECTION 7 (feature expansion) — longitudinal project timeline. Its
+  // 'payment_received' events are summed as money collected, so moved credit stays out.
+  if (project.id && !movedCredit) {
     await projectTimeline.logEvent(orgId, project.id, 'payment_received', {
       reservation_id: reservation.id, customer_id: customer.id, customer_name: customer.full_name || null,
       amount: Number(payment.amount), method: payment.method,

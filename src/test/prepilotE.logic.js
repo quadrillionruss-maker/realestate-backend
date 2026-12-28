@@ -122,8 +122,13 @@ async function runProcessGuardTests({ assert, test, testAsync, section }) {
 
   test('MUTATION: with the old exit on a rejection, the real-process test fails', () => {
     const mutant = path.join(require('os').tmpdir(), `processGuards-mutant-${process.pid}.js`);
-    const src = require('fs').readFileSync(path.join(REPO, 'src/utils/processGuards.js'), 'utf8')
-      .replace(`    if (stack) log.error(stack);\n    try {\n      Promise.resolve(report('unhandledRejection', summary))`, `    exit(1);\n    if (stack) log.error(stack);\n    try {\n      Promise.resolve(report('unhandledRejection', summary))`)
+    const original = require('./support/sourceText').readSourceLf(path.join(REPO, 'src/utils/processGuards.js'));
+    const target = "    if (stack) log.error(redactSecrets(stack));\n    try {\n      Promise.resolve(report('unhandledRejection', summary))";
+    assert.strictEqual(original.split(target).length - 1, 1, 'the mutation target must exist exactly once');
+    // The mutant runs from the temp directory, so its relative requires are made absolute.
+    const src = original
+      .replace(target, () => `    exit(1);\n${target}`)
+      .replace(/require\('\.\/linkTokens'\)/g, `require(${JSON.stringify(path.join(REPO, 'src/utils/linkTokens.js'))})`)
       .replace(/require\('\.\.\/services\/clientErrorService'\)/g, `require(${JSON.stringify(path.join(REPO, 'src/services/clientErrorService.js'))})`);
     assert.ok(/exit\(1\);\n    if \(stack\)/.test(src), 'mutation applied');
     require('fs').writeFileSync(mutant, src);

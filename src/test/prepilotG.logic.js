@@ -269,7 +269,7 @@ function runCopyTests({ assert, test, section }) {
   section('Pre-pilot G item 22 — in-app copy says what the product does (C3-M3)');
   const s = read('screens.js');
   test('C3-M3 "Add buyer" is offered only to a role that may add one', () => {
-    assert.match(s, /\(R\.can\('customers\.create'\) \? '<button class="btn primary" id="btn-new-buyer">Add buyer<\/button>' : ''\)/);
+    assert.match(s, /R\.ctl\('buyer\.add', '<button class="btn primary" id="btn-new-buyer">Add buyer<\/button>'\)/);
     assert.match(s, /var newBuyer = R\.qs\('#btn-new-buyer', view\);\s*if \(newBuyer\)/);
   });
   test('C3-M3 the bin no longer promises a restore "at any time"; scheduling and WhatsApp copy name quiet hours', () => {

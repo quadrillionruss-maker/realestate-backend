@@ -421,7 +421,10 @@ async function sendDueScheduledCampaigns() {
   let sent = 0;
   let failed = 0;
   let waiting = 0;
+  // An archived branch sends nothing; its campaigns stay scheduled.
+  const archived = await require('./workspaceState').archivedOrNone('campaigns');
   for (const row of data || []) {
+    if (archived.has(row.organization_id)) { waiting += 1; continue; }
     try {
       // Audit C2-L1: inside the workspace's quiet hours it stays scheduled and goes at the
       // first sweep after they end.

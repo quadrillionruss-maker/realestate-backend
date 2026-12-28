@@ -47,6 +47,14 @@ async function stillOwned(pairs) {
   return new Set(pairs.filter((p) => held.has(`${p.team_id}:${p.owner_id}`)).map((p) => p.team_id));
 }
 
+// teams with the columns of migrations/137, or without them on a database that has not had it.
+const COLUMN_MISSING = new Set(['42703', 'PGRST204']);
+async function teamsSelect(columns, later, apply) {
+  let result = await apply(supabaseAdmin.from('teams').select(`${columns}, ${later}`));
+  if (result.error && COLUMN_MISSING.has(result.error.code)) result = await apply(supabaseAdmin.from('teams').select(columns));
+  return result;
+}
+
 async function ownsBranchNow(userId, teamId) {
   return (await stillOwned([{ team_id: teamId, owner_id: userId }])).has(teamId);
 }
@@ -56,10 +64,11 @@ async function ownsBranchNow(userId, teamId) {
 async function controlledBranch(userId, teamId, {
   notInGroup = 'This workspace is not part of a group.', notFound = 'Group not found.',
 } = {}) {
-  const { data: team, error: teamErr } = await supabaseAdmin
-    .from('teams').select('id, name, parent_organization_id').eq('id', teamId).maybeSingle();
+  const { data: team, error: teamErr } = await teamsSelect('id, name, parent_organization_id', 'archived_at',
+    (q) => q.eq('id', teamId).maybeSingle());
   if (teamErr) throw teamErr;
   if (!team || !team.parent_organization_id) throw fail(notInGroup, 404);
+  if (team.archived_at) throw fail('This branch is archived. Restore it from the Bin first.', 409);
 
   const { data: group, error: groupErr } = await supabaseAdmin
     .from('parent_organizations').select('id, owner_id').eq('id', team.parent_organization_id).maybeSingle();
@@ -86,9 +95,9 @@ async function branchesFeature(branchIds, feature, { write = false } = {}) {
 
 // The branches of one group that its owner still owns.
 async function controlledBranchIds(groupId, ownerId) {
-  const { data, error } = await supabaseAdmin.from('teams').select('id').eq('parent_organization_id', groupId);
+  const { data, error } = await teamsSelect('id', 'archived_at', (q) => q.eq('parent_organization_id', groupId));
   if (error) throw error;
-  const owned = await stillOwned((data || []).map((t) => ({ team_id: t.id, owner_id: ownerId })));
+  const owned = await stillOwned((data || []).filter((t) => !t.archived_at).map((t) => ({ team_id: t.id, owner_id: ownerId })));
   return [...owned];
 }
 
@@ -142,7 +151,8 @@ async function getBranchesGrantedTo(userId) {
     .eq('user_id', userId)
     .eq('status', 'active');
   if (error) throw error;
-  const current = (data || []).filter((row) => row.teams && row.teams.parent_organization_id === row.group_id);
+  const closed = await require('./workspaceState').archivedWorkspaceIds();
+  const current = (data || []).filter((row) => row.teams && row.teams.parent_organization_id === row.group_id && !closed.has(row.team_id));
   const owned = await stillOwned(current.map((row) => ({ team_id: row.team_id, owner_id: row.parent_organizations?.owner_id })));
   return current
     .filter((row) => owned.has(row.team_id))
@@ -273,16 +283,22 @@ async function getDashboard(userId, now = new Date()) {
   const ownedGroups = await getGroupsOwnedBy(userId);
   if (ownedGroups.length) {
     const groupIds = ownedGroups.map((g) => g.id);
-    const { data: attached, error } = await supabaseAdmin
-      .from('teams')
-      .select('id, name, parent_organization_id')
-      .in('parent_organization_id', groupIds);
+    const { data: attached, error } = await teamsSelect('id, name, parent_organization_id', 'location, archived_at',
+      (q) => q.in('parent_organization_id', groupIds));
     if (error) throw error;
     // Audit C1-M12: only the branches this group owner still owns.
     const owned = await stillOwned((attached || []).map((b) => ({ team_id: b.id, owner_id: userId })));
-    const scoped = await entitledGroups(ownedGroups, (attached || []).filter((b) => owned.has(b.id)));
+    const mine = (attached || []).filter((b) => owned.has(b.id));
+    const scoped = await entitledGroups(ownedGroups, mine.filter((b) => !b.archived_at));
     const dashboard = await buildDashboard(scoped.groups, scoped.branchRows, now);
-    return { is_group_owner: true, is_branch_viewer: false, ...dashboard };
+    // Names and states only for the other two: nothing is read from inside them.
+    const about = (b) => ({ branch_id: b.id, name: b.name, location: b.location || null });
+    return {
+      is_group_owner: true, is_branch_viewer: false, ...dashboard,
+      branches: await withBranchState(dashboard.branches, scoped.branchRows, now),
+      archived_branches: mine.filter((b) => b.archived_at).map((b) => ({ ...about(b), state: 'archived', archived_at: b.archived_at })),
+      removed_branches: await removedBranches(groupIds),
+    };
   }
 
   const granted = await getBranchesGrantedTo(userId);
@@ -418,12 +434,12 @@ async function findGrantByToken(token) {
 
 // Why a link cannot be used ('withdrawn' or 'expired'), with the branch it is for.
 async function linkState(row) {
-  const { data: team, error } = await supabaseAdmin
-    .from('teams').select('id, name, parent_organization_id').eq('id', row.team_id).maybeSingle();
+  const { data: team, error } = await teamsSelect('id, name, parent_organization_id', 'archived_at',
+    (q) => q.eq('id', row.team_id).maybeSingle());
   if (error) throw error;
   // A branch detached from the group takes its waiting invitations with it, and so does a branch
   // its group owner no longer owns (audit C1-M12): the link was theirs to send.
-  let withdrawn = row.status !== 'invited' || !team || team.parent_organization_id !== row.group_id;
+  let withdrawn = row.status !== 'invited' || !team || team.parent_organization_id !== row.group_id || Boolean(team.archived_at);
   if (!withdrawn) {
     const { data: group, error: groupErr } = await supabaseAdmin
       .from('parent_organizations').select('owner_id').eq('id', row.group_id).maybeSingle();
@@ -563,7 +579,8 @@ async function listBranchGrants(granterId) {
 
   // C1-M12: only the branches the caller still owns; the rest are no longer theirs to manage.
   const owned = await stillOwned((data || []).map((row) => ({ team_id: row.team_id, owner_id: granterId })));
-  return (data || []).filter((row) => owned.has(row.team_id)).map((row) => ({
+  const closed = await require('./workspaceState').archivedWorkspaceIds();
+  return (data || []).filter((row) => owned.has(row.team_id) && !closed.has(row.team_id)).map((row) => ({
     id: row.id,
     team_id: row.team_id,
     branch_name: row.teams?.name || null,
@@ -615,12 +632,19 @@ async function attachBranch(userId, groupId, teamId) {
   // C1-L3: the group's plan (its branches, counting the one joining), not the selected workspace's.
   await assertGroupFeature(groupId, userId, 'groupDashboards', { write: true, alsoTeamId: teamId });
 
-  const { data, error } = await supabaseAdmin
+  if ((await require('./workspaceState').archivedWorkspaceIds()).has(teamId)) {
+    throw fail('This branch is archived. Restore it from the Bin first.', 409);
+  }
+  await assertBranchRoom(groupId, userId, teamId);
+
+  const write = (fields) => supabaseAdmin
     .from('teams')
-    .update({ parent_organization_id: groupId })
+    .update(fields)
     .eq('id', teamId)
     .select('id, name, parent_organization_id')
     .single();
+  let { data, error } = await write({ parent_organization_id: groupId, removed_from_group_id: null, removed_from_group_at: null });
+  if (error && COLUMN_MISSING.has(error.code)) ({ data, error } = await write({ parent_organization_id: groupId }));
   if (error) throw error;
   return data;
 }
@@ -633,8 +657,8 @@ async function attachBranch(userId, groupId, teamId) {
 // and after its ownership moves, the new owner (who used to be unable to leave the group). A
 // group owner who no longer owns the branch cannot.
 async function detachBranch(userId, teamId) {
-  const { data: team, error: teamErr } = await supabaseAdmin
-    .from('teams').select('id, parent_organization_id').eq('id', teamId).maybeSingle();
+  const { data: team, error: teamErr } = await teamsSelect('id, parent_organization_id', 'archived_at',
+    (q) => q.eq('id', teamId).maybeSingle());
   if (teamErr) throw teamErr;
   if (!team || !team.parent_organization_id) {
     throw Object.assign(new Error('This workspace is not part of a group.'), { statusCode: 404 });
@@ -642,11 +666,298 @@ async function detachBranch(userId, teamId) {
   if (!(await ownsBranchNow(userId, teamId))) {
     throw Object.assign(new Error('Group not found.'), { statusCode: 404 });
   }
+  if (team.archived_at) throw fail('This branch is archived. Restore it from the Bin first.', 409);
 
-  const { error } = await supabaseAdmin
-    .from('teams').update({ parent_organization_id: null }).eq('id', teamId);
+  const write = (fields) => supabaseAdmin.from('teams').update(fields).eq('id', teamId);
+  let { error } = await write({
+    parent_organization_id: null,
+    removed_from_group_id: team.parent_organization_id,
+    removed_from_group_at: new Date().toISOString(),
+  });
+  if (error && COLUMN_MISSING.has(error.code)) ({ error } = await write({ parent_organization_id: null }));
   if (error) throw error;
-  return { id: teamId, parent_organization_id: null };
+  // A Branch Manager manages a branch: an invitation to be one has nothing left to lead to.
+  const withdrawn = await withdrawInvitations(teamId, { managersOnly: true });
+  return { id: teamId, parent_organization_id: null, invitations_withdrawn: withdrawn };
+}
+
+// ── Create, archive, restore (migrations/137) ──────────────────────────────
+// A branch is a workspace like any other. Creating one here is the same three rows a person
+// would have made by hand — the team, their owner membership, its settings — already linked to
+// the group, written by one database function so a failure leaves none of them.
+
+const LIMIT_TEXT = 120;
+const BRANCH_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const NEEDS_137 = 'Creating, archiving and restoring branches needs migrations/137_group_branches.sql. Apply it, then try again.';
+
+// One typed line: spaces tidied, no control characters, not too long.
+function typedLine(value, label) {
+  const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+  if (/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/.test(text)) {
+    throw fail(`${label} has characters that cannot be shown. Type it again.`, 400);
+  }
+  if (text.length > LIMIT_TEXT) throw fail(`${label} is too long — ${LIMIT_TEXT} characters at most.`, 400);
+  return text;
+}
+
+function readBranchInput(input = {}, ownerEmail = '') {
+  const name = typedLine(input.name, 'The branch name');
+  if (!name) throw fail('Give the branch a name.', 400);
+  if (!/[\p{L}\p{N}]/u.test(name)) throw fail('The branch name needs at least one letter or number.', 400);
+  const location = typedLine(input.location, 'The location') || null;
+  const managerName = typedLine(input.manager_name, "The manager's name") || null;
+  const managerEmail = String(input.manager_email || '').trim().toLowerCase() || null;
+  if (managerName && !managerEmail) throw fail("Give the manager's email too, or leave their name empty.", 400);
+  if (managerEmail && (!BRANCH_EMAIL.test(managerEmail) || managerEmail.length > 254)) {
+    throw fail(`"${managerEmail.slice(0, 80)}" is not an email address.`, 400);
+  }
+  if (managerEmail && managerEmail === String(ownerEmail || '').toLowerCase()) {
+    throw fail('That is your own address. You already own the branch — leave the manager fields empty.', 400);
+  }
+  const key = String(input.key || '').trim();
+  return { name, location, managerName, managerEmail, key: /^[\w-]{8,100}$/.test(key) ? key : null };
+}
+
+const planName = (plan) => require('../config/plans').PLANS[plan]?.label || 'current';
+
+function limitRefusal(allowance, used) {
+  const message = allowance.max
+    ? `Your ${planName(allowance.plan)} plan allows ${allowance.max} branches and this group has ${used}. Archive a branch, or contact Archta to move to a larger plan.`
+    : `Your ${planName(allowance.plan)} plan does not include creating branches. Contact Archta to move to a larger plan.`;
+  return entitlements.denialError({ allowed: false, code: 'plan_limit_reached', limit: 'branches', reason: 'limit',
+    plan: allowance.plan, used, max: allowance.max, message });
+}
+
+// Throws when the group's plan has no room for one more live branch. → the allowance.
+async function assertBranchRoom(groupId, ownerId, joiningTeamId = null) {
+  const ids = (await controlledBranchIds(groupId, ownerId)).filter((id) => id !== joiningTeamId);
+  // The first branch of a new group is judged on the workspace that is joining it.
+  const allowance = await entitlements.groupAllowance(ids.length ? ids : [joiningTeamId], 'branches');
+  if (!allowance) return { allowed: true, max: null, plan: null };
+  if (!allowance.allowed) throw entitlements.denialError({ ...allowance, code: allowance.code || 'plan_feature_locked' });
+  if (allowance.max !== null && ids.length >= allowance.max) throw limitRefusal(allowance, ids.length);
+  return allowance;
+}
+
+// The company's own name and portal look, from the owner's longest-standing branch (else the
+// workspace they are in). Buyers, units, payments, people and keys are not read at all.
+async function branchDefaults(userId, groupId, currentOrgId) {
+  const { data: rows, error } = await teamsSelect('id, created_at', 'archived_at', (q) => q.eq('parent_organization_id', groupId));
+  if (error) throw error;
+  const ids = (rows || []).filter((t) => !t.archived_at)
+    .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at))).map((t) => t.id);
+  if (currentOrgId) ids.push(currentOrgId);
+  let sourceId = null;
+  for (const id of ids) {
+    if (await ownsBranchNow(userId, id)) { sourceId = id; break; }
+  }
+
+  let settings = null;
+  if (sourceId) {
+    const read = (columns) => supabaseAdmin.from('re_org_settings').select(columns).eq('organization_id', sourceId).maybeSingle();
+    let result = await read('company_name, brand_display_name, brand_accent_color');
+    if (result.error && COLUMN_MISSING.has(result.error.code)) result = await read('company_name');
+    if (result.error) throw result.error;
+    settings = result.data;
+  }
+  const { data: owner, error: ownerError } = await supabaseAdmin
+    .from('users').select('company_name, brand_company_name').eq('id', userId).maybeSingle();
+  if (ownerError) throw ownerError;
+  return {
+    sourceId,
+    companyName: settings?.company_name || owner?.brand_company_name || owner?.company_name || null,
+    brandName: settings?.brand_display_name || null,
+    accent: settings?.brand_accent_color || null,
+  };
+}
+
+// The logo is copied, never shared: changing or removing it in one branch leaves the other's.
+// A logo is a default, so failing to copy it does not fail the branch.
+async function copyLogo(sourceId, teamId) {
+  if (!sourceId) return;
+  try {
+    const url = await require('./brandingService').resolveLogoUrl(sourceId);
+    const copied = url ? await require('./documentStorage').copyTeamLogo(url, teamId) : null;
+    if (!copied) return;
+    const { error } = await supabaseAdmin.from('teams').update({ logo_url: copied.url }).eq('id', teamId);
+    if (error) throw error;
+  } catch (err) {
+    console.warn('[group] the logo was not copied to the new branch:', err.message);
+  }
+}
+
+async function createBranch({ userId, userEmail, currentOrgId, groupId, input }) {
+  const wanted = readBranchInput(input, userEmail);
+
+  const owned = await getGroupsOwnedBy(userId);
+  const group = groupId ? owned.find((g) => g.id === groupId) : owned.length === 1 ? owned[0] : null;
+  if (!group) throw fail(groupId ? 'Group not found.' : 'Choose the group this branch belongs to.', groupId ? 404 : 400);
+
+  // The plan, before anything is written: the dashboard itself, then how many branches.
+  const ids = await controlledBranchIds(group.id, userId);
+  const judged = ids.length ? ids : [currentOrgId];
+  const allowance = await entitlements.groupAllowance(judged, 'branches');
+  if (!allowance) throw fail('Group not found.', 404);
+  if (!allowance.allowed) throw entitlements.denialError({ ...allowance, code: allowance.code || 'plan_feature_locked' });
+
+  // The invitation is checked now too, so a branch is not made for an invite that cannot be sent.
+  if (wanted.managerEmail) {
+    const manager = await branchesFeature(judged, 'branchManagers', { write: true });
+    if (manager && !manager.allowed) throw entitlements.denialError({ ...manager, code: manager.code || 'plan_feature_locked' });
+  }
+
+  const defaults = await branchDefaults(userId, group.id, currentOrgId);
+  const { MAX_WORKSPACES_PER_USER } = require('./permissions');
+  const { data, error } = await supabaseAdmin.rpc('re_create_branch', {
+    p_owner: userId, p_group: group.id, p_name: wanted.name, p_location: wanted.location,
+    p_company_name: defaults.companyName, p_brand_name: defaults.brandName, p_accent: defaults.accent,
+    p_key: wanted.key, p_max_branches: allowance.max, p_max_workspaces: MAX_WORKSPACES_PER_USER,
+  });
+  if (error) {
+    if (['PGRST202', '42883'].includes(error.code)) throw fail(NEEDS_137, 503);
+    const said = String(error.message || '');
+    if (said === 'NEEDS_TEAM') {
+      throw Object.assign(fail('Your own workspace is still a solo account. Turn it into a team first (Settings → Team & reps), then create the branch. Nothing was created.', 409), { code: 'needs_team' });
+    }
+    if (said === 'WORKSPACE_CAP') throw fail(`You already belong to ${MAX_WORKSPACES_PER_USER} workspaces, which is the maximum. Nothing was created.`, 409);
+    if (said === 'DUPLICATE_NAME') throw fail(`This group already has a branch called "${wanted.name}".`, 409);
+    if (said === 'GROUP_NOT_FOUND') throw fail('Group not found.', 404);
+    if (said === 'BRANCH_LIMIT') {
+      let used = allowance.max;
+      try { ({ used } = JSON.parse(error.details || '{}')); } catch (_) { /* keep the ceiling */ }
+      throw limitRefusal(allowance, used);
+    }
+    throw error;
+  }
+
+  if (data.created) await copyLogo(defaults.sourceId, data.team_id);
+  return {
+    created: Boolean(data.created),
+    branch: { id: data.team_id, name: wanted.name, location: wanted.location, group_id: group.id },
+    wanted,
+  };
+}
+
+// The name as typed, kept on the waiting invitation. Cosmetic: never fails the invitation.
+async function rememberInvitedName(memberId, name) {
+  if (!name) return;
+  const { error } = await supabaseAdmin.from('team_members').update({ invited_name: name }).eq('id', memberId);
+  if (error) console.warn('[group] could not keep the invited name:', error.message);
+}
+
+// Every invitation still waiting on a workspace stops working. → how many.
+async function withdrawInvitations(teamId, { managersOnly = false, memberId = null } = {}) {
+  let query = supabaseAdmin.from('team_members').select('id, role, invited_role, invited_email')
+    .eq('team_id', teamId).eq('status', 'invited');
+  if (memberId) query = query.eq('id', memberId);
+  const { data, error } = await query;
+  if (error) throw error;
+  const rows = (data || []).filter((m) => !managersOnly || (m.invited_role || m.role) === 'branch_manager');
+  for (const row of rows) {
+    const { error: writeError } = await withHashFallback((fields) => supabaseAdmin.from('team_members')
+      .update(fields).eq('id', row.id).eq('team_id', teamId).eq('status', 'invited'),
+    { status: 'removed', ...CLEARED_TOKEN_FIELDS, invite_expires_at: null });
+    if (writeError) throw writeError;
+  }
+  return memberId ? rows[0] || null : rows.length;
+}
+
+async function revokeManagerInvitation(userId, teamId, memberId) {
+  await controlledBranch(userId, teamId, { notInGroup: 'Branch not found.', notFound: 'Branch not found.' });
+  const row = await withdrawInvitations(teamId, { managersOnly: true, memberId });
+  if (!row) throw fail('No waiting invitation found.', 404);
+  return { id: row.id, team_id: teamId, email: row.invited_email, status: 'revoked' };
+}
+
+async function archiveBranch(userId, teamId, currentOrgId) {
+  const { team } = await controlledBranch(userId, teamId, { notInGroup: 'Branch not found.', notFound: 'Branch not found.' });
+  if (teamId === currentOrgId) {
+    throw fail('You are working in this branch now. Switch to another workspace, then archive it.', 409);
+  }
+  const { error } = await supabaseAdmin.from('teams')
+    .update({ archived_at: new Date().toISOString(), archived_by: userId }).eq('id', teamId);
+  if (error) {
+    if (COLUMN_MISSING.has(error.code)) throw fail(NEEDS_137, 503);
+    throw error;
+  }
+  const withdrawn = await withdrawInvitations(teamId);
+  return { id: teamId, name: team.name, state: 'archived', invitations_withdrawn: withdrawn };
+}
+
+// The archived branches of this person's groups, for the Bin.
+async function listArchivedBranches(userId) {
+  const groups = await getGroupsOwnedBy(userId);
+  if (!groups.length) return [];
+  const { data, error } = await supabaseAdmin.from('teams')
+    .select('id, name, location, parent_organization_id, archived_at')
+    .in('parent_organization_id', groups.map((g) => g.id))
+    .not('archived_at', 'is', null);
+  if (error) {
+    if (COLUMN_MISSING.has(error.code)) return [];
+    throw error;
+  }
+  const owned = await stillOwned((data || []).map((t) => ({ team_id: t.id, owner_id: userId })));
+  return (data || []).filter((t) => owned.has(t.id))
+    .sort((a, b) => String(b.archived_at).localeCompare(String(a.archived_at)))
+    .map((t) => ({ id: t.id, name: t.name, location: t.location || null, deleted_at: t.archived_at }));
+}
+
+async function restoreBranch(userId, teamId) {
+  const branch = (await listArchivedBranches(userId)).find((b) => b.id === teamId);
+  if (!branch) throw fail('No archived branch with that id.', 404);
+  const { data: team, error } = await supabaseAdmin.from('teams').select('id, parent_organization_id').eq('id', teamId).maybeSingle();
+  if (error) throw error;
+
+  // Coming back takes a place. A plan that no longer includes branches does not hold what
+  // already exists hostage; only a plan with a number of branches can be full.
+  const ids = await controlledBranchIds(team.parent_organization_id, userId);
+  const allowance = ids.length ? await entitlements.groupAllowance(ids, 'branches') : null;
+  if (allowance?.allowed && allowance.max > 0 && ids.length >= allowance.max) throw limitRefusal(allowance, ids.length);
+
+  const { error: writeError } = await supabaseAdmin.from('teams').update({ archived_at: null, archived_by: null }).eq('id', teamId);
+  if (writeError) throw writeError;
+  return { id: teamId, name: branch.name, state: 'active' };
+}
+
+// Each live branch with its location, who manages it, and whether an invitation is waiting.
+async function withBranchState(branches, branchRows, now) {
+  if (!branches.length) return branches;
+  const read = (columns) => supabaseAdmin.from('team_members').select(columns)
+    .in('team_id', branches.map((b) => b.branch_id)).in('status', ['active', 'invited']);
+  const columns = 'id, team_id, role, invited_role, status, invited_email, invite_expires_at, joined_at, users(full_name, email)';
+  let { data, error } = await read(`${columns}, invited_name`);
+  if (error && COLUMN_MISSING.has(error.code)) ({ data, error } = await read(columns));
+  if (error) throw error;
+
+  return branches.map((branch) => {
+    const managers = (data || []).filter((m) => m.team_id === branch.branch_id
+      && (m.status === 'active' ? m.role : m.invited_role || m.role) === 'branch_manager');
+    const joined = managers.find((m) => m.status === 'active');
+    const waiting = managers.filter((m) => m.status === 'invited');
+    const open = waiting.find((m) => inviteIsLive(m, now.getTime())) || waiting[0];
+    const live = Boolean(open) && inviteIsLive(open, now.getTime());
+    return {
+      ...branch,
+      location: branchRows.find((b) => b.id === branch.branch_id)?.location || null,
+      state: !joined && live ? 'invitation_pending' : 'active',
+      manager: joined ? { name: joined.users?.full_name || null, email: joined.users?.email || null } : null,
+      invitation: open ? { member_id: open.id, email: open.invited_email, name: open.invited_name || null, expired: !live } : null,
+    };
+  });
+}
+
+// Branches taken out of these groups: named, so the owner can see where they went.
+async function removedBranches(groupIds) {
+  const { data, error } = await supabaseAdmin.from('teams')
+    .select('id, name, parent_organization_id, removed_from_group_at')
+    .in('removed_from_group_id', groupIds);
+  if (error) {
+    if (COLUMN_MISSING.has(error.code)) return [];
+    throw error;
+  }
+  // One that has since joined a group again is that group's branch, not a removed one.
+  return (data || []).filter((t) => !t.parent_organization_id)
+    .map((t) => ({ branch_id: t.id, name: t.name, state: 'removed', removed_at: t.removed_from_group_at }));
 }
 
 // ── Branch managers (migrations/097) ─────────────────────────────────────
@@ -707,6 +1018,8 @@ async function setBranchManagerPermissions(teamId, memberId, input) {
 }
 
 module.exports = {
+  readBranchInput, createBranch, rememberInvitedName, revokeManagerInvitation,
+  archiveBranch, restoreBranch, listArchivedBranches,
   getGroupsOwnedBy, getDashboard, createGroup, attachBranch, detachBranch,
   getBranchesGrantedTo, grantBranchAccess, revokeBranchAccess, listBranchGrants,
   findGrantByToken, describeGrant, assertGrantForRegistration, acceptGrant, revokeInvitation,

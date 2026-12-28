@@ -181,13 +181,15 @@
       '<td class="muted hide-mobile">' + esc(d.expires_at ? fmtDate(d.expires_at) : '—') + '</td>' +
       '<td class="right nowrap">' +
         (d.status === 'generated' || d.status === 'signed'
-          ? '<button class="btn-quiet" data-download="' + esc(d.id) + '">Preview</button>'
-          : '<button class="btn-quiet" data-generate="' + esc(d.id) + '">Generate</button>') +
+          ? R.ctl('document.download', '<button class="btn-quiet" data-download="' + esc(d.id) + '">Download</button>')
+          : R.may('document.generate')
+            ? R.ctl('document.generate', '<button class="btn-quiet" data-generate="' + esc(d.id) + '">Generate</button>')
+            : '<span class="muted">Waiting for the office to generate it</span>') +
         (signable && (d.status === 'generated' || d.status === 'sent')
-          ? ' <button class="btn-quiet" data-sign-link="' + esc(d.id) + '">Signing link</button>'
+          ? R.ctl('document.generate', ' <button class="btn-quiet" data-sign-link="' + esc(d.id) + '">Signing link</button>')
           : '') +
         (signable && d.status === 'generated'
-          ? ' <button class="btn-quiet" data-generate="' + esc(d.id) + '">Resend link</button>'
+          ? R.ctl('document.generate', ' <button class="btn-quiet" data-generate="' + esc(d.id) + '">Resend link</button>')
           : '') +
       '</td>' +
     '</tr>';
@@ -214,7 +216,7 @@
     return '<div class="sched-history-row flex-row justify-between gap-10">' +
       '<span>v' + (d.version || 1) + ' — ' + badge(d.status) +
         (d.generated_at ? ' <span class="page-sub">generated ' + esc(fmtDate(d.generated_at)) + '</span>' : '') + '</span>' +
-      '<button class="btn-quiet" data-download="' + esc(d.id) + '">Preview</button>' +
+      R.ctl('document.download', '<button class="btn-quiet" data-download="' + esc(d.id) + '">Download</button>') +
     '</div>';
   }
 
@@ -405,31 +407,31 @@
   var IMPORT_FIELDS = {
     units: {
       unit_number: ['unit_number', 'Unit No.', 'Unit Number', 'unit no', 'unit'],
-      list_price: ['list_price', 'Price', 'Price (₦)', 'price', 'amount'],
-      unit_type: ['unit_type', 'Type', 'type'],
+      list_price: ['list_price', 'Price', 'Price (₦)', 'price', 'amount', 'unit price', 'selling price'],
+      unit_type: ['unit_type', 'Type', 'type', 'house type', 'property type'],
       size_sqm: ['size_sqm', 'Size', 'size', 'sqm'],
       // Optional — a row that has one overrides the Project dropdown for
       // itself alone; every other row still falls back to the dropdown.
       project: ['project', 'Project', 'Project Name', 'project name'],
     },
     customers: {
-      full_name: ['full_name', 'Name', 'name', 'Full Name', 'buyer name'],
-      phone: ['phone', 'Phone', 'Phone Number', 'mobile'],
-      email: ['email', 'Email'],
+      full_name: ['full_name', 'Name', 'name', 'Full Name', 'full names', 'names', 'buyer name', 'buyer', 'client', 'client name', 'customer', 'customer name', 'subscriber', 'subscriber name', 'name of buyer', 'name of client', 'name of subscriber'],
+      phone: ['phone', 'Phone', 'Phone Number', 'mobile', 'phone no', 'telephone', 'telephone number', 'tel', 'mobile no', 'mobile number', 'gsm', 'gsm no', 'gsm number', 'whatsapp', 'whatsapp number'],
+      email: ['email', 'Email', 'e-mail', 'email address', 'e-mail address'],
       source: ['source'],
-      project: ['project', 'Project', 'Project Name', 'project name'],
-      unit_number: ['unit_number', 'Unit No.', 'Unit Number', 'unit no', 'unit'],
-      unit_type: ['unit_type', 'Type', 'type'],
+      project: ['project', 'Project', 'Project Name', 'project name', 'estate', 'estate name'],
+      unit_number: ['unit_number', 'Unit No.', 'Unit Number', 'unit no', 'unit', 'plot', 'plot no', 'plot number', 'house no', 'house number', 'flat no'],
+      unit_type: ['unit_type', 'Type', 'type', 'house type', 'property type'],
       size_sqm: ['size_sqm', 'Size', 'size', 'sqm'],
-      list_price: ['list_price', 'Price', 'Price (₦)', 'price', 'amount'],
-      total_amount: ['total_amount', 'Total Amount', 'total amount'],
-      number_of_installments: ['number_of_installments', 'Number of Installments', 'installments'],
-      frequency: ['frequency'],
-      start_date: ['start_date', 'Start Date', 'first payment date'],
-      amount_paid_to_date: ['amount_paid_to_date', 'Amount Paid', 'amount paid to date', 'paid to date'],
+      list_price: ['list_price', 'Price', 'Price (₦)', 'price', 'amount', 'unit price', 'selling price'],
+      total_amount: ['total_amount', 'Total Amount', 'total amount', 'total price', 'total cost', 'contract sum', 'contract value', 'contract price', 'sale price', 'purchase price', 'agreed price'],
+      number_of_installments: ['number_of_installments', 'Number of Installments', 'installments', 'instalments', 'no of installments', 'no of instalments', 'number of instalments'],
+      frequency: ['frequency', 'payment frequency'],
+      start_date: ['start_date', 'Start Date', 'first payment date', 'plan start date', 'commencement date'],
+      amount_paid_to_date: ['amount_paid_to_date', 'Amount Paid', 'amount paid to date', 'paid to date', 'total paid', 'amount paid so far'],
       sale_type: ['sale_type', 'Sale Type', 'sale type', 'type of sale'],
       pay_by_date: ['pay_by_date', 'Pay By', 'pay by', 'pay by date'],
-      paid_date: ['paid_date', 'Paid Date', 'date paid', 'paid on'],
+      paid_date: ['paid_date', 'Paid Date', 'date paid', 'paid on', 'date of payment'],
     },
   };
 
@@ -473,9 +475,25 @@
   // needed here only to read the header row for the mapping step and to
   // rewrite it before the file is sent. Quoted fields, embedded commas and
   // escaped quotes all round-trip; nothing more is used on this side.
+  // Semicolon and tab files, as Excel writes them on some machines: judged from the
+  // header row, comma on a tie (the same rule as src/utils/csv.js).
+  function detectCsvDelimiter(input) {
+    var counts = { ',': 0, ';': 0, '\t': 0 };
+    var inQuotes = false;
+    for (var i = 0; i < input.length; i += 1) {
+      var char = input[i];
+      if (char === '"') { inQuotes = !inQuotes; continue; }
+      if (!inQuotes && char === '\n') break;
+      if (!inQuotes && counts[char] !== undefined) counts[char] += 1;
+    }
+    var best = counts[';'] > counts[','] ? ';' : ',';
+    return counts['\t'] > counts[best] ? '\t' : best;
+  }
+
   function parseCsvRows(text) {
     var input = String(text || '').replace(/^﻿/, '');
     var rows = [], row = [], field = '', inQuotes = false, i = 0;
+    var delimiter = detectCsvDelimiter(input);
 
     while (i < input.length) {
       var char = input[i];
@@ -487,13 +505,35 @@
         field += char; i += 1; continue;
       }
       if (char === '"') { inQuotes = true; i += 1; continue; }
-      if (char === ',') { row.push(field); field = ''; i += 1; continue; }
+      if (char === delimiter) { row.push(field); field = ''; i += 1; continue; }
       if (char === '\r') { i += 1; continue; }
       if (char === '\n') { row.push(field); rows.push(row); row = []; field = ''; i += 1; continue; }
       field += char; i += 1;
     }
     if (field.length || row.length) { row.push(field); rows.push(row); }
-    return rows.filter(function (r) { return r.some(function (cell) { return String(cell).trim().length; }); });
+    return dropTitleRows(rows.filter(function (r) { return filledCells(r) > 0; }));
+  }
+
+  function filledCells(r) {
+    return r.filter(function (cell) { return String(cell).trim().length; }).length;
+  }
+
+  // "PALM ESTATE BUYERS LIST 2026" above the headings, as office files often have: one filled
+  // cell, sitting over a row with several. Taken as the header, every column was unrecognised.
+  // `titleRows` says how many were set aside, because row numbers then count from the headings.
+  function dropTitleRows(rows) {
+    var head = -1;
+    for (var i = 0; i < Math.min(rows.length, 10); i += 1) {
+      if (filledCells(rows[i]) >= 2) { head = i; break; }
+    }
+    if (head < 1) return rows;
+    var allTitles = rows.slice(0, head).every(function (r) {
+      return r.length >= 2 || filledCells(rows[head]) >= 3;
+    });
+    if (!allTitles) return rows;
+    var rest = rows.slice(head);
+    rest.titleRows = head;
+    return rest;
   }
 
   function quoteCsvField(value) {
@@ -547,7 +587,15 @@
     var fields = IMPORT_FIELDS[kind] || {};
     var fieldNames = Object.keys(fields);
     var required = REQUIRED_IMPORT_FIELDS[kind] || [];
-    var auto = headers.map(function (h) { return matchImportColumn(h, kind); });
+    // One column per field: "Phone" and "WhatsApp" both read as the phone, and two columns sent
+    // under one name would let the second, often empty, replace the first.
+    var taken = {};
+    var auto = headers.map(function (h) {
+      var field = matchImportColumn(h, kind);
+      if (!field || taken[field]) return null;
+      taken[field] = true;
+      return field;
+    });
 
     container.innerHTML =
       '<div class="table-wrap"><table class="data"><thead><tr>' +
@@ -589,7 +637,10 @@
         (missing.length
           ? ', ' + missing.length + ' required field' + (missing.length === 1 ? '' : 's') +
             ' missing (' + missing.map(function (f) { return IMPORT_FIELD_LABELS[f] || f; }).join(', ') + ').'
-          : '.');
+          : '.') +
+        (rows.titleRows
+          ? ' ' + R.plural(rows.titleRows, 'title row') + ' above the column headings ignored; row numbers count from the headings (headings = row 1).'
+          : '');
       summary.classList.toggle('warn', missing.length > 0);
 
       if (onChange) onChange(mapping, missing);
@@ -984,7 +1035,7 @@
                     : '')
                 : '') +
               '<div class="brief-actions">' +
-                '<button class="btn brass" id="btn-brief">Regenerate brief</button>' +
+                R.ctl('brief.generate', '<button class="btn brass" id="btn-brief">Regenerate brief</button>') +
                 // Every click is a paid model call. Saying so is cheaper than
                 // discovering someone clicked it forty times because the wording
                 // looked off.
@@ -1283,15 +1334,15 @@
         // cash at the office, or withdrawn on a second call. Without this the
         // only path off the at-risk list was the automatic one.
         (c.promise
-          ? '<button class="action-link" data-resolve-promise="' + esc(c.promise.id) + '" data-resolve-status="kept">Mark kept</button>' +
-            '<button class="action-link" data-resolve-promise="' + esc(c.promise.id) + '" data-resolve-status="cancelled">Cancel promise</button>'
-          : '<button class="action-link" data-promise="' + esc(c.oldest_schedule_id) + '" data-name="' + esc(c.customer.full_name) + '">Log a promise</button>') +
+          ? R.ctl('promise.write', '<button class="action-link" data-resolve-promise="' + esc(c.promise.id) + '" data-resolve-status="kept">Mark kept</button>' +
+            '<button class="action-link" data-resolve-promise="' + esc(c.promise.id) + '" data-resolve-status="cancelled">Cancel promise</button>')
+          : R.ctl('promise.write', '<button class="action-link" data-promise="' + esc(c.oldest_schedule_id) + '" data-name="' + esc(c.customer.full_name) + '">Log a promise</button>')) +
         // SECTION 8 — surfaces once escalationService has already moved this
         // reservation to its worst stage; opening the case itself is still a
         // deliberate, owner-only click (legal.manage), never automatic.
-        (c.escalation && c.escalation.stage === 'legal' && R.can('legal.manage')
-          ? '<button class="action-link" data-open-legal-case="' + esc(c.reservation_id) + '" data-customer-id="' + esc(c.customer.id) +
-            '" data-name="' + esc(c.customer.full_name) + '">Open legal case</button>'
+        (c.escalation && c.escalation.stage === 'legal'
+          ? R.ctl('reservation.legalCase', '<button class="action-link" data-open-legal-case="' + esc(c.reservation_id) + '" data-customer-id="' + esc(c.customer.id) +
+            '" data-name="' + esc(c.customer.full_name) + '">Open legal case</button>')
           : '') +
       '</div>' +
     '</div>';
@@ -1694,16 +1745,13 @@
 
       // SECTION 2 — milestone management is owner + sales_director only,
       // matching construction.manage in permissions.js.
-      var canManageConstruction = R.can('construction.manage');
       // SECTION 12 — owner only, same tier as the investor report.
-      var canManageContractors = R.can('contractors.manage');
       // SECTION 13 — owner/sales_director, same tier as every other
       // moderation-adjacent action in this product.
-      var canModerateCommunity = R.can('community.moderate');
 
       view.innerHTML =
         head('Projects', 'Each development you are selling.',
-          canWrite ? '<button class="btn primary" id="btn-new-project">New project</button>' : '') +
+          R.ctl('inventory.write', '<button class="btn primary" id="btn-new-project">New project</button>')) +
         // Moved here from the dashboard (it belongs with the units it
         // describes, not the morning briefing) — documentationDashboard
         // (routes/dashboard.js) returns a completely different shape with
@@ -1713,11 +1761,11 @@
           ? card('Inventory', inventoryHtml(dashboardData.units)) + '<div class="mb-2"></div>'
           : '') +
         (projects.length
-          ? '<div class="grid cols-3">' + projects.map(function (p) { return projectCard(p, canManageConstruction, canManageContractors, canModerateCommunity); }).join('') + '</div>'
+          ? '<div class="grid cols-3">' + projects.map(projectCard).join('') + '</div>'
           : card(null, R.emptyState(
               'No projects yet',
               'A project is one development — "Lekki Gardens Phase 2". Units, buyers and payments all hang off it.',
-              canWrite ? '<button class="btn primary" id="btn-first-project">Create your first project</button>' : ''
+              R.ctl('inventory.write', '<button class="btn primary" id="btn-first-project">Create your first project</button>')
             ), { flush: true }));
 
       R.qsa('#btn-new-project, #btn-first-project', view).forEach(function (b) {
@@ -1730,6 +1778,10 @@
           projectFilter = node.dataset.projectOpen;
           R.go('#/units?project=' + node.dataset.projectOpen);
         });
+      });
+
+      R.onClick(view, '[data-edit-project]', function (button) {
+        projectModal(projects.filter(function (p) { return p.id === button.dataset.editProject; })[0]);
       });
 
       R.onClick(view, '[data-project-progress]', function (button) {
@@ -1750,7 +1802,7 @@
     },
   };
 
-  function projectCard(p, canManageConstruction, canManageContractors, canModerateCommunity) {
+  function projectCard(p) {
     var total = p.units_total || 0;
     var taken = (p.units_sold || 0) + (p.units_reserved || 0);
     var pct = total ? Math.round((taken / total) * 100) : 0;
@@ -1769,15 +1821,10 @@
             '<span>' + (p.units_available || 0) + ' available</span>' +
           '</div>' +
         '</div>' +
-        (canManageConstruction
-          ? '<button class="btn-quiet mt-2" data-stop data-project-progress="' + esc(p.id) + '" data-project-name="' + esc(p.name) + '">Construction progress</button>'
-          : '') +
-        (canManageContractors
-          ? '<button class="btn-quiet mt-2" data-stop data-project-contractors="' + esc(p.id) + '" data-project-name="' + esc(p.name) + '">Contractors</button>'
-          : '') +
-        (canModerateCommunity
-          ? '<button class="btn-quiet mt-2" data-stop data-project-community="' + esc(p.id) + '" data-project-name="' + esc(p.name) + '">Community</button>'
-          : '') +
+        R.ctl('project.edit', '<button class="btn-quiet mt-2" data-stop data-edit-project="' + esc(p.id) + '">Edit</button>') +
+        R.ctl('project.construction', '<button class="btn-quiet mt-2" data-stop data-project-progress="' + esc(p.id) + '" data-project-name="' + esc(p.name) + '">Construction progress</button>') +
+        R.ctl('project.contractors', '<button class="btn-quiet mt-2" data-stop data-project-contractors="' + esc(p.id) + '" data-project-name="' + esc(p.name) + '">Contractors</button>') +
+        R.ctl('project.community', '<button class="btn-quiet mt-2" data-stop data-project-community="' + esc(p.id) + '" data-project-name="' + esc(p.name) + '">Community</button>') +
         // SECTION 7 (feature expansion) — longitudinal project timeline.
         // Same inventory.read tier as the project card itself, so no
         // permission check gates this button — anyone who can see the
@@ -1787,31 +1834,99 @@
     '</div>';
   }
 
-  function projectModal() {
+  var PROJECT_STATUS_CHOICES = [['active', 'Active'], ['planning', 'Planning'], ['sold_out', 'Sold out'], ['archived', 'Archived']];
+
+  // New project, or the same form filled in to correct an existing one.
+  function projectModal(existing) {
+    var project = existing && existing.id ? existing : null;
+    var value = function (field) {
+      return project && project[field] != null ? ' value="' + esc(project[field]) + '"' : '';
+    };
     R.modal({
-      title: 'New project',
+      title: project ? 'Edit project' : 'New project',
       body:
         '<div class="field"><label for="pr-name">Project name</label>' +
-          '<input class="input" id="pr-name" name="name" required placeholder="Lekki Gardens Phase 2"></div>' +
+          '<input class="input" id="pr-name" name="name" required placeholder="Lekki Gardens Phase 2"' + value('name') + '></div>' +
         '<div class="field-row">' +
           '<div class="field"><label for="pr-loc">Location</label>' +
-            '<input class="input" id="pr-loc" name="location" placeholder="Ajah, Lagos"></div>' +
+            '<input class="input" id="pr-loc" name="location" placeholder="Ajah, Lagos"' + value('location') + '></div>' +
           '<div class="field"><label for="pr-units">Planned units</label>' +
-            '<input class="input" id="pr-units" name="total_units" type="number" min="0" placeholder="40"></div>' +
+            '<input class="input" id="pr-units" name="total_units" type="number" min="0" placeholder="40"' + value('total_units') + '></div>' +
         '</div>' +
         '<div class="field"><label for="pr-status">Status</label>' +
           '<select class="select" id="pr-status" name="status">' +
-            '<option value="active">Active</option><option value="planning">Planning</option>' +
-            '<option value="sold_out">Sold out</option><option value="archived">Archived</option>' +
+            PROJECT_STATUS_CHOICES.map(function (s) {
+              return '<option value="' + s[0] + '"' + (project && project.status === s[0] ? ' selected' : '') + '>' + s[1] + '</option>';
+            }).join('') +
           '</select></div>',
-      submitLabel: 'Create project',
+      submitLabel: project ? 'Save changes' : 'Create project',
       onSubmit: async function (form, close) {
         var v = R.values(form);
         if (!v.name) throw new Error('Give the project a name.');
-        await api.post('/projects', v);
-        close();
-        toast('Project created. Add its units next.', 'ok');
+        if (project) {
+          // Only what was changed is sent, so an untouched field is never rewritten.
+          var changes = {};
+          if (v.name !== (project.name || '')) changes.name = v.name;
+          if ((v.location || '') !== (project.location || '')) changes.location = v.location || null;
+          if (v.total_units !== '' && v.total_units != null && Number(v.total_units) !== Number(project.total_units)) changes.total_units = Number(v.total_units);
+          if (v.status !== project.status) changes.status = v.status;
+          if (Object.keys(changes).length) await api.patch('/projects/' + project.id, changes);
+          close();
+          toast('Project saved.', 'ok');
+        } else {
+          await api.post('/projects', v);
+          close();
+          toast('Project created. Add its units next.', 'ok');
+        }
         R.reload();
+      },
+    });
+  }
+
+  // Correct a buyer's name, contacts or source. A Sales Executive reaches only their own
+  // buyers (the server checks again on save).
+  function editBuyerModal(c) {
+    var sources = ['referral', 'walk-in', 'instagram', 'facebook', 'whatsapp', 'billboard', 'agent', 'website', 'other'];
+    if (c.source && sources.indexOf(c.source) === -1) sources = sources.concat(c.source);
+    R.modal({
+      title: 'Edit buyer',
+      body:
+        '<div class="field"><label for="ce-name">Full name</label>' +
+          '<input class="input" id="ce-name" name="full_name" required value="' + esc(c.full_name || '') + '"></div>' +
+        '<div class="field-row">' +
+          '<div class="field"><label for="ce-phone">Phone</label>' +
+            '<input class="input" id="ce-phone" name="phone" type="tel" value="' + esc(c.phone || '') + '"></div>' +
+          '<div class="field"><label for="ce-email">Email</label>' +
+            '<input class="input" id="ce-email" name="email" type="email" value="' + esc(c.email || '') + '"></div>' +
+        '</div>' +
+        '<div class="field"><label for="ce-source">How did they find you?</label>' +
+          '<select class="select" id="ce-source" name="source">' +
+            '<option value="">Not recorded</option>' +
+            sources.map(function (s) {
+              return '<option value="' + esc(s) + '"' + (c.source === s ? ' selected' : '') + '>' + esc(s.charAt(0).toUpperCase() + s.slice(1)) + '</option>';
+            }).join('') +
+          '</select></div>' +
+        '<p class="field-hint">Reminders, receipts and portal links go to the new phone and email from now on. ' +
+          'Documents already generated keep the old details until you generate them again.</p>',
+      submitLabel: 'Save changes',
+      onSubmit: async function (form, close) {
+        var v = R.values(form);
+        if (!v.full_name) throw new Error('A name is required.');
+        var changes = {};
+        ['full_name', 'phone', 'email', 'source'].forEach(function (field) {
+          if ((v[field] || '') !== (c[field] || '')) changes[field] = v[field] || '';
+        });
+        if (Object.keys(changes).length) await api.patch('/customers/' + c.id, changes);
+        close();
+        toast('Buyer saved.', 'ok');
+        if (changes.phone && !window.ArchtaPhone.parsePhone(changes.phone).valid) {
+          toast('That phone number is not valid, so no messages will be sent to it.', 'err');
+        }
+        // The list behind the drawer is redrawn; on a buyer's own address that also reopens
+        // the drawer, otherwise it is reopened here.
+        var ownRoute = window.location.hash.indexOf('#/customers/') === 0;
+        await R.reload();
+        if (!ownRoute) openCustomer(c.id);
       },
     });
   }
@@ -2242,9 +2357,9 @@
       view.innerHTML =
         head('Units', R.plural(units.length, 'unit') + ' in view',
           canWrite
-            ? (R.can('imports.write') ? '<button class="btn" id="btn-import-units">Import data</button>' : '') +
-              '<button class="btn" id="btn-bulk-units">Add many</button>' +
-              '<button class="btn primary" id="btn-new-unit">Add unit</button>'
+            ? R.ctl('buyer.importData', '<button class="btn" id="btn-import-units">Import data</button>') +
+              R.ctl('inventory.write', '<button class="btn" id="btn-bulk-units">Add many</button>' +
+                '<button class="btn primary" id="btn-new-unit">Add unit</button>')
             : '') +
 
         '<div class="filter-row">' +
@@ -2271,15 +2386,11 @@
                 '<button class="btn-quiet" data-media="' + esc(u.id) + '" data-unit="' + esc(u.unit_number) + '">' +
                   (mediaCount(u) ? 'Media ' + mediaCount(u) : 'Media') +
                 '</button> ' +
-                (canWrite
-                  ? '<button class="btn-quiet" data-edit-unit="' + esc(u.id) + '">Edit details</button> '
-                  : '') +
+                R.ctl('inventory.write', '<button class="btn-quiet" data-edit-unit="' + esc(u.id) + '">Edit details</button> ') +
                 (u.status === 'available'
-                  ? '<button class="btn-quiet" data-reserve="' + esc(u.id) + '">Reserve</button> '
-                  : '') +
-                (u.status === 'available' && R.can('recycle.delete')
-                  ? '<button class="btn-quiet" data-delete-unit="' + esc(u.id) +
-                    '" data-label="Unit ' + esc(u.unit_number) + '">Delete</button>'
+                  ? R.ctl('reservation.create', '<button class="btn-quiet" data-reserve="' + esc(u.id) + '">Reserve</button> ') +
+                    R.ctl('record.delete', '<button class="btn-quiet" data-delete-unit="' + esc(u.id) +
+                      '" data-label="Unit ' + esc(u.unit_number) + '">Delete</button>')
                   : '') +
               '</td>' +
             '</tr>';
@@ -2289,7 +2400,7 @@
                 cards: true,
                 emptyTitle: 'No units added yet.',
                 emptyHint: 'Add them one at a time, in bulk, or import a CSV.',
-                emptyAction: '<button class="btn primary" id="btn-empty-unit">Add unit</button>',
+                emptyAction: R.ctl('inventory.write', '<button class="btn primary" id="btn-empty-unit">Add unit</button>'),
                 emptyIcon: 'building',
               }
             // A read-only role's own screen has no Add/Import buttons — telling
@@ -2428,7 +2539,7 @@
             }).join('')
           : '<p class="muted mb-2">Nothing attached to this unit yet.</p>') +
 
-        '<div class="divider"></div>' +
+        (!R.may('inventory.write') ? '' : '<div class="divider"></div>' +
         '<div class="field-row">' +
           '<div class="field"><label for="m-kind">What is it?</label>' +
             '<select class="select" id="m-kind" name="kind">' +
@@ -2443,8 +2554,9 @@
         '<div class="field"><label for="m-file">Files</label>' +
           '<input class="input" id="m-file" type="file" accept="image/jpeg,image/png,image/webp,application/pdf" multiple required>' +
           '<p class="field-hint">JPEG, PNG, WebP or PDF, up to 6MB each. These are publicly readable so a rep can send one straight to a buyer.</p>' +
-          '<p class="field-hint" id="m-progress"></p></div>',
-      submitLabel: 'Upload',
+          '<p class="field-hint" id="m-progress"></p></div>'),
+      submitLabel: R.may('inventory.write') ? 'Upload' : undefined,
+      cancelLabel: R.may('inventory.write') ? 'Cancel' : 'Close',
       onSubmit: async function (form, close) {
         var input = R.el('m-file');
         var files = Array.prototype.slice.call(input.files || []);
@@ -2740,8 +2852,14 @@
     return 'Invalid price: write it like 500000, 500,000 or ₦500,000.00 (no exponent, minus sign, $ or letters)';
   }
 
+  // utils/csv.js blankIfPlaceholder: "n/a" or "-" in a cell is an empty cell.
+  var PLACEHOLDER_CELL = /^(n\.?\s*\/?\s*a\.?|nil|nill|none|null|not available|not applicable|no e-?mail|no phone|-+|–+|—+|\.+|x{2,})$/i;
+
   function wizardValidate(kind, rec) {
-    var t = function (v) { return String(v == null ? '' : v).trim(); };
+    var t = function (v) {
+      var s = String(v == null ? '' : v).trim();
+      return PLACEHOLDER_CELL.test(s) ? '' : s;
+    };
     if (kind === 'customers') {
       if (!t(rec.full_name)) return { error: 'Missing required field: name' };
       if (!t(rec.phone)) return { error: 'Missing required field: phone' };
@@ -2953,6 +3071,7 @@
         state.fileName = file.name;
         state.headers = rows[0].map(function (h) { return String(h).trim(); });
         state.data = rows.slice(1);
+        state.titleRows = rows.titleRows || 0;
         state.mapping = {};
         state.checked = null;
         render();
@@ -2968,7 +3087,8 @@
           return '<option value="' + i + '"' + (selected === i ? ' selected' : '') + '>' + esc(h || 'Column ' + (i + 1)) + '</option>';
         }).join('');
       };
-      return '<p class="page-sub mb-2">Drag a column from your file onto an Archta field, or pick it from the list.</p>' +
+      return '<p class="page-sub mb-2">Drag a column from your file onto an Archta field, or pick it from the list.' +
+        (state.titleRows ? ' ' + R.plural(state.titleRows, 'title row') + ' above your column headings ignored.' : '') + '</p>' +
         '<div class="wz-map">' +
           '<div><div class="eyebrow mb-1">Your file’s columns</div>' +
             '<ul class="wz-cols">' + state.headers.map(function (h, i) {
@@ -3205,10 +3325,6 @@
       // other page are no longer in memory) — cleared only by leaving this screen
       // entirely, same lifetime as projectFilter/leaderboardSort above.
       var selected = {};
-      var canExportSelected = R.can('reports.export');
-      var canBulkWaive = R.can('payments.waive');
-      var canBulkPortalLink = R.can('customers.bulkPortalLink');
-      var canBulkConsent = R.can('customers.whatsappConsentBulk');
       var canBlacklist = R.can('customers.blacklist');
 
       function selectedIds() { return Object.keys(selected).filter(function (id) { return selected[id]; }); }
@@ -3244,14 +3360,14 @@
 
         view.innerHTML =
           head('Buyers', R.plural(list.total, 'buyer') + (search ? ' matching “' + search + '”' : ''),
-            '<button class="btn" id="btn-export-buyers">Export CSV</button>' +
-            (R.can('imports.write') ? '<button class="btn" id="btn-import-data-buyers">Import data</button>' : '') +
+            R.ctl('buyer.export', '<button class="btn" id="btn-export-buyers">Export CSV</button>') +
+            R.ctl('buyer.importData', '<button class="btn" id="btn-import-data-buyers">Import data</button>') +
             // The full-history import (unit, plan, amount paid to date) —
             // kept alongside MW-1's simple wizard, and named for what it adds.
-            '<button class="btn" id="btn-import-buyers">Import with payment history</button>' +
+            R.ctl('buyer.importHistory', '<button class="btn" id="btn-import-buyers">Import with payment history</button>') +
             // Only for a role that may add one (audit C3-M3: it was offered to Collections and
             // Documentation, and the form then answered that they cannot).
-            (R.can('customers.create') ? '<button class="btn primary" id="btn-new-buyer">Add buyer</button>' : '')) +
+            R.ctl('buyer.add', '<button class="btn primary" id="btn-new-buyer">Add buyer</button>')) +
 
           projectFilterPills(buyerProjects) +
 
@@ -3262,9 +3378,7 @@
           (showStress && !stressVisible && list.total
             ? '<div class="notice info mb-2" id="stress-empty"><b>Payment stress has not been assessed yet.</b> ' +
                 'It is assessed every morning for buyers with an open balance.' +
-                (R.can('paymentStress.assess')
-                  ? ' <button class="btn" id="btn-assess-now" type="button">Assess now</button>'
-                  : '') +
+                R.ctl('stress.assess', ' <button class="btn" id="btn-assess-now" type="button">Assess now</button>') +
               '</div>'
             : '') +
 
@@ -3290,10 +3404,10 @@
                 '<span class="bulk-count">' + R.plural(ids.length, 'buyer') + ' selected</span>' +
                 '<div class="btn-row">' +
                   '<button class="btn-quiet" id="btn-bulk-whatsapp">Send WhatsApp</button>' +
-                  (canExportSelected ? '<button class="btn-quiet" id="btn-bulk-export">Export selected</button>' : '') +
-                  (canBulkPortalLink ? '<button class="btn-quiet" id="btn-bulk-portal">Send portal link</button>' : '') +
-                  (canBulkConsent ? '<button class="btn-quiet" id="btn-bulk-consent">Record WhatsApp consent</button>' : '') +
-                  (canBulkWaive ? '<button class="btn danger" id="btn-bulk-waive">Bulk waive next overdue</button>' : '') +
+                  R.ctl('buyer.export', '<button class="btn-quiet" id="btn-bulk-export">Export selected</button>') +
+                  R.ctl('buyer.bulkPortalLink', '<button class="btn-quiet" id="btn-bulk-portal">Send portal link</button>') +
+                  R.ctl('buyer.bulkConsent', '<button class="btn-quiet" id="btn-bulk-consent">Record WhatsApp consent</button>') +
+                  R.ctl('buyer.bulkWaive', '<button class="btn danger" id="btn-bulk-waive">Bulk waive next overdue</button>') +
                   '<button class="btn-quiet" id="btn-bulk-clear">Clear</button>' +
                 '</div>' +
               '</div>'
@@ -3324,22 +3438,21 @@
                 (showStress ? '<td class="hide-mobile">' + stressBadge(c.payment_stress) + '</td>' : '') +
                 // data-stop keeps the row's own click handler from firing and
                 // opening the drawer behind the confirmation/checkbox.
-                '<td class="right by-actions">' + (R.can('recycle.delete')
-                  ? '<button class="btn-quiet" data-stop data-delete-customer="' + esc(c.id) +
-                    '" data-label="' + esc(c.full_name) + '">Delete</button>'
-                  : '') + '</td>' +
+                '<td class="right by-actions">' + R.ctl('record.delete', '<button class="btn-quiet" data-stop data-delete-customer="' + esc(c.id) +
+                    '" data-label="' + esc(c.full_name) + '">Delete</button>') + '</td>' +
               '</tr>';
             },
             {
               emptyTitle: search ? 'Nobody matched that' : stressFilter ? 'Nobody in this category' : blacklistFilter ? 'No blacklisted buyers' : 'No buyers yet.',
-              emptyHint: search ? 'Try a phone number or part of a surname.' : 'Add them one at a time, or import the list you already have.',
+              emptyHint: search ? 'Try a phone number or part of a surname.'
+                : R.may('buyer.add') ? 'Add them one at a time, or import the list you already have.' : 'Buyers added by your sales team appear here.',
               // Only the genuinely-empty-account case gets the icon and CTA —
               // "no buyers yet" and "no buyers matched this search" are
               // different problems, and "Import buyers" is not the answer
               // to the second one.
               emptyIcon: (!search && !stressFilter && !blacklistFilter) ? 'person' : undefined,
               emptyAction: (!search && !stressFilter && !blacklistFilter)
-                ? '<button class="btn primary" id="btn-empty-import-buyers">Import buyers</button>' : undefined,
+                ? R.ctl('buyer.importHistory', '<button class="btn primary" id="btn-empty-import-buyers">Import buyers</button>') : undefined,
             }
           ), { flush: true }) + '</div>' +
           paginationControls(p);
@@ -3641,6 +3754,8 @@
       submitLabel: 'Preview import',
       onSubmit: async function (form, close) {
         var v = R.values(form);
+        // The results are on screen (see below): the button now only closes them.
+        if (form.dataset.finished === 'true') { close(); R.reload(); return; }
         if (!v.csv) throw new Error('Paste the CSV or choose a file.');
         if (missing.length) throw new Error('Map the required fields first: ' + missing.join(', ') + '.');
 
@@ -3655,7 +3770,8 @@
           // The preview says so now; nothing has been written, and the Import button never appears.
           var planLimit = result.plan_limit;
           var planBlocked = Boolean(planLimit && planLimit.allowed === false);
-          form.dataset.previewed = planBlocked ? 'false' : 'true';
+          var nothing = !result.rows;
+          form.dataset.previewed = planBlocked || nothing ? 'false' : 'true';
           R.el('ic-result').innerHTML =
             (planBlocked ? '<div class="notice" role="alert" id="ic-plan-block"><b>This import will not fit your plan.</b> ' + esc(planLimit.message) + '</div>' : '') +
             '<div class="notice ' + (result.errors.length ? '' : 'ok') + '">' +
@@ -3677,15 +3793,34 @@
                   ' — ' + esc(p.actions.join('; '));
               }).join('<br>') +
             '</div>';
-          R.qs('[type="submit"]', form.closest('.modal')).textContent = planBlocked ? 'Preview import' : 'Import ' + result.rows + ' buyers';
+          R.qs('[type="submit"]', form.closest('.modal')).textContent =
+            planBlocked || nothing ? 'Preview import' : 'Import ' + result.rows + ' rows';
           if (planBlocked) R.qs('[type="submit"]', form.closest('.modal')).classList.add('hidden');
           return;
         }
 
-        close();
-        toast('Imported ' + result.customers_created + ' buyers, ' + result.reservations +
-          ' reservations, ' + result.payments + ' payments.', 'ok');
-        R.reload();
+        var summary = 'Imported ' + result.customers_created + ' buyers, ' + result.reservations +
+          ' reservations, ' + result.payments + ' payments.';
+        var failed = result.errors || [];
+        if (!failed.length) {
+          close();
+          toast(summary, 'ok');
+          R.reload();
+          return;
+        }
+        // Rows that failed are kept on screen with their reasons: closing here would throw
+        // away the only list of what still has to be entered.
+        form.dataset.finished = 'true';
+        R.el('ic-result').innerHTML =
+          '<div class="notice" role="alert"><b>' + esc(summary) + ' ' + esc(R.plural(failed.length, 'problem')) +
+            ' — nothing was created for a row listed here.</b></div>' +
+          '<div class="mt-1 import-errors">' +
+            failed.slice().sort(function (a, b) { return a.row - b.row; })
+              .map(function (e) { return 'Row ' + e.row + ': ' + esc(e.error); }).join('<br>') + '</div>' +
+          '<p class="field-hint">Row numbers count the heading as row 1, as your spreadsheet does. ' +
+            'Correct these rows and import only them again.</p>';
+        R.qs('[type="submit"]', form.closest('.modal')).textContent = 'Done';
+        R.el('ic-result').scrollIntoView({ block: 'nearest' });
       },
     });
 
@@ -3702,6 +3837,7 @@
         submitBtn.textContent = 'Preview import';
       });
       panel.form.dataset.previewed = 'false';
+      panel.form.dataset.finished = 'false';
       R.el('ic-result').innerHTML = '';
     }
 
@@ -3721,6 +3857,11 @@
 
   // The screen a rep opens with the buyer on the phone: everything about them,
   // without leaving the list behind it.
+  // '' when the count could not be read: better no number than a wrong one.
+  function activeLinkText(n) {
+    return n == null ? '' : n === 1 ? '1 active link' : n + ' active links';
+  }
+
   async function openCustomer(id) {
     var panel = R.drawer({ eyebrow: 'Buyer', title: 'Loading…' });
 
@@ -3831,8 +3972,9 @@
         // visible every time this drawer is opened, not just in the moment it
         // happened — otherwise it is forgotten the instant the drawer closes.
         (credit
-          ? '<div class="notice warn" id="d-credit-notice">Unallocated credit of ' + esc(naira(credit.amount)) +
-              ' — tap to allocate</div>'
+          ? (R.may('payment.reallocate')
+              ? '<div class="notice warn" id="d-credit-notice">Unallocated credit of ' + esc(naira(credit.amount)) + ' — tap to allocate</div>'
+              : '<div class="notice warn">Unallocated credit of ' + esc(naira(credit.amount)) + ' — Collections or the Head of Sales can allocate it.</div>')
           : '') +
 
         // FEATURE — hardship request count, owner/sales_director only (the
@@ -3866,6 +4008,7 @@
 
         phoneNotice(c.phone) +
         '<div class="btn-row mt-2">' +
+          R.ctl('buyer.edit', '<button class="btn-quiet" id="d-edit-buyer">Edit details</button>') +
           (c.phone ? '<a class="btn-quiet" href="tel:' + esc(c.phone) + '" data-customer-id="' + esc(c.id) + '" data-customer-name="' + esc(c.full_name) + '">Call</a>' : '') +
           (R.waLink(c.phone) ? '<a class="btn-quiet" target="_blank" rel="noopener" href="' + esc(R.waLink(c.phone)) + '">WhatsApp</a>' : '') +
           // Two independent actions, not one button with a shared side effect.
@@ -3873,33 +4016,27 @@
           // to whether an email existed, so there was no way to hand a rep a
           // WhatsApp link without also silently emailing the buyer. Each button
           // below issues its OWN portal link and reports its OWN outcome.
-          '<button class="btn-quiet" id="d-portal-email"' +
+          R.ctl('buyer.portalLink', '<button class="btn-quiet" id="d-portal-email"' +
             (c.email ? '' : ' disabled title="Add buyer email first"') + '>Email link</button>' +
-          '<button class="btn-quiet" id="d-portal-copy">Copy for WhatsApp</button>' +
-          (canScheduleMessages
-            ? '<button class="btn-quiet" id="d-schedule-message"' + (c.phone ? '' : ' disabled title="Add buyer phone first"') + '>Schedule message</button>'
-            : '') +
+            '<button class="btn-quiet" id="d-portal-copy">Copy link</button>' +
+            '<button class="btn-quiet" id="d-portal-revoke">Revoke links</button>' +
+            '<span class="field-hint" id="d-portal-count">' + esc(activeLinkText(c.active_portal_links)) + '</span>') +
+          R.ctl('buyer.scheduleMessage', '<button class="btn-quiet" id="d-schedule-message"' + (c.phone ? '' : ' disabled title="Add buyer phone first"') + '>Schedule message</button>') +
           // SECTION 7 — owner only (permissions.js's customers.blacklist),
           // same tier as the routes themselves.
-          (R.can('customers.blacklist')
-            ? (c.blacklisted
-                ? '<button class="btn-quiet" id="d-unblacklist">Unblacklist</button>'
-                : '<button class="btn-quiet" id="d-blacklist">Blacklist buyer</button>')
-            : '') +
+          (c.blacklisted
+            ? R.ctl('buyer.blacklist', '<button class="btn-quiet" id="d-unblacklist">Unblacklist</button>')
+            : R.ctl('buyer.blacklist', '<button class="btn-quiet" id="d-blacklist">Blacklist buyer</button>')) +
           // WhatsApp consent used to be an opt-out button here (AUDIT FIX NF2). It is now
           // the "WhatsApp messages" block below: consent is recorded per buyer, with how,
           // when and by whom, and withdrawn is the same state as the old opt-out.
           // A buyer who asks, by phone or in person, for their data to be erased. This only
           // opens a request for the OWNER to decide; nothing is erased by this click.
-          (R.can('erasure.request')
-            ? '<button class="btn-quiet" id="d-erasure-request">Request data erasure</button>'
-            : '') +
+          R.ctl('buyer.erasureRequest', '<button class="btn-quiet" id="d-erasure-request">Request data erasure</button>') +
           // Audit C1-L15 — everything held about this buyer, for a data access request.
           // Owner and sales director; recorded in the activity log.
-          (R.can('customers.exportData')
-            ? '<button class="btn-quiet" id="d-export-json">Export data (JSON)</button>' +
-              '<button class="btn-quiet" id="d-export-csv">Export data (CSV)</button>'
-            : '') +
+          R.ctl('buyer.exportData', '<button class="btn-quiet" id="d-export-json">Export data (JSON)</button>' +
+              '<button class="btn-quiet" id="d-export-csv">Export data (CSV)</button>') +
         '</div>' +
 
         '<div id="d-wa-consent"></div>' +
@@ -3940,28 +4077,24 @@
               // FEATURE — joint sales.
               (asArray(r.re_joint_sales).length ? ' <span class="badge joint-sale">Joint sale</span>' : '') +
             '</div>' +
-            (R.can('reservations.reassign')
-              ? '<div class="page-sub mt-1">Rep: ' + esc(repName || 'Unassigned') +
-                  ' <button class="btn-quiet" data-change-rep="' + esc(r.id) + '" data-rep-name="' + esc(repName || '') + '">Change rep</button></div>'
-              : '') +
-            (R.can('reservations.jointSale')
-              ? '<div class="page-sub mt-1"><button class="btn-quiet" data-joint-sale="' + esc(r.id) +
+            R.ctl('reservation.changeRep', '<div class="page-sub mt-1">Rep: ' + esc(repName || 'Unassigned') +
+                  ' <button class="btn-quiet" data-change-rep="' + esc(r.id) + '" data-rep-name="' + esc(repName || '') + '">Change rep</button></div>') +
+            R.ctl('reservation.jointSale', '<div class="page-sub mt-1"><button class="btn-quiet" data-joint-sale="' + esc(r.id) +
                   '" data-buyer-name="' + esc(c.full_name) + '">' +
-                  (asArray(r.re_joint_sales).length ? 'Edit joint sale' : 'Set up joint sale') + '</button></div>'
-              : '') +
+                  (asArray(r.re_joint_sales).length ? 'Edit joint sale' : 'Set up joint sale') + '</button></div>') +
             // The statement is made of naira figures: the same two permissions
             // the route checks (the server still re-checks them).
-            (R.can('payments.read') && R.can('financial.view') && plan
-              ? '<div class="page-sub mt-1"><button class="btn-quiet" data-statement="' + esc(r.id) + '" data-unit="' + esc((r.re_units && r.re_units.unit_number) || '') + '">Download statement of account</button></div>'
+            (plan
+              ? R.ctl('reservation.statement', '<div class="page-sub mt-1"><button class="btn-quiet" data-statement="' + esc(r.id) + '" data-unit="' + esc((r.re_units && r.re_units.unit_number) || '') + '">Download statement of account</button></div>')
               : '') +
-            (r.escalation_stage === 'legal' && R.can('legal.manage')
-              ? '<div class="notice mt-1">Escalated to legal review. ' +
+            (r.escalation_stage === 'legal'
+              ? R.ctl('reservation.legalCase', '<div class="notice mt-1">Escalated to legal review. ' +
                   '<button class="btn-quiet" data-open-legal-case="' + esc(r.id) + '" data-customer-id="' + esc(c.id) +
-                  '" data-name="' + esc(c.full_name) + '">Open legal case</button></div>'
+                  '" data-name="' + esc(c.full_name) + '">Open legal case</button></div>')
               : '') +
-            (r.status === 'completed' && R.can('handover.manage')
-              ? '<div class="page-sub mt-1"><button class="btn-quiet" data-manage-handover="' + esc(r.id) +
-                  '" data-buyer-name="' + esc(c.full_name) + '">Handover checklist</button></div>'
+            (r.status === 'completed'
+              ? R.ctl('reservation.handover', '<div class="page-sub mt-1"><button class="btn-quiet" data-manage-handover="' + esc(r.id) +
+                  '" data-buyer-name="' + esc(c.full_name) + '">Handover checklist</button></div>')
               : '') +
             (r.property_type === 'outright' && plan
               // FEATURE — outright sales. One amount, one row — the generic
@@ -4008,13 +4141,12 @@
 
         (reservations.length ? '' : '<div class="drawer-section">' +
           R.emptyState('No reservations yet', 'This buyer has not been allocated a unit.',
-            '<button class="btn primary" id="d-reserve">Create a reservation</button>') + '</div>') +
+            R.ctl('reservation.create', '<button class="btn primary" id="d-reserve">Create a reservation</button>')) + '</div>') +
 
         '<div class="drawer-section">' +
           '<div class="flex-row justify-between gap-10">' +
             '<b>Activity</b>' +
-            (R.can('activities.write')
-              ? '<button class="btn-quiet" id="d-log-activity">Log activity</button>' : '') +
+            R.ctl('buyer.logActivity', '<button class="btn-quiet" id="d-log-activity">Log activity</button>') +
           '</div>' +
           (activities.length
             ? '<div class="mt-1">' + activities.map(activityRow).join('') + '</div>'
@@ -4058,8 +4190,8 @@
                     }).join('')
                   : '<p class="page-sub">No messages yet.</p>') +
               '</div>' +
-              '<div class="field mt-2"><textarea class="input" id="d-message-input" rows="2" aria-label="Reply to ' + esc(c.full_name) + '" placeholder="Reply to ' + esc(c.full_name) + '"></textarea></div>' +
-              '<button class="btn-quiet" id="d-send-message">Send</button>' +
+              R.ctl('buyer.sendMessage', '<div class="field mt-2"><textarea class="input" id="d-message-input" rows="2" aria-label="Reply to ' + esc(c.full_name) + '" placeholder="Reply to ' + esc(c.full_name) + '"></textarea></div>' +
+              '<button class="btn-quiet" id="d-send-message">Send</button>') +
             '</div>'
           : '');
       R.applyDynamicStyles(panel.body);
@@ -4072,16 +4204,27 @@
       // R.onClick — same reasoning as the unit-row Reserve buttons: shows a
       // spinner and blocks a double-click while the modal's own
       // units/customers/reps pre-fetch is still in flight.
+      R.onClick(panel.body, '#d-edit-buyer', function () { editBuyerModal(c); });
+
       R.onClick(panel.body, '#d-reserve', async function () {
         panel.close();
         await reservationModal({ customerId: c.id });
       });
+
+      // Keeps the number beside "Revoke links" true without reloading the drawer.
+      function showLinkCount(change) {
+        if (c.active_portal_links == null && change > 0) return;
+        c.active_portal_links = Math.max(0, (c.active_portal_links || 0) + change);
+        var count = R.qs('#d-portal-count', panel.body);
+        if (count) count.textContent = activeLinkText(c.active_portal_links);
+      }
 
       // Each mints its own link (a fresh token, same underlying buyer account)
       // and reports its own result — R.onClick disables only the button it is
       // wired to, so triggering one never disables or affects the other.
       R.onClick(panel.body, '#d-portal-email', async function () {
         var result = await api.post('/customers/' + c.id + '/portal-link', { send_email: true });
+        showLinkCount(1);   // a link was issued whether or not the email left
         if (result.emailed === 'sent') {
           toast('Sent to ' + c.email, 'ok');
         } else {
@@ -4098,9 +4241,29 @@
         button.textContent = 'Copied ✓';
         button.classList.add('is-done');
         setTimeout(function () {
-          button.textContent = 'Copy for WhatsApp';
+          button.textContent = 'Copy link';
           button.classList.remove('is-done');
         }, 1700);
+        showLinkCount(1);
+      });
+
+      // Links are forwarded, so revoking is how a buyer's page is closed again: every link
+      // issued to this buyer stops working, and nobody else's is touched.
+      R.onClick(panel.body, '#d-portal-revoke', async function () {
+        var n = c.active_portal_links;
+        var confirmed = await R.confirm({
+          title: 'Revoke portal links for ' + c.full_name + '?',
+          message: (n > 0 ? R.plural(n, 'link') + ' will stop working.'
+              : n === 0 ? 'No active links are on record. Any older link will still be shut off.'
+              : 'Every link issued to this buyer will stop working.') +
+            ' They will need a new link to see their account.',
+          confirmLabel: 'Revoke links',
+          danger: true,
+        });
+        if (!confirmed) return;
+        await api.post('/customers/' + c.id + '/portal-revoke');
+        showLinkCount(-Infinity);
+        toast('Links revoked.', 'ok');
       });
 
       // SECTION 16 — scheduleMessageModal reopens the drawer on success
@@ -4342,7 +4505,7 @@
       '</div>' +
       '<div class="mt-1">' + esc(a.notes) + '</div>' +
       '<div class="page-sub mt-1">' + esc((a.users && (a.users.full_name || a.users.email)) || 'Someone') +
-        (canDelete ? ' · <button class="btn-quiet" data-delete-activity="' + esc(a.id) + '">Delete</button>' : '') +
+        (canDelete ? R.ctl('buyer.logActivity', ' · <button class="btn-quiet" data-delete-activity="' + esc(a.id) + '">Delete</button>') : '') +
       '</div>' +
     '</div>';
   }
@@ -4387,7 +4550,7 @@
       '<div><div>' + esc(m.message) + '</div>' +
         '<div class="page-sub">' + badge(m.status) + ' · for ' + esc(R.fmtDateTime(m.scheduled_for)) + '</div></div>' +
       (m.status === 'pending'
-        ? '<button class="btn-quiet" data-cancel-scheduled="' + esc(m.id) + '">Cancel</button>'
+        ? R.ctl('buyer.scheduleMessage', '<button class="btn-quiet" data-cancel-scheduled="' + esc(m.id) + '">Cancel</button>')
         : '') +
     '</div>';
   }
@@ -4554,9 +4717,7 @@
       return '<span class="review-flag">' +
         '<button type="button" class="badge ' + (done ? 'review-done' : 'review-needed') + '" data-review-toggle ' +
           'aria-expanded="false" title="' + esc(f.reason || '') + '">' + (done ? 'Reviewed' : 'Needs review') + '</button>' +
-        (!done && R.can('payments.review')
-          ? '<button type="button" class="btn-quiet" data-review-mark="' + esc(f.id) + '">Mark reviewed</button>'
-          : '') +
+        (!done ? R.ctl('payment.review', '<button type="button" class="btn-quiet" data-review-mark="' + esc(f.id) + '">Mark reviewed</button>') : '') +
         '<span class="review-reason hidden">' + esc(f.reason || '') +
           (done ? ' Reviewed ' + esc(fmtDate(f.reviewed_at)) + '.' : '') + '</span>' +
       '</span>';
@@ -4664,10 +4825,10 @@
       '</span>' +
       (saleStatus ? R.outrightBadge(saleStatus) : badge(fullyPaid ? 'paid' : s.status)) +
       (recordable
-        ? '<button class="btn-quiet" data-pay="' + esc(s.id) + '" data-outstanding="' + esc(remaining) + '">Record</button>'
+        ? R.ctl('payment.record', '<button class="btn-quiet" data-pay="' + esc(s.id) + '" data-outstanding="' + esc(remaining) + '">Record</button>')
         : (fullyPaid && R.can('payments.record') ? paidRecordButton() : '')) +
       (waivable
-        ? '<button class="btn-quiet" data-waive="' + esc(s.id) + '" data-installment="' + esc(s.installment_number) + '">Waive</button>'
+        ? R.ctl('payment.waive', '<button class="btn-quiet" data-waive="' + esc(s.id) + '" data-installment="' + esc(s.installment_number) + '">Waive</button>')
         : '') +
     '</div>';
   }
@@ -4719,14 +4880,11 @@
       // none of them, but 'reservations' is still in their nav for their own
       // book, so each has to be hidden individually rather than the whole
       // screen gated at the route.
-      var canExport = R.can('reports.export');
-      var canRestructure = R.can('reservations.restructure');
-      var canRenew = R.can('reservations.renewTenancy');
 
       view.innerHTML =
         head('Reservations', 'Unit, buyer, rep and payment plan.',
-          (canExport ? '<button class="btn" id="btn-export-reservations">Export CSV</button>' : '') +
-          '<button class="btn primary" id="btn-new-res">New reservation</button>') +
+          R.ctl('reservation.export', '<button class="btn" id="btn-export-reservations">Export CSV</button>') +
+          R.ctl('reservation.create', '<button class="btn primary" id="btn-new-res">New reservation</button>')) +
 
         projectFilterPills(reservationProjects) +
 
@@ -4780,21 +4938,17 @@
               '</td>' +
               '<td class="right nowrap">' +
                 (rental
-                  ? (canRenew
-                    ? '<button class="btn-quiet" data-renew="' + esc(r.id) + '" data-buyer-name="' +
-                      esc((r.re_customers && r.re_customers.full_name) || '') + '">Renew tenancy</button> '
-                    : '')
-                  : asArray(r.re_installment_plans).length && canRestructure && !outright
-                    ? '<button class="btn-quiet" data-restructure="' + esc(r.id) + '" data-buyer-name="' +
-                      esc((r.re_customers && r.re_customers.full_name) || '') + '">Restructure</button> '
+                  ? R.ctl('reservation.renew', '<button class="btn-quiet" data-renew="' + esc(r.id) + '" data-buyer-name="' +
+                      esc((r.re_customers && r.re_customers.full_name) || '') + '">Renew tenancy</button> ')
+                  : asArray(r.re_installment_plans).length && !outright
+                    ? R.ctl('reservation.restructure', '<button class="btn-quiet" data-restructure="' + esc(r.id) + '" data-buyer-name="' +
+                      esc((r.re_customers && r.re_customers.full_name) || '') + '">Restructure</button> ')
                     : '') +
                 // FEATURE — joint sales. DIRECTORS-tier, same as Restructure.
-                (R.can('reservations.jointSale')
-                  ? '<button class="btn-quiet" data-joint-sale="' + esc(r.id) + '" data-buyer-name="' +
-                    esc((r.re_customers && r.re_customers.full_name) || '') + '">Joint sale</button> '
-                  : '') +
-                '<button class="btn-quiet" data-res-menu="' + esc(r.id) + '" data-status="' + esc(r.status) +
-                  '" data-rental="' + (rental ? '1' : '') + '" data-buyer-name="' + esc((r.re_customers && r.re_customers.full_name) || '') + '">Change</button>' +
+                R.ctl('reservation.jointSale', '<button class="btn-quiet" data-joint-sale="' + esc(r.id) + '" data-buyer-name="' +
+                    esc((r.re_customers && r.re_customers.full_name) || '') + '">Joint sale</button> ') +
+                R.ctl('reservation.status', '<button class="btn-quiet" data-res-menu="' + esc(r.id) + '" data-status="' + esc(r.status) +
+                  '" data-rental="' + (rental ? '1' : '') + '" data-buyer-name="' + esc((r.re_customers && r.re_customers.full_name) || '') + '">Change</button>') +
               '</td>' +
             '</tr>';
           },
@@ -4803,9 +4957,9 @@
             : {
                 cards: true,
                 emptyTitle: 'No reservations yet.',
-                emptyHint: 'A reservation ties a buyer to a unit and starts their payment schedule.',
+                emptyHint: R.may('reservation.create') ? 'A reservation ties a buyer to a unit and starts their payment schedule.' : 'Reservations your sales team creates appear here.',
                 emptyIcon: 'key',
-                emptyAction: '<button class="btn primary" id="btn-empty-res">New reservation</button>',
+                emptyAction: R.ctl('reservation.create', '<button class="btn primary" id="btn-empty-res">New reservation</button>'),
               }
         ), { flush: true });
 
@@ -5006,7 +5160,7 @@
 
       view.innerHTML =
         head('Campaigns', 'Bulk email, SMS and WhatsApp sends to a chosen slice of your buyer list.',
-          canWrite ? '<button class="btn primary" id="btn-new-campaign">New campaign</button>' : '') +
+          R.ctl('campaign.write', '<button class="btn primary" id="btn-new-campaign">New campaign</button>')) +
         card(null, table(
           [{ label: 'Name' }, { label: 'Type' }, { label: 'Audience', hideMobile: true }, { label: 'Status' },
             { label: 'Sent', num: true, hideMobile: true },
@@ -5027,8 +5181,8 @@
               '<td class="num hide-mobile muted">' + (c.skipped_count || 0) + '</td>' +
               '<td class="num hide-mobile ' + (c.failed_count ? 'clay' : 'muted') + '">' + c.failed_count + '</td>' +
               '<td class="right">' +
-                (c.status !== 'sent' && canSend
-                  ? '<button class="btn-quiet" data-send-campaign="' + esc(c.id) + '" data-name="' + esc(c.name) + '">Send</button>'
+                (c.status !== 'sent'
+                  ? R.ctl('campaign.send', '<button class="btn-quiet" data-send-campaign="' + esc(c.id) + '" data-name="' + esc(c.name) + '">Send</button>')
                   : '') +
               '</td>' +
             '</tr>';
@@ -5036,7 +5190,7 @@
           {
             emptyTitle: 'No campaigns yet',
             emptyHint: 'Reach a slice of your buyer list — overdue, a project, or everyone — in one send.',
-            emptyAction: canWrite ? '<button class="btn primary" id="btn-empty-campaign">New campaign</button>' : null,
+            emptyAction: R.ctl('campaign.write', '<button class="btn primary" id="btn-empty-campaign">New campaign</button>') || null,
           }
         ), { flush: true });
 
@@ -5519,7 +5673,9 @@
       // #20 (audit C2-M3): a first page only. Anyone else is found with the search box,
       // which asks the server, so a workspace past this size loses nobody.
       api('/customers?view=list&per_page=' + BUYER_PICKER_FIRST_PAGE).then(function (r) { return r.rows; }),
-      api('/sales-reps'),
+      // A Sales Executive may not read the rep list (salesReps.read); the server attaches their
+      // own reservations to them, so the form does not ask and does not show the field.
+      R.can('salesReps.read') ? api('/sales-reps') : Promise.resolve([]),
       // The outright pay-by default and the discount reasons. If this cannot be read (offline, or
       // an older server) the form still works: the server applies its own default date, and a
       // price below list is refused there with its own message.
@@ -5591,7 +5747,7 @@
             '</select></div>'
         ) +
 
-        formSection('Assignment',
+        (!R.can('salesReps.read') ? '' : formSection('Assignment',
           '<div class="field"><label for="r-rep">Sales rep</label>' +
             '<select class="select" id="r-rep" name="sales_rep_id">' +
               '<option value="">Unassigned</option>' +
@@ -5602,7 +5758,7 @@
               }).join('') +
             '</select>' +
             '<p class="field-hint">Commission accrues to this rep on every payment against this reservation.</p></div>'
-        ) +
+        )) +
 
         formSection('Payment Plan',
           // Off-plan / outright: a plan is optional (an outright buyer often
@@ -5827,7 +5983,7 @@
       var count = Number(v.number_of_installments);
       var totalNow = moneyOrNull(v.total_amount);
       R.el('r-preview').textContent = (totalNow && count > 0)
-        ? count + ' × approximately ' + naira(totalNow / count) + ', ' + v.frequency +
+        ? count + ' × approximately ' + naira(Math.floor(totalNow / count)) + ', ' + v.frequency +
           ', starting ' + fmtDate(v.start_date)
         : '';
     };
@@ -6227,7 +6383,7 @@
 
           view.innerHTML =
             head('Payments', 'Every naira received, most recent first.',
-              '<button class="btn" id="btn-export-payments">Export CSV</button>') +
+              R.ctl('payment.export', '<button class="btn" id="btn-export-payments">Export CSV</button>')) +
             paymentTabs(tab) +
             projectFilterPills(allProjects) +
             '<div class="pay-history-table">' + card(null, table(
@@ -6254,9 +6410,12 @@
                   '<td class="cell-primary pay-buyer">' + esc(buyerName || '—') + '</td>' +
                   '<td class="muted hide-mobile">' + esc(unit.unit_number || '—') +
                     '<div class="cell-meta">' + esc((unit.re_projects && unit.re_projects.name) || '') + '</div></td>' +
-                  '<td class="muted hide-mobile">' + esc(String(row.method).replace(/_/g, ' ')) + '</td>' +
+                  '<td class="muted hide-mobile">' + (row.reallocated_from_payment_id ? 'Moved credit' : esc(String(row.method).replace(/_/g, ' '))) + '</td>' +
                   '<td class="num moss pay-amount"><span class="pay-amt">' + naira(row.amount) + '</span>' +
                     (row.voided_at ? '<div class="cell-meta">voided — ' + esc(row.void_reason || '') + '</div>' : '') +
+                    // Said under the figure too: the Method column is hidden on a phone,
+                    // and this amount is not money received a second time.
+                    (row.reallocated_from_payment_id ? '<div class="cell-meta">moved credit</div>' : '') +
                     // Absent until migration 104 is applied (no column, so no
                     // flag to show) — the row renders exactly as before.
                     (row.review_reason && !row.voided_at
@@ -6267,11 +6426,10 @@
                     providerStatusHtml(row.provider_status) + '</td>' +
                   '<td class="right nowrap pay-actions">' + (row.voided_at
                     ? '<span class="muted">Voided</span>'
-                    : '<button class="btn-quiet" data-receipt="' + esc(row.id) + '">Receipt</button> ' +
-                      (R.can('payments.void')
-                        ? '<button class="btn-quiet" data-void="' + esc(row.id) + '" data-amount="' + esc(row.amount) +
-                          '" data-name="' + esc(buyerName) + '">Void</button>'
-                        : '')) + '</td>' +
+                    : (row.reallocated_from_payment_id ? ''
+                        : R.ctl('payment.receipt', '<button class="btn-quiet" data-receipt="' + esc(row.id) + '">Receipt</button> ')) +
+                      R.ctl('payment.void', '<button class="btn-quiet" data-void="' + esc(row.id) + '" data-amount="' + esc(row.amount) +
+                          '" data-name="' + esc(buyerName) + '">Void</button>')) + '</td>' +
                 '</tr>';
               },
               {
@@ -6284,7 +6442,7 @@
 
           R.onClick(view, '[data-receipt]', async function (button) {
             var result = await api.post('/payments/' + button.dataset.receipt + '/receipt');
-            await R.openRemoteFile(result.download_url);
+            await R.openRemoteFile(result.download_url, result.file_name);
             toast('Receipt ' + result.receipt_number + ' ready.', 'ok');
           });
 
@@ -6487,7 +6645,7 @@
       '<td class="num">' + naira(b.remaining) +
         (b.credit ? '<div class="page-sub">credit ' + naira(b.credit) + '</div>' : '') +
         (b.unallocated ? '<div class="page-sub">' + naira(b.unallocated) + ' unallocated credit</div>' : '') +
-        '<button class="btn-quiet ml-1" data-open-schedule="' + esc(b.reservationId) + '">View / record</button></td>' +
+        '<button class="btn-quiet ml-1" data-open-schedule="' + esc(b.reservationId) + '">' + (R.may('payment.record') ? 'View / record' : 'View') + '</button></td>' +
     '</tr>';
   }
 
@@ -6545,22 +6703,30 @@
         reviewFlagHtml(s.flagged_payments) + '</span>' +
       badge(s.status) +
       (recordable
-        ? '<button class="btn-quiet" data-record="' + esc(s.id) + '" data-outstanding="' + esc(s.amount_outstanding) +
-          '" data-name="' + esc(customer.full_name || '') + '" data-customer="' + esc(customer.id || '') + '">Record</button>'
+        ? R.ctl('payment.record', '<button class="btn-quiet" data-record="' + esc(s.id) + '" data-outstanding="' + esc(s.amount_outstanding) +
+          '" data-name="' + esc(customer.full_name || '') + '" data-customer="' + esc(customer.id || '') + '">Record</button>')
         : (s.status === 'paid' && R.can('payments.record') ? paidRecordButton() : '')) +
       (recordable && customer.email
-        ? '<button class="btn-quiet" data-link="' + esc(s.id) + '">Link</button>' +
+        ? R.ctl('payment.link', '<button class="btn-quiet" data-link="' + esc(s.id) + '">Link</button>' +
           // Hidden until the button above is clicked — generating and
           // copying a payment link used to fire the instant it was clicked,
-          // with no way to back out of a misclick.
-          '<span class="hidden" data-link-confirm="' + esc(s.id) + '">' +
-            '<span class="page-sub">Send Paystack link to ' + esc(customer.full_name || 'this buyer') +
-              ' for ' + esc(naira(s.amount_outstanding)) + '?</span> ' +
-            '<button class="btn-quiet" data-link-yes="' + esc(s.id) + '" data-email="' + esc(customer.email) + '">Confirm</button> ' +
+          // with no way to back out of a misclick. The amount is filled in from
+          // the server at that click.
+          '<span class="link-confirm hidden" data-link-confirm="' + esc(s.id) + '">' +
+            '<span class="link-confirm-text">Send Paystack link to ' + esc(customer.full_name || 'this buyer') +
+              ' for <b class="mono" data-link-amount></b>?</span>' +
+            '<button class="btn-quiet" data-link-yes="' + esc(s.id) + '" data-email="' + esc(customer.email) + '">Confirm</button>' +
             '<button class="btn-quiet" data-link-no="' + esc(s.id) + '">Cancel</button>' +
-          '</span>'
+          '</span>')
         : '') +
     '</div>';
+  }
+
+  // A figure about to be charged is shown to the kobo, not rounded to the naira.
+  function exactNaira(amount) {
+    var n = Number(amount || 0);
+    if (Math.round(n * 100) % 100 === 0) return naira(n);
+    return '₦' + n.toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
   // Shared by the Payments schedule drawer and openCustomer's own payment
@@ -6576,11 +6742,15 @@
       });
     });
 
-    R.qsa('[data-link]', root).forEach(function (button) {
-      button.addEventListener('click', function () {
-        button.classList.add('hidden');
-        R.qs('[data-link-confirm="' + button.dataset.link + '"]', root).classList.remove('hidden');
-      });
+    // The server says the amount, or that links are not set up, before anything is asked.
+    R.onClick(root, '[data-link]', async function (button) {
+      var id = button.dataset.link;
+      var quote = await api('/payments/' + id + '/link-preview');
+      var prompt = R.qs('[data-link-confirm="' + id + '"]', root);
+      R.qs('[data-link-amount]', prompt).textContent = exactNaira(quote.amount);
+      R.qs('[data-link-yes]', prompt).dataset.amount = quote.amount;
+      button.classList.add('hidden');
+      prompt.classList.remove('hidden');
     });
 
     R.qsa('[data-link-no]', root).forEach(function (button) {
@@ -6593,9 +6763,12 @@
 
     R.onClick(root, '[data-link-yes]', async function (button) {
       var id = button.dataset.linkYes;
-      var result = await api.post('/payments/' + id + '/init', { customer_email: button.dataset.email });
+      var result = await api.post('/payments/' + id + '/init', {
+        customer_email: button.dataset.email,
+        expected_amount: Number(button.dataset.amount),
+      });
       await R.copyText(result.authorization_url);
-      toast('Paystack link for ' + naira(result.amount) + ' copied to your clipboard.', 'ok');
+      toast('Paystack link for ' + exactNaira(result.amount) + ' copied to your clipboard.', 'ok');
       R.qs('[data-link-confirm="' + id + '"]', root).classList.add('hidden');
       R.qs('[data-link="' + id + '"]', root).classList.remove('hidden');
     });
@@ -7444,7 +7617,7 @@
               (r.voided_at ? '<div class="cell-meta rel-void-note">voided — ' + esc(r.void_reason || '') + '</div>' : '') + '</td>' +
             '<td class="right nowrap rel-actions">' + (r.voided_at
               ? '<span class="muted">Voided</span>'
-              : (canManage ? '<button class="btn-quiet" data-void-release="' + esc(r.id) + '">Void</button>' : '')) + '</td>' +
+              : R.ctl('escrow.manage', '<button class="btn-quiet" data-void-release="' + esc(r.id) + '">Void</button>')) + '</td>' +
           '</tr>';
         }).join('') +
         '</tbody></table></div>'
@@ -7479,9 +7652,9 @@
         [(h.customer && h.customer.full_name), (h.unit && 'Unit ' + h.unit.unit_number), (h.project && h.project.name)]
           .filter(Boolean).join(' · '),
         '<a class="btn" href="#/escrow">All holdings</a>' +
-        (canManage ? '<button class="btn" id="btn-escrow-doc">Attach document</button>' : '') +
-        (canManage && h.status !== 'released' ? '<button class="btn primary" id="btn-escrow-release">Record release</button>' : '') +
-        (R.can('recycle.delete') ? '<button class="btn" id="btn-escrow-delete">Delete</button>' : '')) +
+        R.ctl('escrow.manage', '<button class="btn" id="btn-escrow-doc">Attach document</button>') +
+        (h.status !== 'released' ? R.ctl('escrow.manage', '<button class="btn primary" id="btn-escrow-release">Record release</button>') : '') +
+        R.ctl('record.delete', '<button class="btn" id="btn-escrow-delete">Delete</button>')) +
       escrowDisclaimer() +
       (hidden ? '' :
         '<div class="grid cols-3 mb-2">' +
@@ -7544,7 +7717,7 @@
       var t = data.totals;
       view.innerHTML =
         head('Escrow', 'Money held by a lawyer or other custodian, and what they have released.',
-          (canManage && R.hasFeature('escrow') ? '<button class="btn primary" id="btn-new-escrow">Record holding</button>' : '')) +
+          (R.hasFeature('escrow') ? R.ctl('escrow.manage', '<button class="btn primary" id="btn-new-escrow">Record holding</button>') : '')) +
         (!R.planIncludes('escrow') ? '<div class="notice plan-note warn mb-2">' + R.lockLine('escrow', 'Escrow tracking') + ' What you already recorded stays readable; recording new holdings is paused.</div>' : '') +
         escrowDisclaimer() +
         (t
@@ -7646,7 +7819,7 @@
                   '<span class="page-sub">' + (unit.unit_number ? 'Unit ' + esc(unit.unit_number) + ' · ' : '') +
                     'due <span class="nowrap">' + esc(fmtDate(s.due_date)) + '</span></span></span>' +
                 badge(s.status) +
-                '<button class="btn-quiet" data-allocate="' + esc(s.id) + '">Apply here</button>' +
+                R.ctl('payment.reallocate', '<button class="btn-quiet" data-allocate="' + esc(s.id) + '">Apply here</button>') +
               '</div>';
             }).join('') + '</div>'
           : '<p class="muted">This buyer has no other pending or overdue installment to allocate it to right now.</p>'),
@@ -7665,7 +7838,7 @@
             to_schedule_id: button.dataset.allocate,
           });
           panel.close();
-          toast('Credit allocated.', 'ok');
+          toast('Credit allocated. No receipt or message: no new money arrived.', 'ok');
           if (moved && moved.schedule_update_failed) toast(SCHEDULE_LAG_MESSAGE, 'err');
           if (onResolved) onResolved(true);
         } catch (err) {
@@ -7713,12 +7886,12 @@
 
       view.innerHTML =
         head('Documents', 'Allocation letters, legal documents and receipts, stored privately and served through short-lived links.',
-          '<button class="btn primary" id="btn-new-doc">New document</button>' +
+          R.ctl('document.create', '<button class="btn primary" id="btn-new-doc">New document</button>') +
             // SECTION 8 — only shown while filtered to ONE project: "generate
             // all" needs a project to scope to, the same reason the button
             // does not appear on the unfiltered "every document" view.
             (canBulkGenerate && projectFilter
-              ? '<button class="btn" id="btn-generate-all">Generate all</button>'
+              ? R.ctl('document.bulkGenerate', '<button class="btn" id="btn-generate-all">Generate all</button>')
               : '')) +
 
         projectPills +
@@ -7738,15 +7911,15 @@
           {
             cards: true,
             emptyTitle: 'No documents yet.',
-            emptyHint: 'Generate an allocation letter to get started.',
+            emptyHint: R.may('document.generate') ? 'Generate an allocation letter to get started.' : 'Documents for your buyers appear here once the office creates them.',
             emptyIcon: 'document',
-            emptyAction: '<button class="btn primary" id="btn-empty-doc">New document</button>',
+            emptyAction: R.ctl('document.create', '<button class="btn primary" id="btn-empty-doc">New document</button>'),
           }
         ), { flush: true });
 
       R.onClick(view, '[data-generate]', async function (button) {
         var result = await api.post('/documents/' + button.dataset.generate + '/generate');
-        await R.openRemoteFile(result.download_url);
+        await R.openRemoteFile(result.download_url, result.file_name);
         if (result.signing_url) signingLinkModal(result); else toast('Document generated.', 'ok');
         R.reload();
       });
@@ -7757,7 +7930,7 @@
 
       R.onClick(view, '[data-download]', async function (button) {
         var result = await api('/documents/' + button.dataset.download + '/download');
-        await R.openRemoteFile(result.download_url);
+        await R.openRemoteFile(result.download_url, result.file_name);
       });
 
       // SECTION 10 — a collapsed-summary/detail-row pair: table()'s rowFn
@@ -7859,7 +8032,9 @@
             '<div class="field"><label for="doc-res">Reservation</label>' +
               '<select class="select" id="doc-res" name="reservation_id">' + options(list, 'id', 'label') + '</select></div>' +
             '<p class="field-hint" id="doc-type-hint">The letter uses the letterhead from Settings. Set your company name and logo there first if you have not.</p>',
-          submitLabel: 'Create and generate',
+          // Creating a request and generating the file are two permissions: a Sales Executive
+          // may ask for a document but not issue it.
+          submitLabel: R.may('document.generate') ? 'Create and generate' : 'Request document',
           onSubmit: async function (form, close) {
             var v = R.values(form);
             var created = await api.post('/documents', {
@@ -7867,10 +8042,15 @@
               doc_type: v.doc_type,
             });
             close();
+            if (!R.may('document.generate')) {
+              toast('Requested. The office will generate it.', 'ok');
+              R.reload();
+              return;
+            }
             toast('Generating…');
             try {
               var result = await api.post('/documents/' + created.id + '/generate');
-              await R.openRemoteFile(result.download_url);
+              await R.openRemoteFile(result.download_url, result.file_name);
               if (result.signing_url) signingLinkModal(result); else toast('Document ready.', 'ok');
             } catch (err) {
               // Puppeteer is absent on some runtimes. The document row still
@@ -7970,6 +8150,96 @@
     });
   }
 
+  // Under a branch's name on the owner's dashboard: where it is, who runs it, what is waiting.
+  function branchStateLines(b) {
+    var lines = '';
+    if (b.location) lines += '<div class="page-sub">' + esc(b.location) + '</div>';
+    if (b.manager) lines += '<div class="page-sub">Manager: ' + esc(b.manager.name || b.manager.email || '') + '</div>';
+    if (b.state === 'invitation_pending') {
+      lines += '<div class="page-sub"><span class="badge invited">Invitation pending</span> ' + esc(b.invitation.name || b.invitation.email) + '</div>';
+    } else if (b.invitation && b.invitation.expired) {
+      lines += '<div class="page-sub">Invitation to ' + esc(b.invitation.email) + ' expired — invite again.</div>';
+    }
+    return lines;
+  }
+
+  // Archived and removed branches: named with their state, never with figures.
+  function notCountedCard(data) {
+    var rows = (data.archived_branches || []).concat(data.removed_branches || []);
+    if (!rows.length) return '';
+    return card('Not counted above', table(
+      [{ label: 'Branch' }, { label: 'State' }, { label: '' }],
+      rows,
+      function (b) {
+        return '<tr>' +
+          '<td class="cell-primary">' + esc(b.name) + '</td>' +
+          '<td>' + (b.state === 'archived' ? 'Archived' : 'Removed from group') + '</td>' +
+          '<td class="right">' + (b.state === 'archived'
+            ? '<a class="btn-quiet" href="#/settings?tab=bin&of=branches">Restore from the Bin</a>'
+            : '') + '</td>' +
+        '</tr>';
+      }
+    ), { flush: true });
+  }
+
+  // Workspaces the owner holds that the totals leave out — usually their first office, after it
+  // was turned into a team. One removed on purpose is already listed under "Not counted above".
+  function uncountedNote(workspaces, data) {
+    var removed = (data.removed_branches || []).map(function (b) { return b.branch_id; });
+    var rows = workspaces.filter(function (w) { return removed.indexOf(w.team_id) === -1; });
+    if (!rows.length) return '';
+    return '<div class="notice warn mb-2" id="uncounted-note" role="status">' +
+      '<strong>Not counted in this group.</strong> The totals below leave out ' +
+      (rows.length === 1 ? 'this workspace you own:' : 'these workspaces you own:') +
+      rows.map(function (w) {
+        return '<div class="mt-1">' + esc(w.name) + ' ' +
+          R.ctl('branch.add', '<button class="btn-quiet" data-add-workspace="' + esc(w.team_id) + '" data-name="' + esc(w.name) + '">Add to group</button>') +
+        '</div>';
+      }).join('') +
+    '</div>';
+  }
+
+  function createBranchModal(groups) {
+    // One key per time the form is opened: pressing Create twice makes one branch.
+    var key = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+    R.modal({
+      title: 'Create branch',
+      body:
+        (groups.length > 1
+          ? '<div class="field"><label for="cb-group">Group</label><select class="select" id="cb-group" name="group_id">' +
+              groups.map(function (g) { return '<option value="' + esc(g.id) + '">' + esc(g.name) + '</option>'; }).join('') +
+            '</select></div>'
+          : '') +
+        '<div class="field"><label for="cb-name">Branch name</label>' +
+          '<input class="input" id="cb-name" name="name" required maxlength="120" placeholder="Abuja"></div>' +
+        '<div class="field"><label for="cb-location">Location <span class="muted">(optional)</span></label>' +
+          '<input class="input" id="cb-location" name="location" maxlength="120" placeholder="Wuse 2, Abuja"></div>' +
+        '<div class="field"><label for="cb-manager">Branch Manager’s name <span class="muted">(optional)</span></label>' +
+          '<input class="input" id="cb-manager" name="manager_name" maxlength="120" autocomplete="off"></div>' +
+        '<div class="field"><label for="cb-email">Branch Manager’s email <span class="muted">(optional)</span></label>' +
+          '<input class="input" id="cb-email" name="manager_email" type="email" maxlength="254" autocomplete="off" placeholder="name@example.com"></div>' +
+        '<p class="field-hint">A new, empty workspace that you own, already in this group. It starts with your company name, logo and portal colour, ' +
+          'which the branch can change. No buyers, units, payments or keys are copied. With an email, we send an invitation that works once and expires in 7 days.</p>',
+      submitLabel: 'Create branch',
+      onSubmit: async function (form, close) {
+        var values = R.values(form);
+        var result = await api.post('/group/branches/new', {
+          group_id: values.group_id || groups[0].id, name: values.name, location: values.location,
+          manager_name: values.manager_name, manager_email: values.manager_email, key: key,
+        });
+        close();
+        toast(result.created ? 'Branch created.' : 'That branch was already created.', 'ok');
+        await R.refreshWorkspaces();
+        await R.reload();
+        if (result.invite_error) {
+          toast('The branch was created, but the invitation was not sent: ' + result.invite_error + ' Use Invite on the branch.', 'err');
+        } else if (result.invitation) {
+          showInviteLink(result.invitation.email, result.invitation);
+        }
+      },
+    });
+  }
+
   R.screens.group = {
     render: async function (view) {
       var data = await api('/group/dashboard');
@@ -8035,7 +8305,12 @@
       view.innerHTML = head('Group dashboard',
           (isOwner ? 'Consolidated across ' : 'Granted access to ') + branches.length +
           (branches.length === 1 ? ' branch.' : ' branches.'),
-          isOwner ? '<button class="btn-quiet" id="btn-add-branch">Add branch</button>' : '') +
+          isOwner
+            ? R.ctl('branch.create', '<button class="btn primary" id="btn-create-branch">Create branch</button>') +
+              ' <button class="btn-quiet" id="btn-add-branch">Add branch</button>'
+            : '') +
+
+        (isOwner ? uncountedNote(ownedElsewhere, data) : '') +
 
         '<div class="grid cols-4 mb-2">' +
           stat('Total buyers', String(totals.total_buyers)) +
@@ -8054,21 +8329,26 @@
           branches,
           function (b) {
             return '<tr>' +
-              '<td class="cell-primary">' + esc(b.name) + '</td>' +
+              '<td class="cell-primary">' + esc(b.name) + (isOwner ? branchStateLines(b) : '') +
+                '<div class="cell-meta show-mobile">' + R.plural(b.total_buyers, 'buyer') + '</div></td>' +
               '<td class="num hide-mobile">' + b.total_buyers + '</td>' +
-              '<td class="num moss">' + naira(b.collected_total) +
+              '<td class="num moss"><div class="cell-meta show-mobile">Collected</div>' + naira(b.collected_total) +
                 (b.collected_total_in_escrow > 0 ? '<div class="page-sub">of which ' + naira(b.collected_total_in_escrow) + ' in escrow</div>' : '') +
                 (b.in_escrow_unmatched > 0 ? '<div class="page-sub">' + naira(b.in_escrow_unmatched) + ' in escrow, not matched to a recorded payment</div>' : '') + '</td>' +
-              '<td class="num ' + (b.receivables_overdue ? 'clay' : 'muted') + '">' + naira(b.receivables_overdue) + '</td>' +
+              '<td class="num ' + (b.receivables_overdue ? 'clay' : 'muted') + '"><div class="cell-meta show-mobile">Overdue</div>' + naira(b.receivables_overdue) + '</td>' +
               '<td class="num hide-mobile">' + naira(b.gross_development_value) + '</td>' +
               (isOwner ? '<td class="right nowrap people-actions">' +
                 '<button class="btn-quiet" data-branch-invite="' + esc(b.branch_id) + '" data-name="' + esc(b.name) + '">Invite</button> ' +
                 '<button class="btn-quiet" data-branch-managers="' + esc(b.branch_id) + '" data-name="' + esc(b.name) + '">Managers</button> ' +
+                (b.invitation ? R.ctl('branch.revokeInvite', '<button class="btn-quiet" data-revoke-invite="' + esc(b.branch_id) + '" data-member="' + esc(b.invitation.member_id) + '" data-person="' + esc(b.invitation.email) + '">Revoke invite</button>') + ' ' : '') +
+                R.ctl('branch.archive', '<button class="btn-quiet" data-archive-branch="' + esc(b.branch_id) + '" data-name="' + esc(b.name) + '">Archive</button>') + ' ' +
                 '<button class="btn-quiet" data-remove-branch="' + esc(b.branch_id) + '" data-name="' + esc(b.name) + '">Remove</button></td>' : '') +
             '</tr>';
           },
-          { emptyTitle: 'No branches yet', emptyHint: isOwner ? 'Add a workspace you own to start rolling up its numbers here.' : 'Nothing has been granted to you yet.' }
+          { cards: true, emptyTitle: 'No branches yet', emptyHint: isOwner ? 'Create a branch, or add a workspace you already own.' : 'Nothing has been granted to you yet.' }
         ), { flush: true }) +
+
+        (isOwner ? notCountedCard(data) : '') +
 
         (isOwner ? card('Branch access',
           '<p class="field-hint mb-1">Give someone read-only access to one branch’s numbers on this dashboard, without making them a member of that branch’s own team.</p>' +
@@ -8090,6 +8370,56 @@
           ), { flush: true }) : '');
 
       if (!isOwner) return;
+
+      var createBranchButton = R.qs('#btn-create-branch', view);
+      if (createBranchButton) createBranchButton.addEventListener('click', function () { createBranchModal(data.groups); });
+
+      R.onClick(view, '[data-add-workspace]', async function (button) {
+        var teamId = button.dataset.addWorkspace;
+        R.modal({
+          title: 'Add ' + button.dataset.name + ' to the group?',
+          body:
+            (data.groups.length > 1
+              ? '<div class="field"><label for="aw-group">Group</label><select class="select" id="aw-group" name="group_id">' +
+                  data.groups.map(function (g) { return '<option value="' + esc(g.id) + '">' + esc(g.name) + '</option>'; }).join('') +
+                '</select></div>'
+              : '') +
+            '<p class="field-hint">Its totals join this dashboard. Its buyers, payments and documents stay where they are.</p>',
+          submitLabel: 'Add to group',
+          onSubmit: async function (form, close) {
+            await api.post('/group/branches', { group_id: R.values(form).group_id || data.groups[0].id, team_id: teamId });
+            close();
+            toast('Branch added.', 'ok');
+            R.reload();
+          },
+        });
+      });
+
+      R.onClick(view, '[data-archive-branch]', async function (button) {
+        var ok = await R.confirm({
+          title: 'Archive ' + button.dataset.name + '?',
+          message: 'It leaves the group totals and the workspace switcher, its staff can no longer sign in to it, waiting invitations stop working and scheduled messages pause. ' +
+            'Nothing is deleted: restore it from the Bin.',
+          confirmLabel: 'Archive',
+        });
+        if (!ok) return;
+        await api('/group/branches/' + button.dataset.archiveBranch + '/archive', { method: 'POST' });
+        toast('Branch archived.', 'ok');
+        await R.refreshWorkspaces();
+        R.reload();
+      });
+
+      R.onClick(view, '[data-revoke-invite]', async function (button) {
+        var ok = await R.confirm({
+          title: 'Revoke the invitation?',
+          message: 'The link sent to ' + button.dataset.person + ' will stop working. The branch stays, and you can invite again.',
+          confirmLabel: 'Revoke',
+        });
+        if (!ok) return;
+        await api('/group/branches/' + button.dataset.revokeInvite + '/invitations/' + button.dataset.member, { method: 'DELETE' });
+        toast('Invitation revoked.', 'ok');
+        R.reload();
+      });
 
       R.qs('#btn-add-branch', view).addEventListener('click', function () {
         if (!ownedElsewhere.length) {
@@ -8177,7 +8507,8 @@
       R.onClick(view, '[data-remove-branch]', async function (button) {
         var ok = await R.confirm({
           title: 'Remove ' + button.dataset.name + '?',
-          message: 'This branch keeps every buyer, payment and document exactly as they are — it just stops being counted in this group’s totals.',
+          message: 'This branch keeps every buyer, payment and document, and its people keep their access. It stops being counted in this group’s totals, ' +
+            'and a Branch Manager invitation still waiting stops working.',
           confirmLabel: 'Remove',
         });
         if (!ok) return;
@@ -8313,8 +8644,8 @@
                 // "a director approves, only the owner pays") — until now
                 // there was no way to move a row out of 'accrued' short of
                 // the owner paying it outright.
-                '<td class="right">' + (c.status === 'accrued' && R.can('commissions.approve')
-                  ? '<button class="btn-quiet" data-approve="' + esc(c.id) + '">Approve</button>'
+                '<td class="right">' + (c.status === 'accrued'
+                  ? R.ctl('commission.approve', '<button class="btn-quiet" data-approve="' + esc(c.id) + '">Approve</button>')
                   : '') + '</td>' +
               '</tr>';
             },
@@ -8392,8 +8723,8 @@
               '<td class="num gold">' + naira(r.earned) + '</td>' +
               '<td class="num">' + naira(r.outstanding) + '</td>' +
               '<td class="num moss hide-mobile">' + naira(r.paid) + '</td>' +
-              '<td class="right">' + (r.outstanding > 0 && R.can('commissions.markPaid')
-                ? '<button class="btn-quiet" data-payout="' + esc(r.sales_rep_id) + '" data-name="' + esc(r.name) + '">Mark paid</button>'
+              '<td class="right">' + (r.outstanding > 0
+                ? R.ctl('commission.pay', '<button class="btn-quiet" data-payout="' + esc(r.sales_rep_id) + '" data-name="' + esc(r.name) + '">Mark paid</button>')
                 : '') + '</td>' +
             '</tr>';
           },
@@ -8461,8 +8792,8 @@
         (legalCase.demand_letters && legalCase.demand_letters.length
           ? '<p class="field-hint">' +
               legalCase.demand_letters.map(function (d) {
-                return '<button type="button" class="btn-quiet" data-download-doc="' + esc(d.id) + '">Download demand letter (' +
-                  esc(fmtDate(d.generated_at)) + ')</button>';
+                return R.ctl('document.download', '<button type="button" class="btn-quiet" data-download-doc="' + esc(d.id) + '">Download demand letter (' +
+                  esc(fmtDate(d.generated_at)) + ')</button>');
               }).join(' ') +
             '</p>'
           // The letter is prepared after the case is opened (audit C1-L12), so "none
@@ -8509,7 +8840,7 @@
 
     R.onClick(R.el('overlay'), '[data-download-doc]', async function (button) {
       var result = await api('/documents/' + button.dataset.downloadDoc + '/download');
-      await R.openRemoteFile(result.download_url);
+      await R.openRemoteFile(result.download_url, result.file_name);
     });
     R.onClick(R.el('overlay'), '[data-generate-demand-letter]', async function (button) {
       await api.post('/legal-cases/' + caseId + '/demand-letter', {});
@@ -9521,8 +9852,8 @@
       '<td class="muted hide-mobile">' + esc(fmtDate(i.last_stage_at || i.inquired_at)) + '</td>' +
       '<td class="right">' +
         '<button class="btn-quiet" data-inquiry-open="' + esc(i.id) + '">Details</button>' +
-        (canWrite && next ? '<button class="btn-quiet" data-inquiry-advance="' + esc(i.id) + '" data-stage="' + esc(next.key) + '">Move to ' + esc(next.label) + '</button>' : '') +
-        (canWrite && !lost && !(i.position && i.position.converted) ? '<button class="btn-quiet" data-inquiry-lost="' + esc(i.id) + '">Mark lost</button>' : '') +
+        (canWrite && next ? R.ctl('inquiry.write', '<button class="btn-quiet" data-inquiry-advance="' + esc(i.id) + '" data-stage="' + esc(next.key) + '">Move to ' + esc(next.label) + '</button>') : '') +
+        (canWrite && !lost && !(i.position && i.position.converted) ? R.ctl('inquiry.write', '<button class="btn-quiet" data-inquiry-lost="' + esc(i.id) + '">Mark lost</button>') : '') +
       '</td></tr>';
   }
 
@@ -9540,8 +9871,8 @@
 
       view.innerHTML =
         head('Inquiries', 'People who have shown interest, and how far each has got.',
-          (R.can('funnel.configure') ? '<button class="btn" id="btn-funnel-config">Funnel settings</button>' : '') +
-          (canWrite && R.hasFeature('inquiries') ? '<button class="btn primary" id="btn-log-inquiry">Log inquiry</button>' : '')) +
+          R.ctl('funnel.configure', '<button class="btn" id="btn-funnel-config">Funnel settings</button>') +
+          (canWrite && R.hasFeature('inquiries') ? R.ctl('inquiry.write', '<button class="btn primary" id="btn-log-inquiry">Log inquiry</button>') : '')) +
         '<div class="filter-row">' +
           ['open', 'lost', 'all'].map(function (s) {
             return '<a class="pill' + (status === s ? ' is-on' : '') + '" href="#/inquiries?status=' + s +
@@ -9730,7 +10061,7 @@
           (e.voided_at ? ' · ' + esc(labelFromList(inquiryConfig.void_reasons, e.void_reason)) : '') + '</div>' +
       '</div>' +
       (canWrite && latest && e.id === latest.id && e.stage_key !== 'inquiry'
-        ? '<button class="btn-quiet" data-void-event="' + esc(e.id) + '">Void</button>' : '') +
+        ? R.ctl('inquiry.write', '<button class="btn-quiet" data-void-event="' + esc(e.id) + '">Void</button>') : '') +
       '</div>';
     }).join('');
     var reservations = (d.reservations || []).map(function (r) {
@@ -9753,7 +10084,7 @@
         (d.voided_at ? '<p class="notice mb-2">This inquiry was voided (' + esc(labelFromList(inquiryConfig.void_reasons, d.void_reason)) + '). It is kept on record.</p>' : '') +
         formSection('Stage history', events || '<p class="muted">Nothing recorded.</p>') +
         formSection('Reservations from this inquiry', reservations || '<p class="muted">None yet.</p>') +
-        (canWrite ? '<div class="mt-2"><button class="btn-quiet" type="button" id="iq-void-inquiry">Void this inquiry…</button></div>' : ''),
+        (canWrite ? R.ctl('inquiry.write', '<div class="mt-2"><button class="btn-quiet" type="button" id="iq-void-inquiry">Void this inquiry…</button></div>') : ''),
     });
 
     function askVoid(title, message, send) {
@@ -9973,7 +10304,7 @@
       (c.first_payment_date ? ' Earliest dated payment ' + esc(fmtDate(c.first_payment_date)) + '.' : '') +
       (c.undated.count
         ? '<div class="mt-1">' + R.plural(c.undated.count, 'undated imported payment') + ' (' + naira(c.undated.amount) + ') not shown in any month.' +
-            (R.can('payments.backdate') ? ' <button type="button" class="btn-quiet" id="btn-undated">Add the dates</button>' : '') + '</div>'
+            R.ctl('payment.undated', ' <button type="button" class="btn-quiet" id="btn-undated">Add the dates</button>') + '</div>'
         : '') +
       '</div>';
   }
@@ -10120,10 +10451,10 @@
           canExport && !planExports
             ? '<span class="plan-lock-line">' + R.lockLine('exports', 'CSV export') + '</span>'
             : canExport
-            ? '<button class="btn" data-export="customers">Export buyers</button>' +
+            ? R.ctl('report.export', '<button class="btn" data-export="customers">Export buyers</button>' +
               '<button class="btn" data-export="schedule">Export schedule</button>' +
               '<button class="btn" data-export="payments">Export payments</button>' +
-              '<button class="btn primary" id="btn-print">Print / PDF</button>'
+              '<button class="btn primary" id="btn-print">Print / PDF</button>')
             : '') +
 
         // Project scope for the whole screen — a dropdown, not pills, since
@@ -10466,8 +10797,8 @@
                   '<td class="num">' + naira(r.current_monthly_rent) + '</td>' +
                   '<td class="muted">' + esc(fmtDate(r.tenancy_end_date)) +
                     '<div class="cell-meta">' + R.plural(r.days_remaining, 'day') + ' left</div></td>' +
-                  '<td class="right"><button class="btn-quiet" data-renew="' + esc(r.reservation_id) +
-                    '" data-buyer-name="' + esc(r.tenant_name || '') + '">Renew tenancy</button></td>' +
+                  '<td class="right">' + (R.ctl('reservation.renew', '<button class="btn-quiet" data-renew="' + esc(r.reservation_id) +
+                    '" data-buyer-name="' + esc(r.tenant_name || '') + '">Renew tenancy</button>') || '<span class="muted">Head of Sales renews</span>') + '</td>' +
                 '</tr>';
               },
               { emptyTitle: 'Nothing expiring soon', emptyHint: 'Renewals due in the next 90 days will appear here.' }
@@ -10674,6 +11005,68 @@
 
   // The workspace logo picker, shared by the Team tab and the Portal brand tab: one widget, one
   // set of client-side checks (the server re-checks type, content and size), two endpoints.
+  // The one check-and-send for a chosen logo file; false when it was refused (and said why).
+  async function sendLogo(file, path) {
+    // Checked here too, not just via the file input's accept/the server's own validation — an
+    // early, specific message beats waiting on a round trip to be told the same thing.
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      toast('Use a JPEG, PNG or WebP image.', 'err');
+      return false;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      toast('That image is larger than 2MB.', 'err');
+      return false;
+    }
+    var base64 = await new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result).split(',')[1]); };
+      reader.onerror = function () { reject(new Error('That file could not be read.')); };
+      reader.readAsDataURL(file);
+    });
+    try {
+      await api.post(path, { content: base64, content_type: file.type, file_name: file.name });
+    } catch (err) {
+      // A missing bucket (503) and a refused file already say what is wrong; anything else
+      // the server only calls "Something went wrong".
+      if (err.status === 500) throw new Error('The logo could not be uploaded just now. Nothing was changed; please try again.');
+      throw err;
+    }
+    return true;
+  }
+
+  function wireCompanyLogo(view) {
+    var button = R.qs('#btn-company-logo', view);
+    if (button) {
+      var input = R.qs('#company-logo-file', view);
+      button.addEventListener('click', function () { input.click(); });
+      input.addEventListener('change', async function () {
+        var file = input.files && input.files[0];
+        if (!file) return;
+        button.disabled = true;
+        try {
+          if (await sendLogo(file, '/settings/logo')) { toast('Logo updated.', 'ok'); R.reload(); }
+        } catch (err) {
+          toast(err.message, 'err');
+        } finally {
+          button.disabled = false;
+          input.value = '';
+        }
+      });
+    }
+    R.onClick(view, '#btn-company-logo-remove', async function () {
+      var confirmed = await R.confirm({
+        title: 'Remove the logo?',
+        message: 'Receipts, statements and letters made from now on will carry your company name without a logo.',
+        confirmLabel: 'Remove logo',
+        danger: true,
+      });
+      if (!confirmed) return;
+      await api('/settings/logo', { method: 'DELETE' });
+      toast('Logo removed.', 'ok');
+      R.reload();
+    });
+  }
+
   function wireLogoUpload(view, path) {
     var logoUpload = R.qs('#logo-upload', view);
     if (!logoUpload) return;
@@ -10688,32 +11081,9 @@
       var file = logoFile.files && logoFile.files[0];
       if (!file) return;
 
-      // Checked here too, not just via the file input's accept/the server's
-      // own validation — an early, specific message beats waiting on a
-      // round trip to be told the same thing.
-      if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-        toast('Use a JPEG, PNG or WebP image.', 'err');
-        logoFile.value = '';
-        return;
-      }
-      if (file.size > 2 * 1024 * 1024) {
-        toast('That image is larger than 2MB.', 'err');
-        logoFile.value = '';
-        return;
-      }
-
       logoUpload.classList.add('is-working');
       try {
-        var base64 = await new Promise(function (resolve, reject) {
-          var reader = new FileReader();
-          reader.onload = function () { resolve(String(reader.result).split(',')[1]); };
-          reader.onerror = function () { reject(new Error('could not be read')); };
-          reader.readAsDataURL(file);
-        });
-
-        await api.post(path, { content: base64, content_type: file.type });
-        toast('Logo updated.', 'ok');
-        R.reload();
+        if (await sendLogo(file, path)) { toast('Logo updated.', 'ok'); R.reload(); }
       } catch (err) {
         toast(err.message, 'err');
       } finally {
@@ -11029,9 +11399,17 @@
           card('Company', '<form id="form-org">' +
             '<div class="field"><label for="s-company">Company name</label>' +
               '<input class="input" id="s-company" name="company_name" value="' + esc(settings.company_name || '') + '" placeholder="Adron Homes"></div>' +
-            '<div class="field"><label for="s-logo">Logo URL</label>' +
-              '<input class="input" id="s-logo" name="logo_url" type="url" value="' + esc(settings.logo_url || '') + '" placeholder="https://…">' +
-              '<p class="field-hint">Must be https. Printed on allocation letters and receipts.</p></div>' +
+            '<div class="field"><label for="s-logo">Logo</label>' +
+              (settings.logo_url ? '<img class="company-logo-preview" src="' + esc(settings.logo_url) + '" alt="Current logo">' : '') +
+              '<div class="company-logo-row">' +
+                '<input class="input" id="s-logo" name="logo_url" type="url" value="' + esc(settings.logo_url || '') + '" placeholder="https://…">' +
+                R.ctl('settings.logo', '<button type="button" class="btn" id="btn-company-logo">Upload logo</button>' +
+                  '<input type="file" id="company-logo-file" accept="image/jpeg,image/png,image/webp" class="hidden">') +
+              '</div>' +
+              '<p class="field-hint">JPEG, PNG or WebP, up to 2MB. Printed on receipts, statements and letters. ' +
+                'The address box accepts only the address of a logo already uploaded here.</p>' +
+              (settings.logo_url ? R.ctl('settings.logo', '<button type="button" class="btn-quiet" id="btn-company-logo-remove">Remove logo</button>') : '') +
+            '</div>' +
             '<div class="field"><label for="s-address">Address</label>' +
               '<input class="input" id="s-address" name="address" value="' + esc(settings.address || '') + '"></div>' +
             '<div class="field-row">' +
@@ -11043,7 +11421,7 @@
             '<div class="field"><label for="s-regno">Registration number <span class="muted">(CAC RC/BN, optional)</span></label>' +
               '<input class="input" id="s-regno" name="registration_number" value="' + esc(settings.registration_number || '') + '" placeholder="RC 1234567">' +
               '<p class="field-hint">Printed on allocation letters and receipts alongside your address. Leave blank until you\'re CAC-registered.</p></div>' +
-            '<button class="btn primary mt-1" type="submit">Save company details</button>' +
+            R.ctl('settings.save', '<button class="btn primary mt-1" type="submit" data-settings-save>Save company details</button>') +
           '</form>') +
 
           card('Payments — Paystack',
@@ -11051,9 +11429,9 @@
               ? '<p class="field-hint mb-2">Without your own Paystack keys, buyers cannot pay online. Add your Paystack public and secret keys so payments go directly into your account.</p>' +
                 '<form id="form-paystack">' +
                   '<div class="field"><label for="s-pk-public">Public key</label>' +
-                    '<input class="input" id="s-pk-public" name="paystack_public_key" value="' + esc(settings.paystack_public_key || '') + '" placeholder="pk_live_…"></div>' +
+                    '<input class="input" id="s-pk-public" autocomplete="off" name="paystack_public_key" value="' + esc(settings.paystack_public_key || '') + '" placeholder="pk_live_…"></div>' +
                   '<div class="field"><label for="s-pk-secret">Secret key</label>' +
-                    '<input class="input" id="s-pk-secret" name="paystack_secret_key" type="password" autocomplete="off" placeholder="' +
+                    '<input class="input" id="s-pk-secret" name="paystack_secret_key" type="password" autocomplete="new-password" placeholder="' +
                       (settings.paystack_configured ? 'Configured, ending in ' + esc(settings.paystack_secret_key_last4) + ' — leave blank to keep' : 'sk_live_…') + '">' +
                     '<p class="field-hint">Never shown again once saved. Leave blank to keep the current key.</p></div>' +
                   '<div class="field-row">' +
@@ -11082,7 +11460,7 @@
                 '</select></div>' +
               '<div class="field"><label for="s-ref-amount">Reward amount (₦)</label>' +
                 '<input class="input" id="s-ref-amount" name="referral_reward_amount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-money value="' + esc(settings.referral_reward_amount || 0) + '"></div>' +
-              '<button class="btn primary mt-1" type="submit">Save reward</button>' +
+              R.ctl('settings.save', '<button class="btn primary mt-1" type="submit" data-settings-save>Save reward</button>') +
             '</form>') +
         '</div>' +
 
@@ -11111,16 +11489,16 @@
                 '</div>' +
                 '<form id="form-whatsapp">' +
                   '<div class="field"><label for="s-wa-phone">Phone number ID</label>' +
-                    '<input class="input" id="s-wa-phone" name="whatsapp_phone_number_id" inputmode="numeric" value="' + esc(settings.whatsapp_phone_number_id || '') + '">' +
+                    '<input class="input" id="s-wa-phone" autocomplete="off" name="whatsapp_phone_number_id" inputmode="numeric" value="' + esc(settings.whatsapp_phone_number_id || '') + '">' +
                     '<p class="field-hint">Digits only, from WhatsApp → API Setup. One number can be connected to one Archta workspace.</p></div>' +
                   '<div class="field"><label for="s-wa-business">Business account ID</label>' +
-                    '<input class="input" id="s-wa-business" name="whatsapp_business_account_id" value="' + esc(settings.whatsapp_business_account_id || '') + '"></div>' +
+                    '<input class="input" id="s-wa-business" autocomplete="off" name="whatsapp_business_account_id" value="' + esc(settings.whatsapp_business_account_id || '') + '"></div>' +
                   '<div class="field"><label for="s-wa-token">Access token</label>' +
-                    '<input class="input" id="s-wa-token" name="whatsapp_token" type="password" autocomplete="off" placeholder="' +
+                    '<input class="input" id="s-wa-token" name="whatsapp_token" type="password" autocomplete="new-password" placeholder="' +
                       (settings.whatsapp_configured ? 'Configured, ending in ' + esc(settings.whatsapp_token_last4) + ' — leave blank to keep' : 'EAAG…') + '">' +
                     '<p class="field-hint">Never shown again once saved. Leave blank to keep the current token.</p></div>' +
                   '<div class="field"><label for="s-wa-app-secret">App secret</label>' +
-                    '<input class="input" id="s-wa-app-secret" name="whatsapp_app_secret" type="password" autocomplete="off" placeholder="' +
+                    '<input class="input" id="s-wa-app-secret" name="whatsapp_app_secret" type="password" autocomplete="new-password" placeholder="' +
                       (settings.whatsapp_app_secret_configured ? 'Configured, ending in ' + esc(settings.whatsapp_app_secret_last4) + ' — leave blank to keep' : 'From the Meta App dashboard') + '">' +
                     '<p class="field-hint">From App settings → Basic on the Meta App dashboard. Needed to receive replies: a message sent to your number is accepted only when Meta signed it with this secret, so without it buyers\' replies (STOP included) are refused and automatic sending cannot be switched on. Never shown again once saved.</p></div>' +
                   '<button class="btn primary mt-1" type="submit">Save</button>' +
@@ -11175,6 +11553,8 @@
         '</div>' +
       '</div>';
 
+    lockSettingsForms(view, ['#form-org', '#form-referrals']);
+    wireCompanyLogo(view);
     guardedSubmit(R.qs('#form-org', view), async function (form) {
       await api.put('/settings', R.values(form));
       toast('Company details saved.', 'ok');
@@ -11302,6 +11682,18 @@
     '</div>';
   }
 
+  // Workspace settings are read by a Head of Sales and saved by the owner alone: the fields
+  // are shown read-only, with the reason, instead of a Save button the server would refuse.
+  function lockSettingsForms(view, selectors) {
+    if (R.may('settings.save')) return;
+    selectors.forEach(function (selector) {
+      var form = R.qs(selector, view);
+      if (!form) return;
+      R.qsa('input, select, textarea', form).forEach(function (field) { field.disabled = true; });
+      form.insertAdjacentHTML('beforeend', '<p class="field-hint">Only the workspace owner can change these.</p>');
+    });
+  }
+
   async function notificationsTab(view, tabs) {
     var canManageTemplates = R.can('settings.write');
     var results = await Promise.all([
@@ -11340,7 +11732,7 @@
               '</select>' +
               '<p class="field-hint">Pre-fills the "Pay by" date when someone creates an outright sale; it can still be changed for each sale. ' +
                 'Changing this does not move the pay-by date of a sale that already exists.</p></div>' +
-            '<button class="btn primary mt-1" type="submit">Save preferences</button>' +
+            R.ctl('settings.save', '<button class="btn primary mt-1" type="submit" data-settings-save>Save preferences</button>') +
           '</form>') +
 
           // Item 12 — moved under Notifications (was stacked under SMS in
@@ -11359,11 +11751,11 @@
               ? '<p class="field-hint mb-2">Optional. Without this, receipts, portal links and alerts still send — they just arrive from Archta rather than your own domain.</p>' +
                 '<form id="form-email">' +
                   '<div class="field"><label for="s-resend-key">Resend API key</label>' +
-                    '<input class="input" id="s-resend-key" name="resend_api_key" type="password" autocomplete="off" placeholder="' +
+                    '<input class="input" id="s-resend-key" name="resend_api_key" type="password" autocomplete="new-password" placeholder="' +
                       (settings.resend_configured ? 'Configured, ending in ' + esc(settings.resend_api_key_last4) + ' — leave blank to keep' : 're_…') + '">' +
                     '<p class="field-hint">Never shown again once saved. Leave blank to keep the current key.</p></div>' +
                   '<div class="field"><label for="s-resend-from">From email address</label>' +
-                    '<input class="input" id="s-resend-from" name="resend_from_email" type="email" value="' + esc(settings.resend_from_email || '') + '" placeholder="receipts@yourcompany.com">' +
+                    '<input class="input" id="s-resend-from" autocomplete="off" name="resend_from_email" type="email" value="' + esc(settings.resend_from_email || '') + '" placeholder="receipts@yourcompany.com">' +
                     '<p class="field-hint">Must belong to a domain verified in your own Resend account, or Resend will refuse to send.</p></div>' +
                   '<div class="field-row">' +
                     '<button class="btn primary" type="submit">Save</button>' +
@@ -11381,10 +11773,10 @@
               ? '<p class="field-hint mb-2">SMS is sent only through your own Termii account. Without a key and sender ID here, no text goes out: not payment confirmations, not due-date reminders, not SMS campaigns. Email and WhatsApp are not affected.</p>' +
                 '<form id="form-termii">' +
                   '<div class="field"><label for="s-termii-sender">Sender ID</label>' +
-                    '<input class="input" id="s-termii-sender" name="termii_sender_id" value="' + esc(settings.termii_sender_id || '') + '" placeholder="AdronHomes" maxlength="11">' +
+                    '<input class="input" id="s-termii-sender" autocomplete="off" name="termii_sender_id" value="' + esc(settings.termii_sender_id || '') + '" placeholder="AdronHomes" maxlength="11">' +
                     '<p class="field-hint">Must already be registered with Termii — an unregistered sender ID is rejected at send time, not here.</p></div>' +
                   '<div class="field"><label for="s-termii-key">Termii API key</label>' +
-                    '<input class="input" id="s-termii-key" name="termii_api_key" type="password" autocomplete="off" placeholder="' +
+                    '<input class="input" id="s-termii-key" name="termii_api_key" type="password" autocomplete="new-password" placeholder="' +
                       (settings.termii_configured ? 'Configured, ending in ' + esc(settings.termii_api_key_last4) + ' — leave blank to keep' : 'TLxxxxxxxxxxxxxxxxxxxxxxxxxxxx') + '">' +
                     '<p class="field-hint">Never shown again once saved. Leave blank to keep the current key.</p></div>' +
                   '<div class="field"><label for="s-termii-test-to">Test number</label>' +
@@ -11403,6 +11795,7 @@
         '</div>' +
       '</div>';
 
+    lockSettingsForms(view, ['#form-notify']);
     guardedSubmit(R.qs('#form-notify', view), async function (form) {
       await api.put('/settings', R.values(form));
       toast('Preferences saved.', 'ok');
@@ -11727,13 +12120,13 @@
             // own lines once the row is too narrow for that, on mobile.
             '<td class="right nowrap people-actions">' + (
               canManage
-                ? '<button class="btn-quiet" data-change-role="' + esc(m.id) + '" data-current="' + esc(m.role) +
-                  '" data-name="' + esc(m.full_name || m.email || 'this person') + '">Change role</button> '
+                ? R.ctl('team.manage', '<button class="btn-quiet" data-change-role="' + esc(m.id) + '" data-current="' + esc(m.role) +
+                  '" data-name="' + esc(m.full_name || m.email || 'this person') + '">Change role</button> ')
                 : ''
             ) + (
-              m.role !== 'owner' && m.status === 'active' && m.id && R.can('settings.transferOwner')
-                ? '<button class="btn-quiet" data-make-owner="' + esc(m.id) + '" data-name="' +
-                  esc(m.full_name || m.email || 'this person') + '">Make owner</button> '
+              m.role !== 'owner' && m.status === 'active' && m.id
+                ? R.ctl('team.makeOwner', '<button class="btn-quiet" data-make-owner="' + esc(m.id) + '" data-name="' +
+                  esc(m.full_name || m.email || 'this person') + '">Make owner</button> ')
                 : ''
             ) + (m.branch_permissions && team.can_configure_branch_managers && m.status !== 'removed'
               ? '<button class="btn-quiet" data-branch-perms="' + esc(m.id) + '">Permissions</button> '
@@ -11741,15 +12134,15 @@
             ) + (
               // Audit C2-L7: a waiting invitation can be sent again (a new link; the old one
               // stops working) or cancelled, without removing anybody.
-              m.status === 'invited' && m.id && R.can('team.invite') && invitableRole(m.invited_role || m.role)
-                ? '<button class="btn-quiet" data-reinvite="' + esc(m.id) + '">Send again</button> '
+              m.status === 'invited' && m.id && invitableRole(m.invited_role || m.role)
+                ? R.ctl('team.invite', '<button class="btn-quiet" data-reinvite="' + esc(m.id) + '">Send again</button> ')
                 : ''
-            ) + (m.role !== 'owner' && m.status === 'invited' && m.id && R.can('team.manageMembers') && m.manageable !== false
-              ? '<button class="btn-quiet" data-cancel-invite="' + esc(m.id) + '" data-name="' +
-                esc(m.email || 'this person') + '">Cancel invite</button>'
-              : m.role !== 'owner' && m.status !== 'removed' && m.id && R.can('team.manageMembers') && m.manageable !== false
-              ? '<button class="btn-quiet" data-remove="' + esc(m.id) + '" data-name="' +
-                esc(m.full_name || m.email || 'this person') + '">Remove</button>'
+            ) + (m.role !== 'owner' && m.status === 'invited' && m.id && m.manageable !== false
+              ? R.ctl('team.manage', '<button class="btn-quiet" data-cancel-invite="' + esc(m.id) + '" data-name="' +
+                esc(m.email || 'this person') + '">Cancel invite</button>')
+              : m.role !== 'owner' && m.status !== 'removed' && m.id && m.manageable !== false
+              ? R.ctl('team.manage', '<button class="btn-quiet" data-remove="' + esc(m.id) + '" data-name="' +
+                esc(m.full_name || m.email || 'this person') + '">Remove</button>')
               : '') + '</td>' +
           '</tr>';
         },
@@ -11757,7 +12150,7 @@
       ), {
         flush: true,
         actions: team.is_team
-          ? (R.can('team.invite') ? '<button class="btn-quiet" id="btn-invite">Invite someone</button>' : '')
+          ? R.ctl('team.invite', '<button class="btn-quiet" id="btn-invite">Invite someone</button>')
           : '<button class="btn-quiet" id="btn-make-team">Turn this into a team</button>',
       }) +
 
@@ -11772,9 +12165,7 @@
             '<td>' + badge(rep.active ? 'active' : 'none') + '</td>' +
             '<td class="right nowrap">' +
               '<button class="btn-quiet" data-profile="' + esc(rep.id) + '">Profile</button> ' +
-              (R.can('salesReps.write')
-                ? '<button class="btn-quiet" data-rate="' + esc(rep.id) + '" data-current="' + esc(rep.commission_rate || 0) + '">Set rate</button>'
-                : '') +
+              R.ctl('rep.write', '<button class="btn-quiet" data-rate="' + esc(rep.id) + '" data-current="' + esc(rep.commission_rate || 0) + '">Set rate</button>') +
             '</td>' +
           '</tr>';
         },
@@ -11782,7 +12173,7 @@
           emptyTitle: 'No sales reps yet',
           emptyHint: 'A rep is a person in your workspace tagged for this product. Reservations are assigned to them and commission accrues on every payment.',
         }
-      ), { flush: true, actions: R.can('salesReps.write') ? '<button class="btn-quiet" id="btn-add-rep">Add a rep</button>' : '' });
+      ), { flush: true, actions: R.ctl('rep.write', '<button class="btn-quiet" id="btn-add-rep">Add a rep</button>') });
 
     wireLogoUpload(view, '/settings/logo');
     if (R.can('security.require2fa')) await securityCard(view);
@@ -12161,6 +12552,8 @@
   async function binTab(view, tabs, of) {
     var kinds = [['customers', 'Buyers'], ['reservations', 'Reservations'], ['units', 'Units'],
       ['projects', 'Projects'], ['documents', 'Documents'], ['tasks', 'Tasks']];
+    // Archived branches are the group owner's (migrations/137).
+    if (R.can('group.manage')) kinds.push(['branches', 'Branches']);
 
     var rows = await api('/recycle/' + of + '?limit=200');
 
@@ -12187,7 +12580,7 @@
           return '<tr>' +
             '<td class="cell-primary">' + esc(labelOf(row)) + '</td>' +
             '<td class="muted">' + esc(R.fmtRelative(row.deleted_at) || fmtDate(row.deleted_at)) + '</td>' +
-            '<td class="right"><button class="btn-quiet" data-restore="' + esc(row.id) + '">Restore</button></td>' +
+            '<td class="right">' + R.ctl('bin.restore', '<button class="btn-quiet" data-restore="' + esc(row.id) + '">Restore</button>') + '</td>' +
           '</tr>';
         },
         {
@@ -12199,7 +12592,8 @@
     R.onClick(view, '[data-restore]', async function (button) {
       var result = await api.post('/recycle/' + of + '/' + button.dataset.restore + '/restore');
       var total = Object.values(result.restored || {}).reduce(function (s, n) { return s + n; }, 0);
-      toast('Restored ' + total + ' record(s).', 'ok');
+      toast(of === 'branches' ? 'Branch restored.' : 'Restored ' + total + ' record(s).', 'ok');
+      if (of === 'branches') await R.refreshWorkspaces();
       // A reservation whose unit has since gone to another buyer stays in the
       // bin; the server says which, in a sentence meant to be shown as-is.
       (result.warnings || []).forEach(function (w) { toast(w, 'err'); });
@@ -12315,7 +12709,9 @@
               'onto the rep chosen above. Commission already accrued stays credited to ' + esc(rep.name) +
               '; only future payments accrue to the new rep.</p>' +
             (hasTargets
-              ? '<button class="btn danger" type="button" id="btn-reassign-all">Reassign all reservations</button>'
+              ? (R.may('rep.write')
+                  ? R.ctl('rep.write', '<button class="btn danger" type="button" id="btn-reassign-all">Reassign all reservations</button>')
+                  : '<p class="field-hint">Only the owner or Head of Sales can reassign these.</p>')
               : ''))
           : '<p class="muted mt-2">No reservations to reassign.</p>'),
       onSubmit: function () {},
@@ -12381,8 +12777,8 @@
                 (e.reversed_at ? ' · undone ' + esc(R.fmtRelative(e.reversed_at)) : '') + '</div>' +
             '</td>' +
             '<td class="right">' +
-              (canUndo && e.reversible && !e.reversed_at
-                ? '<button class="btn-quiet" data-undo-audit="' + esc(e.id) + '" data-summary="' + esc(e.summary || e.action) + '">Undo</button>'
+              (e.reversible && !e.reversed_at
+                ? R.ctl('audit.undo', '<button class="btn-quiet" data-undo-audit="' + esc(e.id) + '" data-summary="' + esc(e.summary || e.action) + '">Undo</button>')
                 : '') +
             '</td>' +
           '</tr>';
@@ -12392,7 +12788,7 @@
     }
 
     view.innerHTML = head('Activity log', 'Who did what, when. Append-only — nothing in this product can edit or delete it.',
-      canExportAudit ? '<button class="btn" id="btn-export-audit">Export audit log</button>' : '') + tabs +
+      R.ctl('audit.export', '<button class="btn" id="btn-export-audit">Export audit log</button>')) + tabs +
 
       (canExportAudit
         ? '<p class="page-sub clay mb-2">This file may contain sensitive information. Do not share it unless required for legal purposes.</p>'
@@ -13023,7 +13419,7 @@
           (i.decision ? '<p class="page-sub">' + esc(STATUS[i.status]) + ' by ' + esc(i.decision.decided_by) + ' on ' + esc(fmtDate(i.decision.decided_at)) + ': ' + esc(i.decision.reason) + '</p>' : '') +
           '<div class="vel-actions">' + (open ? ['accepted', 'dismissed', 'deferred'] : ['deferred']).map(function (x) {
             var label = open ? { accepted: 'Accept', dismissed: 'Dismiss', deferred: 'Defer' }[x] : 'Reopen for later';
-            return '<button type="button" class="btn-quiet" data-decide="' + esc(i.id) + '" data-decision="' + x + '">' + label + '</button>';
+            return R.ctl('velocity.decide', '<button type="button" class="btn-quiet" data-decide="' + esc(i.id) + '" data-decision="' + x + '">' + label + '</button>');
           }).join('') + '</div></div>';
       }).join('');
     }
@@ -13117,7 +13513,7 @@
       var canAssess = d.viewer.can_assess;
 
       view.innerHTML =
-        head('Sales Velocity', intro, canAssess ? '<button class="btn primary" type="button" id="btn-velocity-assess">Assess now</button>' : '') +
+        head('Sales Velocity', intro, canAssess ? R.ctl('velocity.decide', '<button class="btn primary" type="button" id="btn-velocity-assess">Assess now</button>') : '') +
         '<div class="filter-row" role="group" aria-label="Period">' +
           VEL_PRESETS.map(function (p) {
             var on = !query.from && p[0] === 90 ? true : d.period.days === p[0];
@@ -13135,8 +13531,8 @@
           '<p>' + esc(d.narrative) + '</p>' +
           '<div id="vel-ai"></div>' +
           (d.viewer.can_configure && !d.viewer.own_records
-            ? '<label class="check vel-ai-toggle"><input type="checkbox" id="vel-ai-on"' + (d.ai.enabled ? ' checked' : '') + '>' +
-              '<span>Also word this summary with AI. Only totals are sent: no names, phones, emails or typed text.</span></label>'
+            ? R.ctl('velocity.narration', '<label class="check vel-ai-toggle"><input type="checkbox" id="vel-ai-on"' + (d.ai.enabled ? ' checked' : '') + '>' +
+              '<span>Also word this summary with AI. Only totals are sent: no names, phones, emails or typed text.</span></label>')
             : '')) +
         velSection('Potential bottleneck', velBottleneck(d)) +
         velSection('Funnel', velFunnel(d), { flush: false }) +

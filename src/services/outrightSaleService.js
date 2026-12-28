@@ -357,7 +357,11 @@ async function sweepPastPayBy(orgId = null, { now = new Date() } = {}) {
 
   const { data, error } = await query;
   if (error) throw error;
-  const rows = data || [];
+  // An archived branch has nobody to act on a task (workspaceState.js).
+  const archived = data?.length
+    ? await require('./workspaceState').archivedOrNone('re-outright-pay-by')
+    : new Set();
+  const rows = (data || []).filter((r) => !archived.has(r.organization_id));
   if (!rows.length) return { evaluated: 0, past_pay_by: 0, tasks_filed: 0 };
 
   // What each has paid so far, live payments only.

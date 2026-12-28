@@ -58,6 +58,81 @@ router.post('/', requirePermission('group.manage'), requireFeature('groupDashboa
 
 // Group-scoped writes below check the GROUP's plan inside groupService (audit C1-L3), after the
 // caller's control of the group and branch is established — not the selected workspace's plan.
+// Create a branch (migrations/137): a new workspace, owned by the caller and already in their
+// group, and — when an email is given — the ordinary team invitation to manage it. The branch
+// is kept if the invitation fails, and the answer says so: it can be sent again.
+router.post('/branches/new', requirePermission('group.manage'), async (req, res, next) => {
+  try {
+    const result = await group.createBranch({
+      userId: req.userId, userEmail: req.user.email, currentOrgId: req.orgId,
+      groupId: req.body?.group_id, input: req.body || {},
+    });
+    const { branch, wanted, created } = result;
+    if (!created) return res.status(200).json({ branch, created: false });
+
+    await auditInBranch(req, branch.id, {
+      action: 'group.branch_created',
+      entityType: 'teams',
+      entityId: branch.id,
+      summary: `Branch "${branch.name}" created from the group dashboard`,
+      metadata: { group_id: branch.group_id, location: branch.location },
+    });
+
+    let invitation = null;
+    let inviteError = null;
+    if (wanted.managerEmail) {
+      try {
+        const sent = await invites.createInvite({
+          orgId: branch.id, inviterRole: 'owner', inviterUserId: req.userId, inviterEmail: req.user.email,
+          email: auth.normalizeEmail(wanted.managerEmail), role: 'branch_manager', teamName: branch.name,
+        });
+        await group.rememberInvitedName(sent.member.id, wanted.managerName);
+        invitation = { member_id: sent.member.id, email: wanted.managerEmail, emailed: sent.emailed, invite_url: sent.invite_url };
+        await auditInBranch(req, branch.id, {
+          action: 'team.invited',
+          entityType: 'team_members',
+          entityId: sent.member.id,
+          summary: `Invited ${wanted.managerEmail} as ${ROLE_LABELS.branch_manager} from the group dashboard`,
+          metadata: { email: wanted.managerEmail, role: 'branch_manager', emailed: sent.emailed, via: 'group' },
+        });
+      } catch (err) {
+        console.warn('[group] the branch was made but its manager invitation was not:', err.message);
+        inviteError = err.statusCode && err.statusCode < 500 ? err.message : 'The invitation could not be sent. Try again from the branch.';
+      }
+    }
+    res.status(201).json({ branch, created: true, invitation, invite_error: inviteError });
+  } catch (e) { next(e); }
+});
+
+router.post('/branches/:teamId/archive', requirePermission('group.manage'), async (req, res, next) => {
+  try {
+    const result = await group.archiveBranch(req.userId, req.params.teamId, req.orgId);
+    await auditInBranch(req, req.params.teamId, {
+      action: 'group.branch_archived',
+      entityType: 'teams',
+      entityId: req.params.teamId,
+      summary: `Branch "${result.name}" archived from the group dashboard`,
+      metadata: { invitations_withdrawn: result.invitations_withdrawn },
+    });
+    res.json(result);
+  } catch (e) { next(e); }
+});
+
+// The group owner withdrawing a manager invitation nobody has opened.
+router.delete('/branches/:teamId/invitations/:memberId', requirePermission('group.manage'), async (req, res, next) => {
+  try {
+    const result = await group.revokeManagerInvitation(req.userId, req.params.teamId, req.params.memberId);
+    await auditInBranch(req, req.params.teamId, {
+      action: 'team.invite_withdrawn',
+      entityType: 'team_members',
+      entityId: result.id,
+      summary: `Withdrew the ${ROLE_LABELS.branch_manager} invitation to ${result.email}`,
+      metadata: { email: result.email, via: 'group' },
+    });
+    res.json(result);
+  } catch (e) { next(e); }
+});
+
 router.post('/branches', requirePermission('group.manage'), async (req, res, next) => {
   try {
     const { group_id: groupId, team_id: teamId } = req.body || {};
@@ -72,6 +147,13 @@ router.post('/branches', requirePermission('group.manage'), async (req, res, nex
 router.delete('/branches/:teamId', requirePermission('group.manage'), async (req, res, next) => {
   try {
     const result = await group.detachBranch(req.userId, req.params.teamId);
+    await auditInBranch(req, req.params.teamId, {
+      action: 'group.branch_removed',
+      entityType: 'teams',
+      entityId: req.params.teamId,
+      summary: 'This workspace was removed from its group. Its records and members are unchanged.',
+      metadata: { invitations_withdrawn: result.invitations_withdrawn },
+    });
     res.json(result);
   } catch (e) { next(e); }
 });

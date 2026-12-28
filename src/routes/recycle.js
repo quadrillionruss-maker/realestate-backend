@@ -68,6 +68,31 @@ function resolve(req, res) {
   return table;
 }
 
+// ── Archived branches (migrations/137) ─────────────────────────────────────
+// A branch is a whole workspace, not a row of this one, so it is not in RESOURCES and the
+// soft-delete cascade never touches it: archiving happens on the group dashboard, and the Bin
+// lists and restores it. The group owner alone, checked again in groupService.
+router.get('/branches', requirePermission('group.manage'), async (req, res, next) => {
+  try {
+    res.json(await require('../services/groupService').listArchivedBranches(req.userId));
+  } catch (e) { next(e); }
+});
+
+router.post('/branches/:id/restore', requirePermission('group.manage'), async (req, res, next) => {
+  try {
+    const restored = await require('../services/groupService').restoreBranch(req.userId, req.params.id);
+    await require('../services/auditService').audit({
+      orgId: restored.id, userId: req.userId, user: req.user, headers: req.headers, ip: req.ip, socket: req.socket,
+    }, {
+      action: 'group.branch_restored',
+      entityType: 'teams',
+      entityId: restored.id,
+      summary: `Branch "${restored.name}" restored from the Bin`,
+    });
+    res.json({ restored: 1, warnings: [] });
+  } catch (e) { next(e); }
+});
+
 // What would this delete touch? Called before the confirmation is shown, so an
 // operator sees "this removes 1 buyer, 1 reservation, 12 installments and 4
 // payments" rather than a generic warning.

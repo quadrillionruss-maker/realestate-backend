@@ -344,7 +344,9 @@ async function runDailyJob() {
     enumerationError = err.message;
   }
 
-  const orgIds = orgRows.map((r) => r.organization_id);
+  // An archived branch gets no morning job: no alerts, reminders, agents or brief.
+  const archived = await require('../services/workspaceState').archivedOrNone('re-daily');
+  const orgIds = orgRows.map((r) => r.organization_id).filter((id) => !archived.has(id));
   let succeeded = 0;
   let alerted = 0;
   let reminded = 0;

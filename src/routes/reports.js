@@ -748,7 +748,9 @@ const EXPORTS = {
       // overpayment (an overshoot onto the target installment) that would
       // otherwise double up against the original payment's own figure.
       ['Overpayment', (r) => (!r.reallocated_from_payment_id && Number(r.overpayment) > 0 ? r.overpayment : '')],
-      ['Method', (r) => String(r.method || '').replace(/_/g, ' ')],
+      // Moved credit repeats money already on the row it came from: said here, so
+      // the column of amounts is not added up as money received.
+      ['Method', (r) => (r.reallocated_from_payment_id ? 'moved credit (not new money)' : String(r.method || '').replace(/_/g, ' '))],
       ['Reference', 'paystack_reference'],
     ],
   },

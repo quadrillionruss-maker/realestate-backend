@@ -15,6 +15,7 @@
 
 const { moneyCell } = require('../utils/amount');
 const phoneRules = require('../utils/phone');
+const { blankIfPlaceholder } = require('../utils/csv');
 
 const MAX_ROWS = 5000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -38,8 +39,8 @@ function normalizePhone(raw) {
 // but must look like an email when present.
 function validateCustomerRow(row) {
   const fullName = text(row?.full_name, 200);
-  const phoneRaw = text(row?.phone, 40);
-  const email = text(row?.email, 254);
+  const phoneRaw = blankIfPlaceholder(text(row?.phone, 40));
+  const email = blankIfPlaceholder(text(row?.email, 254));
   if (!fullName) return { error: 'missing required field: name' };
   if (!phoneRaw) return { error: 'missing required field: phone' };
   const parsed = phoneRules.parsePhone(phoneRaw);

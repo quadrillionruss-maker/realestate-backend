@@ -19,6 +19,7 @@ const { audit, auditSystem } = require('./auditService');
 const { parseNaira } = require('../utils/amount');
 const notify = require('./notificationService');
 const approvals = require('./approvalService');
+const { nairaDecimals } = require('../utils/money');
 
 const TEMPLATE_PATH = path.join(__dirname, '../templates/financing_letter.html');
 const STATUSES = ['pending', 'submitted', 'under_review', 'approved', 'rejected', 'disbursed'];
@@ -27,7 +28,7 @@ const MIN_CREDIT_SCORE = 40;
 
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 // AUDIT FIX (N2) — timeZone pinned to Africa/Lagos, not the server's own
 // (UTC on Render). Without it, a letter generated in the 23:00-23:59 UTC

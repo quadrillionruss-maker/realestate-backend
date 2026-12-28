@@ -16,19 +16,21 @@ const fs = require('fs');
 const path = require('path');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { renderHtmlToPdf } = require('./pdfAdapter');
+const { pdfFileName } = require('../utils/pdfFileName');
 const { escapeHtml } = require('../utils/escapeHtml');
 const { resolveBranding } = require('./brandingService');
 const { getInvestorReport } = require('./investorReportService');
 const notify = require('./notificationService');
 const dealManager = require('./dealManager');
 const { lagosToday, lagosParts } = require('./overdueService');
+const { nairaDecimals } = require('../utils/money');
 
 const AGENT_NAME = 'finance_agent';
 const TEMPLATE_PATH = path.join(__dirname, '../templates/investor_report.html');
 
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 
 function buildInvestorReportHtml(report, branding) {
@@ -115,7 +117,7 @@ async function runForOrg(orgId) {
         intro: `Attached is the investor report for the period ending ${period}.`,
       }),
       text: `Attached is the investor report for the period ending ${period}.`,
-      attachments: [{ filename: `investor-report-${period}.pdf`, content: pdf }],
+      attachments: [{ filename: pdfFileName({ type: 'investor_report', date: period }), content: pdf }],
       template: 'finance_agent_investor_report',
     });
     if (result.status === 'sent') sentCount += 1;

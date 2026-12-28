@@ -1,0 +1,16 @@
+# LF everywhere, on every platform: tests read source files as text and the index is LF.
+* text=auto eol=lf
+
+# Binary: never converted.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.zip binary

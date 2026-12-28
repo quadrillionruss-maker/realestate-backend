@@ -17,7 +17,7 @@ const { contractValue, waivedKobo } = require('./restructureService');
 const { isOpenPastDue, overdueThroughDate } = require('./overdueService');
 const { isInstallmentPlan } = require('./saleKind');
 const { lagosTodayDate, monthStartOfDate } = require('../utils/lagosTime');
-const { toKobo, toNaira } = require('../utils/money');
+const { toKobo, toNaira, nairaDecimals } = require('../utils/money');
 const { parseNaira } = require('../utils/amount');
 const { audit, auditSystem } = require('./auditService');
 const projectTimeline = require('./projectTimelineService');
@@ -28,7 +28,7 @@ const STATUSES = ['active', 'settled', 'judgment_obtained', 'withdrawn', 'closed
 
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 // AUDIT FIX (N2) — timeZone pinned to Africa/Lagos, not the server's own
 // (UTC on Render). Without it, a demand letter generated in the 23:00-23:59

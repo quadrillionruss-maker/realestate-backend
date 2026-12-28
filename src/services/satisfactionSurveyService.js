@@ -9,6 +9,7 @@
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { issuePortalToken, portalUrl } = require('./portalService');
 const notify = require('./notificationService');
+const { auditSystem } = require('./auditService');
 
 async function sendForHandover(orgId, reservationId) {
   const { data: existing } = await supabaseAdmin
@@ -70,6 +71,16 @@ async function sendForHandover(orgId, reservationId) {
       relatedType: 're_satisfaction_surveys',
       relatedId: survey.id,
       initiator: 'automated', customerId: customer.id,
+    });
+  }
+
+  // The buyer now holds a working portal link: record it like every other one, so the
+  // active-link count beside "Revoke links" includes it (portalService.countActiveLinks).
+  if (customer.email || customer.phone) {
+    await auditSystem({
+      orgId, action: 'portal.link_issued', entityType: 're_customers', entityId: customer.id,
+      summary: `Portal link sent with the handover survey to ${customer.full_name}`,
+      metadata: { survey: true },
     });
   }
 

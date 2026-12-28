@@ -8,6 +8,7 @@
 // The bucket is private and the row stores an object PATH, never a bearer
 // link; a signed URL is minted per request and expires within the hour.
 
+const crypto = require('crypto');
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 
@@ -95,12 +96,16 @@ async function uploadPdf(storagePath, pdf) {
   return storagePath;
 }
 
-async function createSignedUrl(storagePath) {
+// `fileName` makes Storage answer with a Content-Disposition under that name.
+async function createSignedUrl(storagePath, { fileName } = {}) {
   const { data, error } = await supabaseAdmin.storage
     .from(BUCKET)
     .createSignedUrl(storagePath, SIGNED_URL_TTL_SECONDS);
   if (error) throw storageError(error, BUCKET);
-  return data.signedUrl;
+  if (!fileName) return data.signedUrl;
+  // Added here, not through the library's download option, which encodes a name
+  // with accents twice and saves it as Ad%C3%A9….
+  return `${data.signedUrl}&download=${encodeURIComponent(fileName)}`;
 }
 
 // ── Unit media ─────────────────────────────────────────────────────────────
@@ -238,25 +243,25 @@ function isOwnPublicAssetUrl(value) {
   return Boolean(objectPath) && objectPath.split('/').every((segment) => segment && segment !== '.' && segment !== '..');
 }
 
-async function uploadTeamLogo(teamId, buffer, contentType) {
+// `fileName` is looked at for its extension only, and only to refuse: the stored name is ours.
+async function uploadTeamLogo(teamId, buffer, contentType, fileName) {
   const extension = LOGO_TYPES[contentType];
-  if (!extension) {
-    throw Object.assign(
-      new Error(`Unsupported image type "${contentType}". Use JPEG, PNG or WebP.`),
-      { statusCode: 400 }
-    );
+  const named = /\.([a-z0-9]+)$/i.exec(String(fileName || ''));
+  if (!extension || (named && !['jpg', 'jpeg', 'png', 'webp'].includes(named[1].toLowerCase()))) {
+    throw Object.assign(new Error('Use a JPEG, PNG or WebP picture for the logo. Other files, including SVG, are not accepted.'), { statusCode: 400 });
   }
-  assertContentMatchesType(buffer, contentType);
+  if (detectSignature(buffer) !== contentType) {
+    throw Object.assign(new Error(`That file is not really a ${extension.toUpperCase()} picture. Choose a JPEG, PNG or WebP image.`), { statusCode: 400 });
+  }
   if (buffer.length > MAX_LOGO_BYTES) {
     throw Object.assign(new Error('That image is larger than 2MB.'), { statusCode: 400 });
   }
 
-  // Timestamped rather than a client-supplied name — a filename off the wire
-  // is untrusted input, and this sidesteps sanitizing it at all.
-  const path = `logos/${teamId}/logo-${Date.now()}.${extension}`;
+  // Our own name: the time (which the clean-up of replaced files orders by) and a random part.
+  const path = `logos/${teamId}/logo-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${extension}`;
   const { error } = await supabaseAdmin.storage
     .from(PUBLIC_ASSETS_BUCKET)
-    .upload(path, buffer, { contentType, upsert: true });
+    .upload(path, buffer, { contentType, upsert: false });
   if (error) throw storageError(error, PUBLIC_ASSETS_BUCKET);
 
   const { data } = supabaseAdmin.storage.from(PUBLIC_ASSETS_BUCKET).getPublicUrl(path);
@@ -384,7 +389,27 @@ function publicAssetPathOf(url) {
   try { return decodeURIComponent(new URL(url).pathname.slice(prefix.length)); } catch { return null; }
 }
 
-const STAMPED_ASSET = /^(logo|avatar)-(\d{10,16})\.(jpg|png|webp)$/;
+// A new branch starts with the group's logo (groupService.createBranch): a copy under its own
+// folder, so replacing or removing it in one workspace never touches the other. Only a file of
+// this project's own public bucket is copied; anything else → null.
+async function copyTeamLogo(sourceUrl, teamId) {
+  const from = publicAssetPathOf(sourceUrl);
+  const extension = from && /\.(jpg|jpeg|png|webp)$/i.exec(from);
+  if (!extension) return null;
+  const path = `logos/${teamId}/logo-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${extension[1].toLowerCase().replace('jpeg', 'jpg')}`;
+  const { error } = await supabaseAdmin.storage.from(PUBLIC_ASSETS_BUCKET).copy(from, path);
+  if (error) throw storageError(error, PUBLIC_ASSETS_BUCKET);
+  const { data } = supabaseAdmin.storage.from(PUBLIC_ASSETS_BUCKET).getPublicUrl(path);
+  return { path, url: data.publicUrl };
+}
+
+const STAMPED_ASSET = /^(logo|avatar)-(\d{10,16})(?:-[0-9a-f]{12})?\.(jpg|png|webp)$/;
+
+// A removed logo: every logo file in this workspace's folder that no row still names.
+async function removeUnusedLogos(orgId, keepUrls = []) {
+  const newest = `logos/${orgId}/logo-${Date.now() + 1000}.png`;   // a marker: nothing is stored under it
+  return removeReplacedPublicAssets(`logos/${orgId}`, newest, keepUrls);
+}
 
 async function removeReplacedPublicAssets(folder, newPath, keepUrls = []) {
   const result = { removed: 0, failed: false };
@@ -478,7 +503,7 @@ module.exports = {
   BUCKET, SIGNED_URL_TTL_SECONDS, ensureBucket, uploadPdf, createSignedUrl, uploadPrivateMedia, removePrivateObjects,
   removeObjectsUnder,
   MEDIA_BUCKET, MEDIA_TYPES, MAX_MEDIA_BYTES, uploadMedia,
-  PUBLIC_ASSETS_BUCKET, LOGO_TYPES, MAX_LOGO_BYTES, uploadTeamLogo, uploadUserAvatar, isOwnPublicAssetUrl,
-  publicAssetPathOf, removeReplacedPublicAssets,
+  PUBLIC_ASSETS_BUCKET, LOGO_TYPES, MAX_LOGO_BYTES, uploadTeamLogo, removeUnusedLogos, uploadUserAvatar, isOwnPublicAssetUrl,
+  publicAssetPathOf, removeReplacedPublicAssets, copyTeamLogo,
   detectSignature,
 };

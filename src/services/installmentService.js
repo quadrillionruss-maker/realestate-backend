@@ -44,9 +44,11 @@ function addMonthsUTC(date, months) {
 }
 
 // Split `totalAmount` into `numberOfInstallments` dues.
-// Works in kobo so 10,000,000 / 3 can't drift into 3333333.3333333335, and
-// gives the rounding remainder to the FINAL installment so the schedule always
-// sums back to the exact plan total.
+// Works in kobo so 10,000,000 / 3 can't drift into 3333333.3333333335. An exact
+// equal split is kept (a rent of ₦450,000 stays ₦450,000). Otherwise every
+// installment but the last is a whole naira figure — a buyer can transfer it
+// exactly — and the FINAL one takes the rest, so the schedule always sums back
+// to the plan total to the kobo (pilot audit B5).
 function buildSchedule({ totalAmount, numberOfInstallments, frequency = 'monthly', startDate }) {
   const totalKobo = Math.round(Number(totalAmount) * 100);
   const count = Number(numberOfInstallments);
@@ -63,7 +65,8 @@ function buildSchedule({ totalAmount, numberOfInstallments, frequency = 'monthly
 
   const start = parseDateUTC(startDate);
   const stepMonths = frequency === 'quarterly' ? 3 : 1;
-  const baseKobo = Math.floor(totalKobo / count);
+  const wholeNaira = Math.floor(totalKobo / count / 100) * 100;
+  const baseKobo = totalKobo % count === 0 || !wholeNaira ? Math.floor(totalKobo / count) : wholeNaira;
   const remainderKobo = totalKobo - baseKobo * count;
 
   const rows = [];

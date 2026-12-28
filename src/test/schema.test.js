@@ -48,7 +48,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql', '113_sales_funnel_foundation.sql', '114_phone_normalisation.sql', '115_whatsapp_automation_consent.sql', '116_sales_funnel_decisions.sql', '117_sales_velocity.sql', '118_outright_sales.sql', '119_portal_brand.sql', '120_plans.sql', '121_branch_access_links.sql', '122_totp_replay_guard.sql', '123_whatsapp_number_unique.sql', '124_ai_usage_caps.sql', '125_reservation_closures.sql', '126_payment_received_on.sql', '127_paystack_refunds_disputes.sql', '128_overpayment_counts_once.sql', '129_erasure_completeness.sql', '130_security_hygiene.sql', '131_plan_limits_atomic.sql', '132_require_two_factor.sql', '133_quiet_hours.sql', '134_signup_approval.sql', '135_platform_alerts.sql', '136_function_execute_privileges.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql', '113_sales_funnel_foundation.sql', '114_phone_normalisation.sql', '115_whatsapp_automation_consent.sql', '116_sales_funnel_decisions.sql', '117_sales_velocity.sql', '118_outright_sales.sql', '119_portal_brand.sql', '120_plans.sql', '121_branch_access_links.sql', '122_totp_replay_guard.sql', '123_whatsapp_number_unique.sql', '124_ai_usage_caps.sql', '125_reservation_closures.sql', '126_payment_received_on.sql', '127_paystack_refunds_disputes.sql', '128_overpayment_counts_once.sql', '129_erasure_completeness.sql', '130_security_hygiene.sql', '131_plan_limits_atomic.sql', '132_require_two_factor.sql', '133_quiet_hours.sql', '134_signup_approval.sql', '135_platform_alerts.sql', '136_function_execute_privileges.sql', '137_group_branches.sql']) {
       const sql = fs.readFileSync(`${M}/${file}`, 'utf8');
       try {
         await db.exec(sql);
@@ -96,7 +96,7 @@ function check(name, cond, detail) {
       '066_notifications_whatsapp_channel.sql', '067_sentiment_index.sql', '068_admin_aggregation_rpcs.sql',
       '069_campaign_delivery_skipped.sql', '070_commissions_reservation_index.sql',
       '071_admin_tables_exist_rpc.sql', '072_whatsapp_message_dedup.sql',
-      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql', '113_sales_funnel_foundation.sql', '114_phone_normalisation.sql', '115_whatsapp_automation_consent.sql', '116_sales_funnel_decisions.sql', '117_sales_velocity.sql', '118_outright_sales.sql', '119_portal_brand.sql', '120_plans.sql', '121_branch_access_links.sql', '122_totp_replay_guard.sql', '123_whatsapp_number_unique.sql', '124_ai_usage_caps.sql', '125_reservation_closures.sql', '126_payment_received_on.sql', '127_paystack_refunds_disputes.sql', '128_overpayment_counts_once.sql', '129_erasure_completeness.sql', '130_security_hygiene.sql', '131_plan_limits_atomic.sql', '132_require_two_factor.sql', '133_quiet_hours.sql', '134_signup_approval.sql', '135_platform_alerts.sql', '136_function_execute_privileges.sql']) {
+      '073_action_outcomes.sql', '074_behavioral_fingerprint.sql', '075_message_specificity.sql', '076_recovery_playbook.sql', '077_developer_dna.sql', '078_ai_conversations.sql', '079_project_events.sql', '080_project_summaries.sql', '081_org_registration_number.sql', '082_schema_migrations_ledger.sql', '083_soft_delete_cascade_expansion.sql', '084_audit_log_drop_reversed_by_fk.sql', '085_waived_before_payment.sql', '086_accepted_terms_at.sql', '087_payment_idempotency_key.sql', '088_platform_sweep_indexes.sql', '089_decision_ledger.sql', '090_ai_feedback.sql', '091_reconciliation.sql', '092_approval_requests.sql', '093_branch_access_grants.sql', '094_payment_record_lock.sql', '095_unit_block.sql', '096_escrow_tracking.sql', '097_branch_manager_role.sql', '098_forecast_snapshots.sql', '099_server_errors.sql', '100_ndpr_compliance.sql', '101_anonymise_deletes_pdfs.sql', '102_anonymise_clears_signatures.sql', '103_portal_contact_change.sql', '104_paystack_payment_lock.sql', '105_payment_review.sql', '106_payment_stress.sql', '107_append_only_privileges.sql', '108_payment_stress_pruning.sql', '109_dna_stress_share.sql', '110_payment_stress_model_version.sql', '111_workspace_move.sql', '112_append_only_extended.sql', '113_sales_funnel_foundation.sql', '114_phone_normalisation.sql', '115_whatsapp_automation_consent.sql', '116_sales_funnel_decisions.sql', '117_sales_velocity.sql', '118_outright_sales.sql', '119_portal_brand.sql', '120_plans.sql', '121_branch_access_links.sql', '122_totp_replay_guard.sql', '123_whatsapp_number_unique.sql', '124_ai_usage_caps.sql', '125_reservation_closures.sql', '126_payment_received_on.sql', '127_paystack_refunds_disputes.sql', '128_overpayment_counts_once.sql', '129_erasure_completeness.sql', '130_security_hygiene.sql', '131_plan_limits_atomic.sql', '132_require_two_factor.sql', '133_quiet_hours.sql', '134_signup_approval.sql', '135_platform_alerts.sql', '136_function_execute_privileges.sql', '137_group_branches.sql']) {
     try {
       await db.exec(fs.readFileSync(`${M}/${file}`, 'utf8'));
       passed++;
@@ -8195,6 +8195,71 @@ function check(name, cond, detail) {
       verify135.length === 8 && verify135.every((r) => r.ok === true), verify135.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what}`).join('; '));
     check('135: registered in the migrations ledger exactly once',
       (await q(`select count(*)::int as n from schema_migrations where filename = $1`, [FILE135]))[0].n === 1);
+  }
+
+  // ── 137: create, archive and remove a branch ──────────────────────────────
+  {
+    const FILE137 = '137_group_branches.sql';
+    const path = require('path');
+    const sql137 = fs.readFileSync(path.join(M, FILE137), 'utf8');
+    const applied = await (async () => { try { await db.exec(sql137); await db.exec(sql137); return null; } catch (e) { return e; } })();
+    check('137: applies, and applies again', !applied, applied && applied.message);
+    const failure = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+    const asRole = async (role, fn) => {
+      await db.exec(`set role ${role}`);
+      try { return await fn(); } finally { await db.exec('reset role'); }
+    };
+    const user = async (label) => (await q(`insert into users (email, full_name) values ($1,$2) returning id`, [`${label}-${crypto.randomUUID()}@example.com`, label]))[0].id;
+    const owner = await user('owner137');
+    const solo = await user('solo137');
+    const home = (await q(`insert into teams (name, owner_id) values ('Home 137', $1) returning id`, [owner]))[0].id;
+    await q(`insert into team_members (team_id, user_id, role, status) values ($1,$2,'owner','active')`, [home, owner]);
+    const groupId = (await q(`insert into parent_organizations (name, owner_id) values ('Group 137', $1) returning id`, [owner]))[0].id;
+    const soloGroup = (await q(`insert into parent_organizations (name, owner_id) values ('Solo 137', $1) returning id`, [solo]))[0].id;
+    const create = (name, { by = owner, grp = groupId, key = null, max = null, cap = 10 } = {}) => asRole('service_role', () =>
+      q(`select re_create_branch($1,$2,$3,'Abuja','Acme Homes','Acme','#123456',$4,$5,$6) as out`, [by, grp, name, key, max, cap]))
+      .then((r) => r[0].out);
+    const counts = async () => (await q(`select (select count(*) from teams)::int as t, (select count(*) from team_members)::int as m, (select count(*) from re_org_settings)::int as s`))[0];
+
+    const first = await create('Abuja', { key: 'key-1' });
+    const [made] = await q(`select t.name, t.owner_id, t.parent_organization_id, t.location,
+        (select count(*) from team_members m where m.team_id = t.id and m.user_id = t.owner_id and m.role = 'owner' and m.status = 'active')::int as owners,
+        s.company_name, s.brand_display_name, s.brand_accent_color
+      from teams t join re_org_settings s on s.organization_id = t.id where t.id = $1`, [first.team_id]);
+    check('137: one call makes the branch, its owner membership and its settings, linked to the group',
+      first.created === true && made.owner_id === owner && made.parent_organization_id === groupId && made.owners === 1
+        && made.location === 'Abuja' && made.company_name === 'Acme Homes' && made.brand_accent_color === '#123456', JSON.stringify(made));
+    const before = await counts();
+    const again = await create('Abuja', { key: 'key-1' });
+    check('137: the same submission again returns the same branch and writes nothing',
+      again.created === false && again.team_id === first.team_id && JSON.stringify(await counts()) === JSON.stringify(before), JSON.stringify(again));
+
+    const refused = async (label, code, fn) => {
+      const was = await counts();
+      const err = await failure(fn);
+      check(`137: ${label} is refused (${code}) and leaves nothing behind`,
+        Boolean(err) && err.message.includes(code) && JSON.stringify(await counts()) === JSON.stringify(was), err && err.message);
+    };
+    await refused('a second branch with the name, in any case', 'DUPLICATE_NAME', () => create('ABUJA'));
+    await refused('a group that is not theirs', 'GROUP_NOT_FOUND', () => create('Kano', { by: solo }));
+    await refused('a solo owner', 'NEEDS_TEAM', () => create('Kano', { by: solo, grp: soloGroup }));
+    await refused('going past the branch limit', 'BRANCH_LIMIT', () => create('Kano', { max: 1 }));
+    await refused('going past the workspace limit', 'WORKSPACE_CAP', () => create('Kano', { cap: 2 }));
+    // A failure in the LAST insert undoes the first two.
+    await refused('a settings row the database rejects', 're_org_settings', () => asRole('service_role', () =>
+      q(`select re_create_branch($1,$2,'Jos',null,'Acme','Acme','not-a-colour',null,null,10)`, [owner, groupId])));
+
+    await q(`update teams set archived_at = now() where id = $1`, [first.team_id]);
+    const reused = await create('Abuja', { max: 1 });
+    check('137: an archived branch counts against neither the limit nor the name', reused.created === true, JSON.stringify(reused));
+
+    for (const role of ['anon', 'authenticated']) {
+      const call = await failure(() => asRole(role, () => q(`select re_create_branch($1,$2,'X',null,null,null,null,null,null,10)`, [owner, groupId])));
+      check(`137: ${role} cannot call re_create_branch`, call && /permission denied/i.test(call.message), call && call.message);
+    }
+    const verify137 = await q(fs.readFileSync(path.join(M, '../scripts/one-off/2026-12-137-verify.sql'), 'utf8'));
+    check('137: the read-only verification query reports every check true',
+      verify137.length === 5 && verify137.every((r) => r.ok === true), verify137.filter((r) => r.ok !== true).map((r) => `${r.n} ${r.what} ${r.detail || ''}`).join('; '));
   }
 
   console.log(`\n${passed} passed, ${failures.length} failed`);

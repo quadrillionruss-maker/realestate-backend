@@ -44,6 +44,7 @@ const {
 } = require('./overdueService');
 const { isInstallmentPlan } = require('./saleKind');
 const { escapeHtml } = require('../utils/escapeHtml');
+const { pdfFileName } = require('../utils/pdfFileName');
 const { toKobo, toNaira } = require('../utils/money');
 const { isUndated } = require('../utils/paidDate');
 
@@ -327,9 +328,7 @@ function buildStatementHtml({ reservation, figures, branding = {}, today = lagos
 }
 
 function statementFilename(reservation, today = lagosToday()) {
-  const unit = String(reservation.re_units?.unit_number || 'reservation')
-    .replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'reservation';
-  return `Statement-${unit}-${today}.pdf`;
+  return pdfFileName({ type: 'statement', buyerName: reservation.re_customers?.full_name, date: today });
 }
 
 // Loads, computes, renders. Returns { notFound: true } when the reservation is

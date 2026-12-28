@@ -223,7 +223,7 @@ const expectations = {
 function withMutant(file, find, replace, fn) {
   const target = require.resolve(file);
   const rulesPath = require.resolve('../services/salesVelocityRules');
-  const source = fs.readFileSync(target, 'utf8');
+  const source = require('./support/sourceText').readSourceLf(target);
   assert.strictEqual(source.split(find).length, 2, `the mutation target is not in ${path.basename(target)} exactly once: ${find}`);
   const saved = [require.cache[target], require.cache[rulesPath]];
   try {

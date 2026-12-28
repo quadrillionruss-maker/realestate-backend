@@ -18,6 +18,7 @@ const { resolveBranding } = require('./brandingService');
 const { auditSystem } = require('./auditService');
 const notify = require('./notificationService');
 const { BUCKET, SIGNED_URL_TTL_SECONDS, ensureBucket, uploadPdf, createSignedUrl, removePrivateObjects } = require('./documentStorage');
+const { documentFileName } = require('./documentNames');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const portalNotifications = require('./portalNotificationService');
 const featureUsage = require('./featureUsageService');
@@ -27,6 +28,7 @@ const projectTimeline = require('./projectTimelineService');
 // contracted for" (a restructured plan's total_amount is only the remaining
 // BALANCE — see that file's own header).
 const { contractValue } = require('./restructureService');
+const { nairaDecimals } = require('../utils/money');
 
 // AUDIT FIX (F8) — picks the plan actually still in force. A restructured
 // reservation carries more than one re_installment_plans row (the old one,
@@ -143,7 +145,7 @@ async function writeGeneratedVersion(orgId, doc, updates) {
 
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 
 // AUDIT FIX (N2) — timeZone pinned to Africa/Lagos, not the server's own
@@ -183,7 +185,9 @@ function describePaymentPlan(plans, listPrice) {
   const plan = activePlanOf(plans);
   if (!plan) return `Outright payment of ${naira(listPrice)}`;
 
-  const perInstallment = Number(plan.total_amount) / Number(plan.number_of_installments);
+  // Whole naira, as the schedule bills it (installmentService.buildSchedule).
+  const each = Number(plan.total_amount) / Number(plan.number_of_installments);
+  const perInstallment = Number.isInteger(each * 100) ? each : Math.floor(each);
   const cadence = plan.frequency === 'quarterly' ? 'quarterly' : 'monthly';
   return `${plan.number_of_installments} ${cadence} installments of approximately ` +
     `${naira(perInstallment)} — total ${naira(plan.total_amount)}, commencing ${formatDate(plan.start_date)}`;
@@ -529,7 +533,8 @@ async function applySignature(token, { signatureType, signatureData, ip }) {
     metadata: { signature_type: signatureType, signed_ip: ip || null },
   });
 
-  return { document: updated, download_url: await createSignedUrl(signedPath) };
+  const fileName = await documentFileName(orgId, updated.id);
+  return { document: updated, download_url: await createSignedUrl(signedPath, { fileName }), file_name: fileName };
 }
 
 // Fired once, right after a signable document is first generated — never
@@ -621,7 +626,8 @@ async function generateDocument(orgId, documentId, { pdfPool } = {}) {
     const { generateReceipt } = require('./receiptService');
     const result = await generateReceipt(orgId, doc.payment_id);
     if (result.notFound) return { notFound: true };
-    return { document: result.document, download_url: result.download_url };
+    if (result.movedCredit) return { unsupported: true, movedCredit: true, docType: 'receipt for moved credit' };
+    return { document: result.document, download_url: result.download_url, file_name: result.file_name };
   }
 
   if (doc.doc_type === 'allocation_letter') {
@@ -652,9 +658,11 @@ async function generateDocument(orgId, documentId, { pdfPool } = {}) {
         'Your allocation letter is ready', 'You can download it from your account.');
     }
 
+    const fileName = await documentFileName(orgId, written.id);
     return {
       document: written,
-      download_url: await createSignedUrl(storagePath),
+      download_url: await createSignedUrl(storagePath, { fileName }),
+      file_name: fileName,
       was_regeneration: wasRegeneration,
       previous_storage_path: wasRegeneration ? doc.storage_path : null,
     };
@@ -701,9 +709,11 @@ async function generateDocument(orgId, documentId, { pdfPool } = {}) {
       `Your ${doc.doc_type.replace(/_/g, ' ')} is ready to sign`, 'You can review and sign it from your account.');
   }
 
+  const fileName = await documentFileName(orgId, written.id);
   return {
     document: written,
-    download_url: await createSignedUrl(storagePath),
+    download_url: await createSignedUrl(storagePath, { fileName }),
+    file_name: fileName,
     was_regeneration: wasRegeneration,
     previous_storage_path: wasRegeneration ? doc.storage_path : null,
     signing_url: signingUrl,
@@ -726,7 +736,13 @@ async function getDownloadUrl(orgId, documentId) {
   // document wants.
   const path = doc.signed_storage_path || doc.storage_path;
   if (!path) return { notGenerated: true };
-  return { download_url: await createSignedUrl(path), expires_in: SIGNED_URL_TTL_SECONDS, signed: Boolean(doc.signed_storage_path) };
+  const fileName = await documentFileName(orgId, doc.id);
+  return {
+    download_url: await createSignedUrl(path, { fileName }),
+    file_name: fileName,
+    expires_in: SIGNED_URL_TTL_SECONDS,
+    signed: Boolean(doc.signed_storage_path),
+  };
 }
 
 const SWEEP_CONCURRENCY = 8;

@@ -117,7 +117,11 @@ async function checkScheduledMessages(now = new Date()) {
     return Boolean(settings && quietHours.isQuietAt(now, settings));
   };
 
+  // An archived branch sends nothing; its messages stay pending and go if it is restored.
+  const archived = await require('./workspaceState').archivedOrNone('scheduled-messages');
+
   await mapWithConcurrency(data || [], SWEEP_CONCURRENCY, async (row) => {
+    if (archived.has(row.organization_id)) { waiting += 1; return; }
     const customer = row.re_customers || {};
     const source = row.source || 'staff';
     const channel = row.channel || 'whatsapp';

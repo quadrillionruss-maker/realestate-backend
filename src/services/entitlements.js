@@ -255,6 +255,28 @@ async function backgroundAllows(orgId, feature, opts = {}) {
   }
 }
 
+// ── A group's allowance ────────────────────────────────────────────────────
+// A group has no subscription of its own: its plan is its branches'. For making something new,
+// the branches with a subscription on record decide — a workspace with no row reads as a pilot,
+// and a branch created a minute ago has none, so it must not be what lifts the group's limit.
+// The most generous of the judged plans that includes group dashboards wins.
+//   → { allowed: true, max, plan } (max null = unlimited), or the first refusal.
+async function groupAllowance(branchIds, key, { today: day } = {}) {
+  const ids = [...new Set(branchIds.filter(Boolean))];
+  const rows = await Promise.all(ids.map((id) => loadSubscription(id)));
+  const recorded = ids.filter((_, i) => rows[i]);
+  let best = null;
+  let refusal = null;
+  for (const id of recorded.length ? recorded : ids) {
+    const verdict = await checkFeature(id, 'groupDashboards', { write: true, today: day });
+    if (!verdict.allowed) { refusal = refusal || verdict; continue; }
+    const max = plans.groupLimit(verdict.plan, key);
+    if (max === null) return { allowed: true, max: null, plan: verdict.plan };
+    if (!best || max > best.max) best = { allowed: true, max, plan: verdict.plan };
+  }
+  return best || refusal;
+}
+
 // ── Adding records ─────────────────────────────────────────────────────────
 // May this workspace add `adding` NEW buyers / staff / projects? Reads the live count.
 async function checkAdd(orgId, key, { adding = 1, today: day, used, batch = false, restoring = false } = {}) {
@@ -364,7 +386,7 @@ async function portalFooterHidden(orgId) {
   }
 }
 
-module.exports = {
+module.exports = { groupAllowance,
   loadSubscription, getContext, usageFor, countStaff, checkFeature, assertFeature, backgroundAllows,
   checkAdd, assertCanAdd, assertCanRestore, describe, summaryForMe, portalFooterHidden, denialBody, denialError,
   invalidate, _setToday, isMissingSchema, planLabel: rules.planLabel,

@@ -15,6 +15,7 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const dealManager = require('./dealManager');
 const policy = require('./whatsappPolicy');
+const { nairaDecimals } = require('../utils/money');
 
 const AGENT_NAME = 'sales_agent';
 const MAX_MESSAGES_PER_LEAD = 3;
@@ -38,7 +39,7 @@ const LEAD_CONCURRENCY = 4;
 
 const naira = (amount) => {
   const n = Number(amount || 0);
-  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+  return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', nairaDecimals(n));
 };
 
 // A budget-matched pick would need a budget this product does not collect

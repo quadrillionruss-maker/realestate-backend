@@ -17,6 +17,11 @@ const root = path.join(__dirname, '..');
 const SUITES = [
   ['syntax', 'src/test/syntax.test.js'],
   ['logic', 'src/test/logic.test.js'],
+  ['controls', 'src/test/controls.test.js'],
+  ['portal-links', 'src/test/portalLinks.test.js'],
+  ['logo', 'src/test/logo.test.js'],
+  ['pdf-names', 'src/test/pdfNames.test.js'],
+  ['pay-link', 'src/test/payLink.test.js'],
   ['funnel', 'src/test/funnel.test.js'],
   ['velocity', 'src/test/velocity.test.js'],
   ['brand', 'src/test/brand.test.js'],

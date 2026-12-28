@@ -80,6 +80,26 @@ function issuePortalToken(customer) {
   );
 }
 
+// How many of a buyer's links still work. Links are signed, not stored, so the audit trail is
+// the record: one 'portal.link_issued' entry per link, counted since the last revoke and no
+// further back than a link lives.
+async function countActiveLinks(orgId, customerId) {
+  const oldest = new Date(Date.now() - env.portal.tokenTtlDays * 86400000).toISOString();
+  const { data: revoked, error: revokedError } = await supabaseAdmin
+    .from('re_audit_log').select('created_at')
+    .eq('organization_id', orgId).eq('entity_id', customerId).eq('action', 'portal.revoked')
+    .order('created_at', { ascending: false }).limit(1);
+  if (revokedError) throw revokedError;
+  const last = revoked && revoked[0] && revoked[0].created_at;
+  const since = last && Date.parse(last) > Date.parse(oldest) ? last : oldest;
+  const { data, error } = await supabaseAdmin
+    .from('re_audit_log').select('id')
+    .eq('organization_id', orgId).eq('entity_id', customerId).eq('action', 'portal.link_issued')
+    .gt('created_at', since).limit(1000);
+  if (error) throw error;
+  return (data || []).length;
+}
+
 function portalUrl(token) {
   const base = env.appUrl || '';
   return `${base}/portal.html#token=${token}`;
@@ -672,6 +692,7 @@ const unauthorized = (message) => Object.assign(new Error(message), { statusCode
 module.exports = {
   PORTAL_AUDIENCE,
   issuePortalToken,
+  countActiveLinks,
   portalUrl,
   verifyPortalToken,
   loadPortalAccount,

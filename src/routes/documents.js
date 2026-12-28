@@ -267,6 +267,11 @@ router.post('/:id/generate', generateLimiter, requirePermission('documents.gener
     const result = await generateDocument(req.orgId, req.params.id);
 
     if (result.notFound) return res.status(404).json({ error: 'Document not found' });
+    if (result.movedCredit) {
+      return res.status(409).json({
+        error: 'This is credit moved from an earlier payment, not money received. The receipt is on the original payment.',
+      });
+    }
     if (result.unsupported) {
       return res.status(400).json({
         error: `No template for "${result.docType}" yet. Allocation letters, receipts, deeds of assignment, `
@@ -306,7 +311,8 @@ router.post('/:id/generate', generateLimiter, requirePermission('documents.gener
     // best-effort and a buyer with neither on file would otherwise have no
     // way to get this document at all.
     res.json({
-      ...result.document, download_url: result.download_url, signing_url: result.signing_url || null,
+      ...result.document, download_url: result.download_url, file_name: result.file_name || null,
+      signing_url: result.signing_url || null,
       signing_delivery: result.signing_delivery || null,
     });
   } catch (e) { next(e); }

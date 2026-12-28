@@ -168,6 +168,36 @@ async function assess(orgId, reservationId) {
   };
 }
 
+// Credit a restructure has used up (pilot audit B4). The restructure carries each
+// payment forward WHOLE, including any part above its installment, so that part is
+// already inside the new plan's smaller total: offering it again would take it off
+// the balance twice. Derived from the plan, so plans restructured before this rule
+// are covered and no payment row is rewritten.
+//
+// Not used up: a payment recorded AFTER the restructure (a late card payment on an
+// old installment was never carried), and anything on a rental, whose renewal
+// supersedes a plan and carries nothing.
+// → Set of the payment ids among `paymentIds` whose credit is spent.
+async function creditUsedByRestructure(orgId, paymentIds) {
+  if (!paymentIds.length) return new Set();
+  const { data, error } = await supabaseAdmin
+    .from('re_payments')
+    .select('id, created_at, re_installment_schedule(re_installment_plans(status, restructured_at, re_reservations(property_type)))')
+    .eq('organization_id', orgId)
+    .in('id', paymentIds);
+  // A failed read is not "not restructured": it would offer the credit again.
+  if (error) throw error;
+  return new Set((data || []).filter(carriedIntoNewPlan).map((p) => p.id));
+}
+
+function carriedIntoNewPlan(payment) {
+  const plan = payment?.re_installment_schedule?.re_installment_plans;
+  if (!plan || plan.status !== 'superseded') return false;
+  if (plan.re_reservations?.property_type === 'rental') return false;
+  if (!payment.created_at || !plan.restructured_at) return true;
+  return Date.parse(payment.created_at) <= Date.parse(plan.restructured_at);
+}
+
 // `preview` builds the proposed schedule WITHOUT writing anything, so the
 // operator sees the actual dates and amounts before agreeing them with a buyer
 // on the phone. Same function that will build the real thing.
@@ -454,6 +484,7 @@ async function restructure(req, reservationId, {
 
 module.exports = {
   assess, preview, restructure, contractValue, carriedWaivedKobo, waivedKobo,
+  creditUsedByRestructure, carriedIntoNewPlan,
   // Exported for logic.test.js — pure, no database, directly unit-testable.
   computeRestructureRecommendation,
 };

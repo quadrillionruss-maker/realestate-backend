@@ -100,7 +100,9 @@
 
   function naira(amount) {
     var n = Number(amount || 0);
-    return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+    // Kobo are shown when the amount has them, never rounded away.
+    var digits = Math.round(Math.abs(n) * 100) % 100 ? 2 : 0;
+    return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { minimumFractionDigits: digits, maximumFractionDigits: digits });
   }
 
   // AUDIT FIX (N5) — naira() above rounds to the nearest whole naira for
@@ -294,7 +296,11 @@
       var body = await res.json().catch(function () { return null; });
       throw Object.assign(new Error((body && body.error) || 'Something went wrong. Please try again.'), { status: res.status });
     }
-    return res.blob();
+    // The file is saved under the name the server gave it.
+    var match = /filename\*=UTF-8''([^;]+)/i.exec(res.headers.get('Content-Disposition') || '');
+    var fileName = null;
+    if (match) { try { fileName = decodeURIComponent(match[1]); } catch (e) { fileName = null; } }
+    return { blob: await res.blob(), fileName: fileName };
   }
 
   // ── Global error capture ──────────────────────────────────────────────
@@ -1544,14 +1550,11 @@
         button.disabled = true;
         button.classList.add('is-working');
         try {
-          var blob = await apiBlob('/statement/' + button.dataset.statement);
-          var blobUrl = URL.createObjectURL(blob);
+          var file = await apiBlob('/statement/' + button.dataset.statement);
+          var blobUrl = URL.createObjectURL(file.blob);
           var a = document.createElement('a');
           a.href = blobUrl;
-          // The same name the server would give it (Statement-<unit>-<date>.pdf);
-          // the page cannot read Content-Disposition across origins.
-          var unitPart = String(button.dataset.unit || 'reservation').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'reservation';
-          a.download = 'Statement-' + unitPart + '-' + new Date().toISOString().slice(0, 10) + '.pdf';
+          a.download = file.fileName || 'Statement.pdf';
           a.rel = 'noopener';
           document.body.appendChild(a);
           a.click();

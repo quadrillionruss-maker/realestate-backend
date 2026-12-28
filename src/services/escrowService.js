@@ -30,6 +30,7 @@ const { audit } = require('./auditService');
 const { toKobo, toNaira } = require('../utils/money');
 const amountRule = require('../utils/amount');
 const { uploadPrivateMedia, createSignedUrl } = require('./documentStorage');
+const { safeUploadName } = require('../utils/pdfFileName');
 
 const DISCLAIMER = 'Archta records this information only. It does not hold or move these funds.';
 
@@ -484,7 +485,8 @@ async function documentDownloadUrl(req, holdingId, documentId) {
     .eq('organization_id', req.orgId).eq('holding_id', holdingId).eq('id', documentId).maybeSingle();
   if (error) throw error;
   if (!data) throw httpError(404, 'Document not found.');
-  return { download_url: await createSignedUrl(data.storage_path), file_name: data.file_name };
+  const fileName = safeUploadName(data.file_name, 'Escrow document');
+  return { download_url: await createSignedUrl(data.storage_path, { fileName }), file_name: fileName };
 }
 
 

@@ -59,7 +59,7 @@ router.post('/:token', async (req, res, next) => {
     const result = await documents.applySignature(req.params.token, {
       signatureType, signatureData, ip: callerIp(req),
     });
-    res.json({ signed: true, download_url: result.download_url });
+    res.json({ signed: true, download_url: result.download_url, file_name: result.file_name });
   } catch (e) { next(e); }
 });
 

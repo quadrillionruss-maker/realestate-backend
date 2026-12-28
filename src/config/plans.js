@@ -57,6 +57,11 @@ const DEFAULT_FOUNDING_LOCK_CAP = 3;
 // The three things a plan counts. `null` = unlimited.
 const LIMIT_KEYS = ['buyers', 'staff', 'projects'];
 
+// What a plan counts across a GROUP rather than inside one workspace (kept apart from
+// LIMIT_KEYS, which are per workspace). `null` = unlimited. A plan without the group
+// dashboard has no branches to make.
+const GROUP_LIMIT_KEYS = ['branches'];
+
 const LIMIT_LABELS = {
   buyers: { singular: 'buyer', plural: 'buyers', title: 'Buyers' },
   staff: { singular: 'staff member', plural: 'staff', title: 'Staff' },
@@ -68,6 +73,7 @@ const PLANS = {
     label: 'Pilot',
     description: 'Everything switched on, no limits. For workspaces still being set up.',
     limits: { buyers: null, staff: null, projects: null },
+    groupLimits: { branches: null },
     monthly: 0,
     priceIsFrom: false,
     supportLabel: null,
@@ -76,6 +82,7 @@ const PLANS = {
     label: 'Starter',
     description: 'The core app for a developer selling off-plan.',
     limits: { buyers: 300, staff: 5, projects: 5 },
+    groupLimits: { branches: 0 },
     monthly: 90000,
     priceIsFrom: false,
     supportLabel: null,
@@ -84,6 +91,7 @@ const PLANS = {
     label: 'Growth',
     description: 'Collections, Sales Velocity, AI agents, WhatsApp, campaigns, exports and escrow.',
     limits: { buyers: 2000, staff: 20, projects: null },
+    groupLimits: { branches: 0 },
     monthly: 250000,
     priceIsFrom: false,
     supportLabel: null,
@@ -92,6 +100,7 @@ const PLANS = {
     label: 'Enterprise',
     description: 'Everything in Growth, plus Branch Managers and group and multi-company dashboards.',
     limits: { buyers: null, staff: null, projects: null },
+    groupLimits: { branches: null },
     monthly: 600000,
     priceIsFrom: true,
     // A label shown on the plan and nothing else: no behaviour is attached to it.
@@ -173,6 +182,13 @@ function defaultLimit(plan, key) {
   return p.limits[key];
 }
 
+// A plan's limit for something counted across a group (null = unlimited).
+function groupLimit(plan, key) {
+  const p = PLANS[plan];
+  if (!p || !GROUP_LIMIT_KEYS.includes(key)) return null;
+  return p.groupLimits[key];
+}
+
 // Display prices, in naira, for one billing period. Money arithmetic in kobo (utils/money).
 // The "from" flag is carried so the screen can say "from ₦600,000".
 function displayPrice(plan, period) {
@@ -186,5 +202,5 @@ function displayPrice(plan, period) {
 module.exports = {
   PLAN_ORDER, TIER, BILLING_PERIODS, STATUSES, ANNUAL_MONTHS_CHARGED, WARN_PERCENT, GRACE_DAYS,
   EXPIRING_SOON_DAYS, DEFAULT_FOUNDING_LOCK_CAP, LIMIT_KEYS, LIMIT_LABELS, PLANS, FEATURES, FEATURE_KEYS,
-  isPlan, featureAllowedByPlan, planThatUnlocks, defaultLimit, displayPrice,
+  GROUP_LIMIT_KEYS, isPlan, featureAllowedByPlan, planThatUnlocks, defaultLimit, groupLimit, displayPrice,
 };

@@ -4,7 +4,7 @@ const { toKobo, toNaira } = require('../utils/money');
 const { parseNaira } = require('../utils/amount');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { requirePermission, can, isOwnRecordsOnly, salesRepIdsFor, MATCHES_NOTHING } = require('../middleware/rbac');
-const { initInstallmentPayment, recordManualPayment, reallocateOverpayment, voidPayment, staffPaymentLinkFailure, loadReviewFlags, markPaymentReviewed, isMissingColumn, dateCoveredInstallment } = require('../services/paystackService');
+const { initInstallmentPayment, paymentLinkQuote, recordManualPayment, reallocateOverpayment, voidPayment, staffPaymentLinkFailure, loadReviewFlags, markPaymentReviewed, isMissingColumn, dateCoveredInstallment } = require('../services/paystackService');
 const clientErrors = require('../services/clientErrorService');
 const { onPaymentRecorded } = require('../services/paymentEvents');
 const { generateReceipt } = require('../services/receiptService');
@@ -290,10 +290,23 @@ router.get('/schedule', requirePermission('payments.schedule'), async (req, res,
   } catch (e) { next(e); }
 });
 
+// What the confirm step shows before a link is made: the amount the link will be
+// for, or why one cannot be made (keys not set up), with nothing created yet.
+router.get('/:scheduleId/link-preview', requirePermission('payments.init'), async (req, res, next) => {
+  try {
+    const { outstandingKobo } = await paymentLinkQuote(req.orgId, req.params.scheduleId);
+    res.json({ amount: toNaira(outstandingKobo) });
+  } catch (err) {
+    const failure = staffPaymentLinkFailure(err);
+    if (!failure) return next(err);
+    res.status(failure.status).json({ success: false, code: failure.code, error: failure.message });
+  }
+});
+
 // Paystack link for one installment, charging whatever is still outstanding.
 router.post('/:scheduleId/init', requirePermission('payments.init'), async (req, res, next) => {
   try {
-    const { customer_email } = req.body || {};
+    const { customer_email, expected_amount } = req.body || {};
     if (!customer_email) return res.status(400).json({ error: 'customer_email is required' });
 
     // Same as routes/portal.js's own init call — without it, Paystack sends
@@ -307,7 +320,8 @@ router.post('/:scheduleId/init', requirePermission('payments.init'), async (req,
 
     let result;
     try {
-      result = await initInstallmentPayment(req.orgId, req.params.scheduleId, customer_email, { callbackUrl });
+      result = await initInstallmentPayment(req.orgId, req.params.scheduleId, customer_email,
+        { callbackUrl, expectedAmount: Number.isFinite(Number(expected_amount)) ? Number(expected_amount) : null });
     } catch (err) {
       const failure = staffPaymentLinkFailure(err);
       if (!failure) throw err;
@@ -454,9 +468,9 @@ router.post('/:paymentId/reallocate', requirePermission('payments.reallocate'), 
 
     const payment = await reallocateOverpayment(req.orgId, req.params.paymentId, to_schedule_id);
 
-    // Same post-payment work as any other payment — a receipt and a buyer
-    // notification are still correct here (the buyer should know their
-    // credit was applied), and so is commission: the payment the credit came
+    // The same post-payment work as any other payment, except that no money
+    // arrived: onPaymentRecorded sends the buyer nothing and makes no receipt for
+    // a moved-credit row. Commission still applies — the payment the credit came
     // from earned none on it, so applying it now earns it (audit C1-M7).
     const effects = await onPaymentRecorded({
       orgId: req.orgId,
@@ -840,6 +854,11 @@ router.post('/:id/receipt', receiptLimiter, requirePermission('payments.receipt'
   try {
     const result = await generateReceipt(req.orgId, req.params.id);
     if (result.notFound) return res.status(404).json({ error: 'Payment not found' });
+    if (result.movedCredit) {
+      return res.status(409).json({
+        error: 'This is credit moved from an earlier payment, not money received. The receipt is on the original payment.',
+      });
+    }
 
     audit(req, {
       action: result.was_regeneration ? 'receipt.regenerated' : 'receipt.generated',
@@ -855,6 +874,7 @@ router.post('/:id/receipt', receiptLimiter, requirePermission('payments.receipt'
     res.json({
       document: result.document,
       download_url: result.download_url,
+      file_name: result.file_name,
       receipt_number: result.receipt_number,
     });
   } catch (e) { next(e); }

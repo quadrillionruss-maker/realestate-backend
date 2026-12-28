@@ -86,7 +86,9 @@
   function naira(amount) {
     if (moneyHidden()) return 'Hidden';
     var n = Number(amount || 0);
-    return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+    // Kobo are shown when the amount has them, never rounded away.
+    var digits = Math.round(Math.abs(n) * 100) % 100 ? 2 : 0;
+    return (n < 0 ? '-' : '') + '₦' + Math.abs(n).toLocaleString('en-NG', { minimumFractionDigits: digits, maximumFractionDigits: digits });
   }
 
   // Compact money for tiles, where ₦1,240,000,000 wraps and ₦1.24b does not.
@@ -210,10 +212,17 @@
 
     var blob = await res.blob();
     var url = URL.createObjectURL(blob);
-    openFile(url, filename);
+    openFile(url, servedName(res) || filename);
     // Revoked on a delay: revoking immediately can cancel the download in
     // Safari, which reads the blob after the click returns.
     setTimeout(function () { URL.revokeObjectURL(url); }, 30000);
+  }
+
+  // The name the server gave the file (the PDFs send filename*), if it did.
+  function servedName(res) {
+    var match = /filename\*=UTF-8''([^;]+)/i.exec(res.headers.get('Content-Disposition') || '');
+    if (!match) return null;
+    try { return decodeURIComponent(match[1]); } catch (e) { return null; }
   }
 
   function openFile(url, filename) {
@@ -861,7 +870,7 @@
       var link = e.target.closest('a[href^="tel:"]');
       if (link) {
         var phone = link.getAttribute('href').replace(/^tel:/, '');
-        var customerId = link.dataset.customerId || null;
+        var customerId = can('activities.write') ? (link.dataset.customerId || null) : null;
         var customerName = link.dataset.customerName || '';
 
         if (isTouchDevice()) {
@@ -1106,6 +1115,9 @@
     }
 
     try {
+      // Asked before the screen runs, so a role that may not read it sends no request at all
+      // (no 403 in the console or the operator's error feed). The server still refuses.
+      if (!window.ArchtaControls.mayOpen(route.name, can)) { notForRole(view); closeSidebar(); return; }
       await screen.render(view, route.params, route.query);
       if (seq !== renderSeq) return; // a newer navigation owns the page now
       applyDynamicStyles(view);
@@ -1804,6 +1816,11 @@
     return Array.isArray(perms) && perms.indexOf(action) !== -1;
   }
 
+  // Which controls this person may use (frontend/controls.js, checked against the routes).
+  // may(id) answers; ctl(id, html) draws the markup only when the answer is yes.
+  function may(id) { return window.ArchtaControls.may(id, can); }
+  function ctl(id, html) { return may(id) ? html : ''; }
+
   // ── Plan ──────────────────────────────────────────────────────────────
   // GET /auth/me carries `plan`: { plan, plan_label, status, grace_ends_on, features,
   // unlocked_by } — flags and a status, never a count or a price. Like can(), this is
@@ -2017,7 +2034,18 @@
   function renderGroupLink(me) {
     var group = el('nav-group-group');
     if (!group) return;
-    group.classList.toggle('hidden', !me.is_group_owner && !me.is_branch_viewer);
+    // Every workspace owner can reach it: it is where a group, and then a branch, is made.
+    group.classList.toggle('hidden', !me.is_group_owner && !me.is_branch_viewer && !can('group.manage'));
+  }
+
+  // After a branch is created, archived or restored the switcher's list has changed.
+  async function refreshWorkspaces() {
+    try {
+      var me = await request('/auth/me');
+      RE.state.user = me;
+      renderWorkspaceSwitcher(me);
+      renderGroupLink(me);
+    } catch (err) { /* the list is redrawn at the next sign-in; the action itself succeeded */ }
   }
 
   // The sidebar footer's identity block — split out of enterApp() so the
@@ -2808,6 +2836,8 @@
     screens: {},
     state: { user: null, config: {} },
     can: can,
+    may: may,
+    ctl: ctl,
     hasFeature: hasFeature,
     planIncludes: planIncludes,
     planRequired: planRequired,
@@ -2818,6 +2848,7 @@
     go: go,
     reload: reload,
     refreshCounts: refreshCounts,
+    refreshWorkspaces: refreshWorkspaces,
     signOut: signOut,
 
     esc: esc,

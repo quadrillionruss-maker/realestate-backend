@@ -16,7 +16,7 @@ const {
   memberChangeRefusal, branchToggleCatalog,
 } = require('../services/permissions');
 const groups = require('../services/groupService');
-const { uploadTeamLogo, isOwnPublicAssetUrl, removeReplacedPublicAssets } = require('../services/documentStorage');
+const { uploadTeamLogo, isOwnPublicAssetUrl, removeReplacedPublicAssets, removeUnusedLogos } = require('../services/documentStorage');
 const brandLib = require('../utils/brand');
 const { resolvePortalBrand, isMissingBrandColumn } = require('../services/brandingService');
 const { encrypt, last4 } = require('../utils/credentials');
@@ -111,7 +111,9 @@ router.get('/', requirePermission('settings.read'), async (req, res, next) => {
     // never write it back — and this row wins whenever it is actually set,
     // since it's the field PUT / edits directly and the one brandingService
     // already treats as authoritative for a workspace's letterhead.
-    if (!settings.logo_url && req.user.team_id) {
+    // A team's own logo wins, exactly as on receipts and letters (brandingService), so the
+    // Company form shows the picture documents will actually carry.
+    if (req.user.team_id) {
       const { data: team } = await supabaseAdmin
         .from('teams').select('logo_url').eq('id', req.orgId).maybeSingle();
       if (team?.logo_url) settings.logo_url = team.logo_url;
@@ -189,8 +191,12 @@ router.put('/', requirePermission('settings.write'), async (req, res, next) => {
     // renderer, so another host would learn who opened which document and decide what
     // a receipt shows. Checked again wherever a logo is used (brandingService.safeLogoUrl).
     if (updates.logo_url && !isOwnPublicAssetUrl(updates.logo_url)) {
-      return res.status(400).json({ error: 'The logo must be an image uploaded here (Settings → Team → Workspace logo). Links to images on other sites are not accepted.' });
+      return res.status(400).json({ error: 'The logo must be an image uploaded here (use Upload logo). Links to images on other sites are not accepted.' });
     }
+
+    // The logo the screen showed before this save, to know whether it is being changed.
+    let logoBefore;
+    if (updates.logo_url !== undefined) logoBefore = await currentLogos(req);
 
     const previousPayByDays = payByDays === null ? null : await outrightSale.getPayByDays(req.orgId);
 
@@ -200,6 +206,17 @@ router.put('/', requirePermission('settings.write'), async (req, res, next) => {
       .select(SETTINGS_COLUMNS)
       .single();
     if (error) throw error;
+
+    // A team's logo_url outranks the settings one on every document, so a logo changed or
+    // cleared here has to change there too, or the old picture would come straight back.
+    if (updates.logo_url !== undefined && updates.logo_url !== logoBefore.shown) {
+      if (req.user.team_id) {
+        const { error: teamError } = await supabaseAdmin
+          .from('teams').update({ logo_url: updates.logo_url }).eq('id', req.orgId);
+        if (teamError) throw teamError;
+      }
+      await removeUnusedLogos(req.orgId, [updates.logo_url].filter(Boolean));
+    }
 
     if (payByDays !== null) await outrightSale.setPayByDays(req.orgId, payByDays);
     data.outright_pay_by_days = await outrightSale.getPayByDays(req.orgId);
@@ -232,6 +249,17 @@ router.put('/', requirePermission('settings.write'), async (req, res, next) => {
 // Gated the same as the rest of workspace settings — a logo is the
 // workspace's identity, not a sales action.
 
+// Both places a workspace logo can live; `shown` is the one documents use.
+async function currentLogos(req) {
+  const [team, settings] = await Promise.all([
+    req.user.team_id ? supabaseAdmin.from('teams').select('logo_url').eq('id', req.orgId).maybeSingle() : Promise.resolve({ data: null }),
+    supabaseAdmin.from('re_org_settings').select('logo_url').eq('organization_id', req.orgId).maybeSingle(),
+  ]);
+  if (team.error) throw team.error;
+  if (settings.error) throw settings.error;
+  return { shown: team.data?.logo_url || settings.data?.logo_url || null };
+}
+
 async function clearReplacedLogos(orgId, newPath) {
   try {
     const [team, settings] = await Promise.all([
@@ -257,11 +285,13 @@ async function handleLogoUpload(req, res, next, { auditMetadata } = {}) {
     const buffer = Buffer.from(base64, 'base64');
     if (!buffer.length) return res.status(400).json({ error: 'content is not valid base64' });
 
-    const stored = await uploadTeamLogo(req.orgId, buffer, content_type);
+    const stored = await uploadTeamLogo(req.orgId, buffer, content_type, req.body.file_name);
 
     let logoUrl;
     let team = null;
     if (req.user.team_id) {
+      const before = await supabaseAdmin.from('teams').select('logo_url').eq('id', req.orgId).maybeSingle();
+      if (before.error) throw before.error;
       const { data, error } = await supabaseAdmin
         .from('teams')
         .update({ logo_url: stored.url })
@@ -271,6 +301,14 @@ async function handleLogoUpload(req, res, next, { auditMetadata } = {}) {
       if (error) throw error;
       team = data;
       logoUrl = data.logo_url;
+      // A settings row naming the same picture (the Company form saves it there too) follows,
+      // so the replaced file is not kept alive by its copy.
+      if (before.data?.logo_url) {
+        const { error: mirrorError } = await supabaseAdmin
+          .from('re_org_settings').update({ logo_url: stored.url })
+          .eq('organization_id', req.orgId).eq('logo_url', before.data.logo_url);
+        if (mirrorError) throw mirrorError;
+      }
     } else {
       const { data, error } = await supabaseAdmin
         .from('re_org_settings')
@@ -299,6 +337,28 @@ async function handleLogoUpload(req, res, next, { auditMetadata } = {}) {
 }
 
 router.post('/logo', requirePermission('settings.write'), logoLimiter, (req, res, next) => handleLogoUpload(req, res, next));
+
+// Remove the logo: clear both places it can be stored, then delete the files.
+router.delete('/logo', requirePermission('settings.write'), async (req, res, next) => {
+  try {
+    if (req.user.team_id) {
+      const { error } = await supabaseAdmin.from('teams').update({ logo_url: null }).eq('id', req.orgId);
+      if (error) throw error;
+    }
+    const { error } = await supabaseAdmin
+      .from('re_org_settings').update({ logo_url: null }).eq('organization_id', req.orgId);
+    if (error) throw error;
+    await removeUnusedLogos(req.orgId);
+
+    audit(req, {
+      action: 'team.logo_removed',
+      entityType: req.user.team_id ? 'teams' : 're_org_settings',
+      entityId: req.orgId,
+      summary: 'Workspace logo removed',
+    });
+    res.json({ logo_url: null });
+  } catch (e) { next(e); }
+});
 
 // ── Security: require two-factor sign-in (audit C1-L15, migrations/132) ──────
 // Whether the workspace requires it, and how many active members do not have it on yet

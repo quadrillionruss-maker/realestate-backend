@@ -16,8 +16,22 @@
 
 const { lagosDateOf } = require('./lagosTime');
 
+// Excel writes semicolons (or tabs, on "Text (Tab delimited)") where the machine's list
+// separator says so. Judged from the header row alone, outside quotes; comma on a tie.
+function detectDelimiter(input) {
+  const counts = { ',': 0, ';': 0, '\t': 0 };
+  let inQuotes = false;
+  for (const char of input) {
+    if (char === '"') { inQuotes = !inQuotes; continue; }
+    if (!inQuotes && char === '\n') break;
+    if (!inQuotes && counts[char] !== undefined) counts[char] += 1;
+  }
+  return [';', '\t'].reduce((best, d) => (counts[d] > counts[best] ? d : best), ',');
+}
+
 function parseCsv(text) {
   const input = String(text || '').replace(/^﻿/, '');
+  const delimiter = detectDelimiter(input);
   const rows = [];
   let row = [];
   let field = '';
@@ -38,7 +52,7 @@ function parseCsv(text) {
 
     if (char === '"') { inQuotes = true; i += 1; continue; }
 
-    if (char === ',') { row.push(field); field = ''; i += 1; continue; }
+    if (char === delimiter) { row.push(field); field = ''; i += 1; continue; }
 
     if (char === '\r') { i += 1; continue; } // CRLF → LF
     if (char === '\n') { row.push(field); rows.push(row); row = []; field = ''; i += 1; continue; }
@@ -99,31 +113,76 @@ function parseAmount(value) {
   return Number.isFinite(number) ? number : null;
 }
 
-// Accepts the three date shapes a Nigerian spreadsheet actually contains:
-// 2026-03-01, 01/03/2026 (day first — the local convention) and 1 March 2026.
+// Dates as a Nigerian spreadsheet writes them: 2026-03-01, 01/03/2026 or 01/03/26
+// (day first — the local convention), 1 March 2026, 15th January 2025, 1-Mar-26.
+// Only a real calendar date comes back. There is no fallback to `new Date(text)`:
+// it reads 01/03/25 as 3 January, turns 31/02 into another day and takes a
+// spreadsheet's serial number (45667) for a year.
+const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june',
+  'july', 'august', 'september', 'october', 'november', 'december'];
+
+function monthNumber(word) {
+  const w = String(word).toLowerCase();
+  const index = MONTHS.findIndex((m) => m === w || m.slice(0, 3) === w || (w === 'sept' && m === 'september'));
+  return index < 0 ? null : index + 1;
+}
+
+function calendarDate(year, month, day) {
+  let y = Number(year);
+  if (String(year).length === 2) y += 2000;
+  const m = Number(month);
+  const d = Number(day);
+  if (!m || y < 1990 || y > 2100) return null;
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+  if (!daysInMonth || d < 1 || d > daysInMonth) return null;
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
 function parseDate(value) {
-  const raw = String(value || '').trim();
+  let raw = String(value || '').trim();
   if (!raw) return null;
 
-  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
-
-  const slash = /^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/.exec(raw);
-  if (slash) {
-    const [, day, month, year] = slash;
-    return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  // An exported timestamp is an instant: its day is the Lagos day it fell on.
+  const stamp = /^(\d{4})-(\d{2})-(\d{2})[T ]\d{1,2}:\d{2}/.exec(raw);
+  if (stamp) {
+    const day = calendarDate(stamp[1], stamp[2], stamp[3]);
+    const instant = new Date(raw);
+    if (!day) return null;
+    return Number.isNaN(instant.getTime()) ? day : lagosDateOf(instant);
   }
 
-  // "1 March 2026" parses as LOCAL midnight; toISOString() would turn that
-  // into the previous day on any server east of UTC (Lagos is UTC+1). A value
-  // with no time in it is a calendar date: read its own year/month/day back.
-  // A value that does carry a time (an exported timestamp) is an instant, and
-  // its day is the Lagos day it fell on.
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return null;
-  if (/\d:\d/.test(raw)) return lagosDateOf(parsed);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}`;
+  raw = raw.replace(/\s+\d{1,2}:\d{2}(:\d{2})?(\s*[ap]m)?$/i, '')
+    .replace(/^(mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+/i, '');
+
+  let match = /^(\d{4})([\/.-])(\d{1,2})\2(\d{1,2})$/.exec(raw);
+  if (match) return calendarDate(match[1], match[3], match[4]);
+  match = /^(\d{1,2})([\/.-])(\d{1,2})\2(\d{4}|\d{2})$/.exec(raw);
+  if (match) return calendarDate(match[4], match[3], match[1]);
+  match = /^(\d{1,2})(?:st|nd|rd|th)?[\s-]+([a-z]{3,})\.?,?[\s-]+(\d{4}|\d{2})$/i.exec(raw);
+  if (match) return calendarDate(match[3], monthNumber(match[2]), match[1]);
+  match = /^([a-z]{3,})\.?[\s-]+(\d{1,2})(?:st|nd|rd|th)?,?[\s-]+(\d{4})$/i.exec(raw);
+  if (match) return calendarDate(match[3], monthNumber(match[1]), match[2]);
+  return null;
 }
+
+// Why a filled-in date cell was refused, for the person who has to correct it.
+function dateProblem(field, value) {
+  const raw = String(value || '').trim();
+  if (/^\d{5}(\.\d+)?$/.test(raw)) {
+    return `${field} "${raw}" is a spreadsheet's internal number, not a date — format that column as a date and save the file again.`;
+  }
+  return `${field} "${raw}" is not a real date — write it day/month/year, e.g. 05/06/2025 for 5 June 2025.`;
+}
+
+// What people type into a cell that has nothing to put in it. An optional email of "n/a" is a
+// blank one: kept as typed it rejects the row in one import and, in the other, was a shared key
+// that made two different buyers one.
+const PLACEHOLDER_CELL = /^(n\.?\s*\/?\s*a\.?|nil|nill|none|null|not available|not applicable|no e-?mail|no phone|-+|–+|—+|\.+|x{2,})$/i;
+const blankIfPlaceholder = (value) => {
+  const text = String(value == null ? '' : value).trim();
+  return PLACEHOLDER_CELL.test(text) ? '' : text;
+};
 
 // ── Writing ────────────────────────────────────────────────────────────────
 // The other direction: a developer must be able to get their data OUT. Without
@@ -166,6 +225,6 @@ function toCsv(columns, rows) {
 }
 
 module.exports = {
-  parseCsv, parseCsvToObjects, parseAmount, parseDate, normalizeHeader,
+  parseCsv, parseCsvToObjects, parseAmount, parseDate, dateProblem, detectDelimiter, blankIfPlaceholder, normalizeHeader,
   toCsv, quoteField,
 };
