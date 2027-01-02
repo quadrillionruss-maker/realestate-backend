@@ -93,7 +93,8 @@ app.use(helmet({
       // download was refused by this very policy. Exactly this project's
       // origin, from config — never a *.supabase.co wildcard.
       connectSrc: ["'self'", 'https://accounts.google.com', new URL(env.supabase.url).origin],
-      frameSrc: ['https://accounts.google.com'],
+      // 'self' for the template preview frame (frontend/preview-frame.html).
+      frameSrc: ["'self'", 'https://accounts.google.com'],
       objectSrc: ["'none'"],
       baseUri: ["'self'"],
       formAction: ["'self'"],
@@ -339,6 +340,20 @@ if (env.serveFrontend) {
   // middleware's extension-guessing to find it at the right path.
   app.get('/admin', (req, res) => {
     res.sendFile(path.join(__dirname, 'frontend', 'admin.html'));
+  });
+  // The template preview frame has a policy of its own (inline styles, sandboxed), for that one
+  // page only. Read from vercel.json so both deployments send the same string. Its script is
+  // requested by a sandboxed (opaque-origin) page, which helmet's same-origin CORP would refuse.
+  const frameCsp = require('./frontend/vercel.json').headers
+    .find((rule) => rule.source === '/preview-frame.html')
+    .headers.find((h) => h.key === 'Content-Security-Policy').value;
+  app.get(['/preview-frame.html', '/preview-frame'], (req, res, next) => {
+    res.setHeader('Content-Security-Policy', frameCsp);
+    next();
+  });
+  app.get('/preview-frame.js', (req, res, next) => {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    next();
   });
   app.use(express.static(path.join(__dirname, 'frontend'), { extensions: ['html'] }));
 }

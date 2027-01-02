@@ -11244,6 +11244,30 @@
   // owner-gated card on the Workspace tab) — the API itself (settings.write)
   // is the real gate; this just avoids a confusing empty screen for someone
   // who taps the tab without the permission to save anything here.
+  // A preview of owner-authored template HTML, styles and all. It is drawn inside a sandboxed frame
+  // (preview-frame.html, which has a policy of its own) because the app's policy refuses a
+  // template's <style>. Returns the function that shows new HTML; empty HTML shows `emptyText`.
+  function templatePreview(host, emptyText, title, short) {
+    host.innerHTML = '<span class="muted">' + esc(emptyText) + '</span>' +
+      '<iframe class="preview-frame' + (short ? ' is-short' : '') + '" sandbox="allow-scripts" src="preview-frame.html" ' +
+        'title="' + esc(title) + '" hidden></iframe>';
+    var empty = host.firstChild;
+    var frame = host.lastChild;
+    var latest = '';
+    var loaded = false;
+    function send() {
+      // '*' because a sandboxed frame has no origin to name; all that is sent is the template text.
+      if (loaded && latest) frame.contentWindow.postMessage({ type: 'archta-preview', html: latest }, '*');
+    }
+    frame.addEventListener('load', function () { loaded = true; send(); });
+    return function (html) {
+      latest = html;
+      empty.hidden = Boolean(html);
+      frame.hidden = !html;
+      send();
+    };
+  }
+
   async function templatesTab(view, tabs) {
     view.innerHTML = head('Settings', 'The default Nigerian-law template for each legal document type, customizable per workspace.') + tabs +
       (R.can('settings.write')
@@ -11308,13 +11332,11 @@
     R.el('rtpl-header').value = receiptTemplate.header_html || '';
     R.el('rtpl-footer').value = receiptTemplate.footer_html || '';
 
+    var showHeader = templatePreview(R.el('rtpl-header-preview'), 'Default letterhead', 'Receipt header preview', true);
+    var showFooter = templatePreview(R.el('rtpl-footer-preview'), 'Default disclaimer', 'Receipt footer preview', true);
     function refreshReceiptPreview() {
-      // The developer's own content, previewed in their own browser as
-      // they type it — the same trust boundary the template actually
-      // renders under server-side (receiptService's own comment: owner-
-      // authored HTML, not buyer-supplied), so innerHTML here is fine.
-      R.el('rtpl-header-preview').innerHTML = R.el('rtpl-header').value || '<span class="muted">Default letterhead</span>';
-      R.el('rtpl-footer-preview').innerHTML = R.el('rtpl-footer').value || '<span class="muted">Default disclaimer</span>';
+      showHeader(R.el('rtpl-header').value);
+      showFooter(R.el('rtpl-footer').value);
     }
     refreshReceiptPreview();
     R.el('rtpl-header').addEventListener('input', refreshReceiptPreview);
@@ -11342,15 +11364,15 @@
         formatDocType(t.doc_type) + (t.is_custom ? ' (customized)' : ' (default)') + '</option>';
     }).join('');
 
-    // Same trust boundary as refreshReceiptPreview above — owner-authored
-    // HTML, previewed in their own browser. The placeholders stay literal
+    // The same sandboxed preview as the receipt fields above. The placeholders stay literal
     // ({{buyer_name}} etc.) rather than substituted — real buyer data only
     // ever fills them in at generation time — but seeing the structure
     // render is still the whole point: someone unsure about their markup
     // can tell at a glance whether a tag was left unclosed, not by reading
     // the HTML itself.
+    var showTemplate = templatePreview(R.el('tpl-preview'), 'Nothing to preview yet.', 'Document preview');
     function refreshTemplatePreview() {
-      R.el('tpl-preview').innerHTML = R.el('tpl-html').value || '<span class="muted">Nothing to preview yet.</span>';
+      showTemplate(R.el('tpl-html').value);
     }
 
     function renderCurrent() {

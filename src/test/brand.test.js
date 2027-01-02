@@ -740,6 +740,20 @@ const workspace = (id, extra = {}) => ({ organization_id: id, ...extra });
     assert.ok(/style-src 'self';/.test(vercel), 'vercel style-src still has no unsafe-inline');
   });
 
+  await test('template previews are sandboxed, and only that one page allows inline styles', () => {
+    const vercel = JSON.parse(read('frontend/vercel.json'));
+    const csp = (source) => vercel.headers.find((r) => r.source === source).headers.find((h) => h.key === 'Content-Security-Policy').value;
+    const frame = csp('/preview-frame.html');
+    const site = csp('/((?!preview-frame\\.html).*)');
+    assert.ok(/(^|; )sandbox allow-scripts;/.test(frame) && !/allow-same-origin/.test(frame));
+    assert.ok(/default-src 'none';/.test(frame) && /script-src 'self';/.test(frame) && /style-src 'unsafe-inline';/.test(frame));
+    assert.ok(!/unsafe-inline|unsafe-eval/.test(site), 'the site-wide policy is not loosened');
+    assert.strictEqual(vercel.headers.length, 2);
+    const screens = read('frontend/screens.js');
+    assert.ok(/sandbox="allow-scripts" src="preview-frame\.html"/.test(screens) && !/allow-same-origin/.test(screens));
+    assert.ok(!/R\.el\('(tpl|rtpl-header|rtpl-footer)-preview'\)\.innerHTML/.test(screens), 'no template HTML goes into the app page');
+  });
+
   await test('the app-shell cache lists brand.js and the version moved past v26', () => {
     const sw = read('frontend/service-worker.js');
     assert.ok(/'\.\/brand\.js'/.test(sw));

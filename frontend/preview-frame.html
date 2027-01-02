@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<!-- The document-template preview, in a frame of its own (Settings → Document templates).
+     Templates carry their own <style>, which the app's Content-Security-Policy refuses. A srcdoc
+     or blob: frame would inherit that policy, so this is a real page with its OWN policy (the
+     /preview-frame.html rule in vercel.json, which server.js reads too). It is sandboxed with no
+     same-origin access: nothing in a template can reach the app, its storage or its session. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex">
+<title>Template preview</title>
+</head>
+<body>
+<script src="preview-frame.js"></script>
+</body>
+</html>
