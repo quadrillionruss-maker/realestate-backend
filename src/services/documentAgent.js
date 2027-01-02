@@ -12,6 +12,7 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const dealManager = require('./dealManager');
 const documents = require('./documentService');
+const { isWithdrawn } = require('../config/documentTypes');
 const { lagosToday } = require('./overdueService');
 
 const AGENT_NAME = 'document_agent';
@@ -50,7 +51,7 @@ async function run(orgId) {
       re_reservations(customer_id, re_customers(id, full_name, phone, whatsapp_opt_out, portal_token_version))
     `)
     .eq('organization_id', orgId)
-    .in('doc_type', documents.SIGNABLE_DOC_TYPES)
+    .in('doc_type', documents.SIGNABLE_DOC_TYPES.filter((type) => !isWithdrawn(type)))
     .in('status', ['generated', 'sent'])
     .is('signed_at', null)
     .is('superseded_at', null);

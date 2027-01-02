@@ -157,7 +157,7 @@ async function logAction(orgId, agentName, customerId, actionType, outcome) {
 // outcome in one place, so no agent can send a message and forget to log
 // it, or log 'sent' without actually sending. Returns whatever
 // notify.sendWhatsApp returned, or null if clearance was refused.
-async function sendWithClearance(orgId, agentName, customer, { template, body, actionType, reservationIds = [], relatedType = 're_customers', relatedId = null, prospect = false }) {
+async function sendWithClearance(orgId, agentName, customer, { template, body, actionType, reservationIds = [], relatedType = 're_customers', relatedId = null, prospect = false, basis = null }) {
   const decision = await clearance(orgId, customer, template, reservationIds, { prospect });
   if (!decision.allowed) {
     await logAction(orgId, agentName, customer?.id, actionType, `skipped: ${decision.reason}`);
@@ -170,7 +170,7 @@ async function sendWithClearance(orgId, agentName, customer, { template, body, a
     initiator: 'automated', customerId: customer.id,
     // Audit C2-L1: an agent's message is held in quiet hours and counts towards, and is
     // limited by, the buyer's daily cap. A held one is logged 'held' below.
-    automation: { capped: true },
+    automation: { capped: true, ...(basis ? { basis } : {}) },
   });
   // A refusal at the moment of sending (the switch or consent changed since
   // clearance) is logged as the skip it is, with its reason.

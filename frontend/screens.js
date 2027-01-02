@@ -168,7 +168,10 @@
     // SECTION 8 — a generated-but-not-yet-signed legal document can have
     // its signing link resent (re-runs /generate, which always re-issues
     // and re-sends one — documentService.generateDocument).
-    var signable = ['deed_of_assignment', 'subscriber_agreement', 'power_of_attorney'].indexOf(d.doc_type) !== -1;
+    // The deed of assignment and the power of attorney are no longer generated or sent for
+    // signature (the server refuses both). One already made can still be downloaded.
+    var withdrawn = ['deed_of_assignment', 'power_of_attorney'].indexOf(d.doc_type) !== -1;
+    var signable = d.doc_type === 'subscriber_agreement';
     var expired = documentIsExpired(d);
     var previous = d.__previousVersions || [];
 
@@ -180,8 +183,10 @@
       '<td class="muted hide-mobile">' + esc(d.generated_at ? fmtDate(d.generated_at) : '—') + '</td>' +
       '<td class="muted hide-mobile">' + esc(d.expires_at ? fmtDate(d.expires_at) : '—') + '</td>' +
       '<td class="right nowrap">' +
-        (d.status === 'generated' || d.status === 'signed'
+        (d.status === 'generated' || d.status === 'signed' || (withdrawn && d.status !== 'pending')
           ? R.ctl('document.download', '<button class="btn-quiet" data-download="' + esc(d.id) + '">Download</button>')
+          : withdrawn
+            ? '<span class="muted">No longer issued</span>'
           : R.may('document.generate')
             ? R.ctl('document.generate', '<button class="btn-quiet" data-generate="' + esc(d.id) + '">Generate</button>')
             : '<span class="muted">Waiting for the office to generate it</span>') +
@@ -1175,7 +1180,9 @@
         try {
           var fresh = await api.post('/brief/generate');
           toast(fresh.generated_by === 'fallback'
-            ? 'Brief rebuilt from the rules — the AI was unavailable.'
+            ? (fresh.fallback_reason === 'ai_off'
+              ? 'Brief rebuilt from the rules — AI features are off for this workspace.'
+              : 'Brief rebuilt from the rules — the AI was unavailable.')
             : 'Brief regenerated.', 'ok');
           await R.reload();
         } finally {
@@ -2023,7 +2030,7 @@
       body:
         (summary
           ? '<div class="notice info mb-2"><b>Institutional memory</b><p class="mt-1 mb-0">' + esc(summary.summary_text) + '</p>' +
-              (summary.generated_by === 'fallback' ? '<p class="page-sub mt-1 mb-0">Generated from recorded metrics — the AI model was unavailable when this was written.</p>' : '') +
+              (summary.generated_by === 'fallback' ? '<p class="page-sub mt-1 mb-0">Generated from recorded metrics, without the AI model.</p>' : '') +
             '</div>'
           : '') +
         (events.length
@@ -6088,7 +6095,9 @@
                   rec.recommended_deposit_percent + '% deposit</b>' +
                 '<div class="page-sub mt-1">' + esc(rec.reasoning) + '</div>' +
                 (rec.generated_by === 'fallback'
-                  ? '<div class="page-sub mt-1">' + (rec.fallback_reason === 'daily_cap'
+                  ? '<div class="page-sub mt-1">' + (rec.fallback_reason === 'ai_off'
+                      ? 'Rule-based suggestion: AI features are off for this workspace.'
+                      : rec.fallback_reason === 'daily_cap'
                       ? 'Rule-based suggestion: this workspace has used today\'s AI allowance.'
                       : rec.fallback_reason === 'not_configured'
                         ? 'Rule-based suggestion — AI is not configured for this workspace.'
@@ -8004,17 +8013,14 @@
           };
         });
 
-        // SECTION 8 — deed_of_assignment, subscriber_agreement and
-        // power_of_attorney join allocation_letter as choices here.
-        // lease_agreement/other are left off this list on purpose: real,
+        // The deed of assignment and the power of attorney are not offered: neither is
+        // issued any more. lease_agreement/other are left off this list on purpose: real,
         // creatable doc_types with no template yet (routes/documents.js's
         // own comment) — offering them here would just walk a rep into the
         // "no template for this yet" error on generate.
         var DOC_TYPE_OPTIONS = [
           ['allocation_letter', 'Allocation letter'],
-          ['deed_of_assignment', 'Deed of assignment'],
           ['subscriber_agreement', "Subscriber's agreement"],
-          ['power_of_attorney', 'Power of attorney'],
         ];
 
         var panel = R.modal({
@@ -11390,8 +11396,12 @@
     // WhatsApp above — only fetched at all when this caller can act on it,
     // matching those two cards' own conditional render.
     var canConfigureVat = R.can('settings.write');
-    var results = await Promise.all([api('/settings'), canConfigureVat ? api('/settings/vat') : Promise.resolve(null)]);
-    var settings = results[0], vatSettings = results[1];
+    var results = await Promise.all([
+      api('/settings'),
+      canConfigureVat ? api('/settings/vat') : Promise.resolve(null),
+      canConfigureVat ? api('/settings/ai') : Promise.resolve(null),
+    ]);
+    var settings = results[0], vatSettings = results[1], aiSettings = results[2];
 
     view.innerHTML = head('Settings', 'Workspace configuration — letterhead, provider keys, commission default and who gets told what. Your own profile and password are under your name, bottom left of the sidebar.') + tabs +
       '<div class="grid cols-2">' +
@@ -11510,6 +11520,18 @@
                 ' Only the workspace owner can change the connection.</p>') +
             '<div id="wa-automation" class="mt-3"></div>') +
 
+          // Owner only. Off until the owner turns it on: nothing goes to OpenAI before that.
+          (aiSettings
+            ? card('AI features', '<p class="field-hint mb-2">Off by default. When on, Archta sends workspace information to OpenAI to word the daily brief, answer questions in Archta Intelligence, summarise projects, suggest payment plans and read buyer messages. ' +
+                'Buyer names, phone numbers and email addresses held in your records are replaced with codes before anything is sent. ' +
+                'When off, these are written by fixed rules and nothing is sent.</p>' +
+                '<form id="form-ai">' +
+                  '<label class="check mb-2"><input type="checkbox" id="s-ai-enabled" name="enabled"' +
+                    (aiSettings.enabled ? ' checked' : '') + '> <span>Use AI features in this workspace</span></label>' +
+                  '<button class="btn primary mt-1" type="submit">Save AI setting</button>' +
+                '</form>')
+            : '') +
+
           // FEATURE — VAT compliance. Owner only, same tier as Paystack and
           // WhatsApp above — this decides what every receipt from here on
           // states was charged in tax, workspace-wide.
@@ -11606,6 +11628,16 @@
       button.textContent = 'Copied ✓';
       setTimeout(function () { button.textContent = 'Copy'; }, 1700);
     });
+
+    var aiForm = R.qs('#form-ai', view);
+    if (aiForm) {
+      guardedSubmit(aiForm, async function () {
+        var enabled = R.qs('#s-ai-enabled', view).checked;
+        await api.put('/settings/ai', { enabled: enabled });
+        toast(enabled ? 'AI features are on.' : 'AI features are off.', 'ok');
+        R.reload();
+      });
+    }
 
     var whatsappForm = R.qs('#form-whatsapp', view);
     if (whatsappForm) {

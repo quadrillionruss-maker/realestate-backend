@@ -254,6 +254,7 @@ const EXEMPT = {
   '/settings/email*': 'form drawn only with settings.write',
   '/settings/termii*': 'form drawn only with settings.write',
   '/settings/vat': 'card drawn only with settings.write',
+  '/settings/ai': 'card drawn only with settings.write',
   '/settings/backup': 'card drawn only with settings.backup (owner)',
   '/settings/quiet-hours': 'fields disabled without settings.write',
   '/settings/security': 'card drawn only with security.require2fa',

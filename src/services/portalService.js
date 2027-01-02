@@ -49,6 +49,8 @@ const { PRIVACY_NOTICE_VERSION, PRIVACY_NOTICE_PATH, consentIsCurrent } = requir
 const { describeDue, isOpenPastDue, overdueThroughDate } = require('./overdueService');
 const { isOutright, outrightStatus, buyerFacingOutright } = require('./saleKind');
 
+const { isWithdrawn } = require('../config/documentTypes');
+
 const PORTAL_AUDIENCE = 're-portal';
 
 // SECTION 7 — the three document types every reservation's legal timeline
@@ -527,8 +529,11 @@ async function loadPortalAccount(customer) {
     // download rather than being absent from the list — the whole point is
     // that a buyer sees where ALL THREE stand, not just the ones started.
     const rowsForReservation = (legalDocRows || []).filter((d) => d.reservation_id === reservation.id);
-    reservation.legal_documents = LEGAL_DOC_TYPES.map(({ doc_type, label }) => {
-      const row = rowsForReservation.find((d) => d.doc_type === doc_type);
+    // A type that is no longer issued is listed only where the buyer already has one to read.
+    const shownTypes = LEGAL_DOC_TYPES.filter(({ doc_type }) => !isWithdrawn(doc_type)
+      || rowsForReservation.some((d) => d.doc_type === doc_type && d.status !== 'pending'));
+    reservation.legal_documents = shownTypes.map(({ doc_type, label }) => {
+      const row = rowsForReservation.find((d) => d.doc_type === doc_type && (!isWithdrawn(doc_type) || d.status !== 'pending'));
       return {
         doc_type,
         label,

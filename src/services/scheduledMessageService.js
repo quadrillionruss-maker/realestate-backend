@@ -12,6 +12,7 @@ const { supabaseAdmin } = require('../middleware/orgContext');
 const notify = require('./notificationService');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const quietHours = require('./quietHoursService');
+const reminderCheck = require('./reminderCheck');
 
 const SWEEP_CONCURRENCY = 8;
 
@@ -31,7 +32,9 @@ async function listForCustomer(orgId, customerId) {
     .map(({ id, message, scheduled_for, sent_at, status, created_at, users }) => ({ id, message, scheduled_for, sent_at, status, created_at, users }));
 }
 
-async function schedule(orgId, { customerId, message, scheduledFor, createdBy }) {
+// `template`, `relatedType`, `relatedId` and `basis` are given for an automated reminder, so
+// the sweep can check it is still true before sending (reminderCheck.js).
+async function schedule(orgId, { customerId, message, scheduledFor, createdBy, template, relatedType, relatedId, basis }) {
   const trimmed = String(message || '').trim();
   if (!trimmed) throw badRequest('message is required.');
   if (!scheduledFor || Number.isNaN(Date.parse(scheduledFor))) {
@@ -54,6 +57,9 @@ async function schedule(orgId, { customerId, message, scheduledFor, createdBy })
       message: trimmed,
       scheduled_for: new Date(scheduledFor).toISOString(),
       created_by: createdBy || null,
+      ...(template ? { template } : {}),
+      ...(relatedType ? { related_type: relatedType, related_id: relatedId || null } : {}),
+      ...(basis ? { basis } : {}),
     })
     .select()
     .single();
@@ -110,6 +116,7 @@ async function checkScheduledMessages(now = new Date()) {
   let optedOut = 0;
   let waiting = 0;
   let capped = 0;
+  let dropped = 0;
   const settingsByOrg = new Map();
   const quietFor = async (orgId) => {
     if (!settingsByOrg.has(orgId)) settingsByOrg.set(orgId, await quietHours.settingsFor(orgId).catch(() => null));
@@ -143,6 +150,31 @@ async function checkScheduledMessages(now = new Date()) {
         .update({ status: 'cancelled' })
         .eq('id', row.id);
       optedOut += 1;
+      return;
+    }
+
+    // A reminder is checked again at the moment of sending. If the check itself cannot be
+    // made, the row stays pending for the next sweep: nothing is sent on a guess.
+    let verdict;
+    try {
+      verdict = await reminderCheck.checkQueued(row, now);
+    } catch (err) {
+      console.warn('[scheduled-messages] could not check a reminder, left waiting:', err.message);
+      waiting += 1;
+      return;
+    }
+    if (!verdict.ok) {
+      const { error: cancelError } = await supabaseAdmin
+        .from('re_scheduled_messages')
+        .update({ status: 'cancelled', cancel_reason: verdict.reason })
+        .eq('id', row.id);
+      // Before migrations/138 there is no cancel_reason column: cancel without it.
+      if (cancelError) {
+        await supabaseAdmin.from('re_scheduled_messages').update({ status: 'cancelled' }).eq('id', row.id);
+      }
+      dropped += 1;
+      await require('./dealManager').logAction(row.organization_id, 'scheduled_messages', row.customer_id,
+        'reminder_dropped', `not sent: ${verdict.reason}`);
       return;
     }
 
@@ -196,7 +228,7 @@ async function checkScheduledMessages(now = new Date()) {
     if (taskError) console.warn('[scheduled-messages] could not file fallback task:', taskError.message);
   });
 
-  return { evaluated: (data || []).length, sent, failed, opted_out: optedOut, waiting_for_quiet_hours: waiting, over_daily_cap: capped };
+  return { evaluated: (data || []).length, sent, failed, opted_out: optedOut, waiting_for_quiet_hours: waiting, over_daily_cap: capped, dropped };
 }
 
 module.exports = { listForCustomer, schedule, cancel, checkScheduledMessages };

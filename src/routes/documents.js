@@ -6,6 +6,7 @@ const { generateDocument, getDownloadUrl, SIGNABLE_DOC_TYPES, getLegalTemplateHt
 const { mapWithConcurrency } = require('../utils/concurrency');
 const { audit } = require('../services/auditService');
 const { stripActiveContent } = require('../utils/htmlActive');
+const { isWithdrawn, withdrawnMessage } = require('../config/documentTypes');
 const router = express.Router();
 
 // #21: one line for the audit log — what reached the buyer, by channel.
@@ -126,6 +127,7 @@ router.post('/', requirePermission('documents.create'), async (req, res, next) =
     if (!DOC_TYPES.includes(doc_type)) {
       return res.status(400).json({ error: `doc_type must be one of: ${DOC_TYPES.join(', ')}` });
     }
+    if (isWithdrawn(doc_type)) return res.status(400).json({ error: withdrawnMessage(doc_type) });
 
     let reservationQuery = supabaseAdmin
       .from('re_reservations').select('id')
@@ -195,6 +197,7 @@ router.post('/bulk-generate', generateLimiter, requirePermission('documents.bulk
     if (!DOC_TYPES.includes(docType)) {
       return res.status(400).json({ error: `doc_type must be one of: ${DOC_TYPES.join(', ')}` });
     }
+    if (isWithdrawn(docType)) return res.status(400).json({ error: withdrawnMessage(docType) });
 
     const { data: reservations, error } = await supabaseAdmin
       .from('re_reservations')
@@ -267,6 +270,7 @@ router.post('/:id/generate', generateLimiter, requirePermission('documents.gener
     const result = await generateDocument(req.orgId, req.params.id);
 
     if (result.notFound) return res.status(404).json({ error: 'Document not found' });
+    if (result.withdrawn) return res.status(400).json({ error: withdrawnMessage(result.docType) });
     if (result.movedCredit) {
       return res.status(409).json({
         error: 'This is credit moved from an earlier payment, not money received. The receipt is on the original payment.',
@@ -274,8 +278,8 @@ router.post('/:id/generate', generateLimiter, requirePermission('documents.gener
     }
     if (result.unsupported) {
       return res.status(400).json({
-        error: `No template for "${result.docType}" yet. Allocation letters, receipts, deeds of assignment, `
-          + `subscriber's agreements and powers of attorney are the ones that render.`,
+        error: `No template for "${result.docType}" yet. Allocation letters, receipts and `
+          + `subscriber's agreements are the ones that render.`,
       });
     }
 

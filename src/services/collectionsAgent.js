@@ -17,12 +17,13 @@ const { mapWithConcurrency } = require('../utils/concurrency');
 const dealManager = require('./dealManager');
 const policy = require('./whatsappPolicy');
 const { logPromise } = require('./promiseService');
-const { STAGES, describeStage } = require('./escalationService');
-const { auditSystem } = require('./auditService');
+const { STAGES } = require('./escalationService');
+const { classifyReply, findPromisedDate } = require('./replyClassifier');
+const reminderCheck = require('./reminderCheck');
+const { toKobo } = require('../utils/money');
 const { lagosToday } = require('./overdueService');
 const { nextOccurrenceUTC } = require('./contactTimingService');
 const scheduledMessages = require('./scheduledMessageService');
-const outcomes = require('./outcomeService');
 const decisionLedger = require('./decisionLedgerService');
 
 const AGENT_NAME = 'collections_agent';
@@ -95,6 +96,18 @@ async function run(orgId) {
       .maybeSingle();
     if (!customer) return;
 
+    // The draft was written from the morning brief. Since then the buyer may have paid,
+    // promised, been paused or opted out: check before sending or queueing it.
+    const basis = followUp.overdue_amount ? { owed_kobo: toKobo(followUp.overdue_amount) } : null;
+    const verdict = await reminderCheck.checkPayment(orgId, {
+      customerId: customer.id, reservationId: reservation.id, basis,
+    });
+    if (!verdict.ok) {
+      await dealManager.logAction(orgId, AGENT_NAME, customer.id, 'collections_followup', `skipped: ${verdict.reason}`);
+      return;
+    }
+    const owedNow = { owed_kobo: verdict.owedKobo };
+
     // FEATURE — dynamic reminder timing. No pattern yet (fewer than 3
     // payments — contactTimingService's own threshold) falls back to
     // sending in this same run, exactly as it always has — this is the
@@ -114,15 +127,9 @@ async function run(orgId) {
       }
       // Too far off to send now — hand it to the existing scheduled-message
       // pathway (scheduledMessageService's own hourly sweep, migrations/049)
-      // rather than building a second delivery mechanism. Trade-off worth
-      // naming: that sweep sends directly and does not re-run
-      // dealManager.sendWithClearance's opt-out/duplicate/human-handling
-      // checks at the moment it actually fires, since nothing in this
-      // product re-evaluates clearance for an already-scheduled row. Given
-      // the whole point of this feature is to move WHEN a message goes out,
-      // not whether, this is accepted rather than building a second
-      // clearance re-check that nothing else in the scheduled-message
-      // system has either.
+      // rather than building a second delivery mechanism. That sweep checks what is
+      // owed again before sending (reminderCheck.js); it does not re-run the
+      // duplicate and human-handling checks of dealManager.clearance.
       try {
         // AUDIT FIX (NF7) — a buyer overdue across several consecutive days
         // (the normal collections case) used to accumulate a brand-new
@@ -133,11 +140,12 @@ async function run(orgId) {
         // rather than stacking beside it.
         const { data: pending } = await supabaseAdmin
           .from('re_scheduled_messages')
-          .select('id')
+          .select('id, template, created_by, source')
           .eq('organization_id', orgId)
           .eq('customer_id', customer.id)
           .eq('status', 'pending');
-        for (const row of pending || []) {
+        // Only earlier automatic reminders: a message a member of staff scheduled stays.
+        for (const row of (pending || []).filter((r) => reminderCheck.kindOf(r) === 'payment')) {
           await scheduledMessages.cancel(orgId, row.id).catch(() => {});
         }
 
@@ -145,6 +153,10 @@ async function run(orgId) {
           customerId: customer.id,
           message: followUp.whatsapp_draft,
           scheduledFor: nextSlot,
+          template: 'collections_agent_followup',
+          relatedType: 're_reservations',
+          relatedId: reservation.id,
+          basis: owedNow,
         });
         await dealManager.logAction(orgId, AGENT_NAME, customer.id, 'followup_scheduled_for_optimal_time',
           `scheduled for ${nextSlot}`);
@@ -167,6 +179,7 @@ async function run(orgId) {
       reservationIds: [reservation.id],
       relatedType: 're_reservations',
       relatedId: reservation.id,
+      basis: owedNow,
     });
 
     if (result?.status === 'sent') {
@@ -260,50 +273,13 @@ async function fileLegalStageTasks(orgId) {
 }
 
 // ── Inbound reply parsing ────────────────────────────────────────────────────
-const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+// What a reply says is decided by replyClassifier.js. Nothing a buyer writes changes
+// their escalation stage: only a missed payment does that (escalationService's sweep).
 
-function nextWeekday(fromDate, targetDow) {
-  const d = new Date(fromDate);
-  const diff = ((targetDow - d.getUTCDay()) + 7) % 7 || 7; // always the NEXT occurrence, never today
-  d.setUTCDate(d.getUTCDate() + diff);
-  return d.toISOString().slice(0, 10);
-}
-
-// Deliberately not a full NLP date parser — "I will pay Friday" and
-// "tomorrow" cover the overwhelming majority of how a Nigerian buyer
-// actually replies to a collections text. Anything not recognised defaults
-// to a week out rather than refusing to log a promise at all: a promise
-// with an approximate date is far more useful to a collections team than
-// no promise logged.
+// The date a message commits to, or null — never a guessed one.
 function extractPromisedDate(text, today = lagosToday()) {
-  const t = String(text || '').toLowerCase();
-  const base = new Date(`${today}T00:00:00Z`);
-  const addDays = (n) => new Date(base.getTime() + n * 86_400_000).toISOString().slice(0, 10);
-
-  if (/\btoday\b/.test(t)) return today;
-  if (/\btomorrow\b/.test(t)) return addDays(1);
-  if (/\bnext week\b/.test(t)) return addDays(7);
-
-  for (let dow = 0; dow < WEEKDAYS.length; dow += 1) {
-    if (new RegExp(`\\b${WEEKDAYS[dow]}\\b`).test(t)) return nextWeekday(base, dow);
-  }
-
-  // DD/MM or DD-MM, optionally with a year — "by 15/03" or "on 15-03-2026".
-  const explicit = /\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b/.exec(t);
-  if (explicit) {
-    const day = String(explicit[1]).padStart(2, '0');
-    const month = String(explicit[2]).padStart(2, '0');
-    const year = explicit[3] ? (explicit[3].length === 2 ? `20${explicit[3]}` : explicit[3]) : String(base.getUTCFullYear());
-    const candidate = `${year}-${month}-${day}`;
-    if (!Number.isNaN(Date.parse(candidate))) return candidate;
-  }
-
-  return addDays(7);
+  return findPromisedDate(text, today);
 }
-
-const WILL_PAY_RE = /\bi\s*('?ll| will)\s*pay\b|\bpay(ing)?\s+(on|by)\s/i;
-const ALREADY_PAID_RE = /\balready\s*paid\b|\bi\s*(have\s*)?paid\b|\bpayment\s*(has\s*been\s*)?sent\b/i;
-const CANNOT_PAY_RE = /\bcan\s*not\s*pay\b|\bcannot\s*pay\b|\bcan'?t\s*pay\b|\bunable\s*to\s*pay\b|\bwon'?t\s*be\s*able\s*to\s*pay\b/i;
 
 // Finds the buyer's nearest not-yet-paid installment across their active
 // plans — the one a promise or an "already paid" claim would sensibly refer
@@ -334,95 +310,100 @@ async function findNearestOpenSchedule(orgId, customerId) {
   return nearest ? { schedule: nearest, reservation: nearestReservation } : null;
 }
 
-async function fileVerificationTask(orgId, customer, reservation, messageText) {
+// One open task per title (migrations/013). A second message from the same buyer is added
+// to the open task rather than lost.
+async function fileReplyTask(orgId, reservation, title, note) {
   const { error } = await supabaseAdmin.from('re_tasks').insert({
     organization_id: orgId,
     assigned_to: null,
     related_reservation_id: reservation?.id || null,
-    title: `Verify payment claimed by ${customer.full_name} (WhatsApp)`,
-    notes: `Buyer says they have already paid: "${String(messageText || '').slice(0, 500)}". Check the bank statement / Paystack dashboard and record it if confirmed.`,
+    title,
+    notes: note,
     source: 'ai',
   });
-  if (error) console.warn('[collections-agent] could not file verification task:', error.message);
-}
-
-async function escalateToNextStage(orgId, reservation, customerId) {
-  const currentIndex = STAGES.findIndex((s) => s.key === (reservation.escalation_stage || 'none'));
-  const nextIndex = Math.min(currentIndex + 1, STAGES.length - 1);
-  if (nextIndex <= currentIndex) return; // already at the worst stage
-
-  const target = STAGES[nextIndex];
-  const { error } = await supabaseAdmin
-    .from('re_reservations')
-    .update({ escalation_stage: target.key, escalated_at: new Date().toISOString() })
-    .eq('id', reservation.id)
-    .eq('organization_id', orgId);
-  if (error) { console.warn('[collections-agent] could not escalate:', error.message); return; }
-
-  await auditSystem({
-    orgId,
-    actorKind: 'system',
-    action: 'reservation.escalated',
-    entityType: 're_reservations',
-    entityId: reservation.id,
-    summary: `Escalated from ${describeStage(STAGES[currentIndex]?.key).label} to ${target.label} — buyer told the WhatsApp bot they cannot pay`,
-    metadata: { from: STAGES[currentIndex]?.key, to: target.key, source: 'whatsapp_reply' },
-  });
-
-  // SECTION 1 (feature expansion) — outcome database, same reasoning as
-  // escalationService.sweepEscalations' own hook: whatever contact was most
-  // recently open for this buyer gets closed as 'escalated'.
-  if (customerId) {
-    await outcomes.closeMostRecentOpen(orgId, customerId, { outcomeType: 'escalated' });
-    // Decision Ledger — this is the SECOND of two sites that close
-    // 'escalated' outcomes (the other is escalationService.sweepEscalations'
-    // own sweep); this one covers an escalation reached via an inbound
-    // WhatsApp reply rather than the nightly sweep. Missing either site
-    // leaves that path's ledger rows open until the 30-day sweep wrongly
-    // marks them 'ignored'.
-    await decisionLedger.closeOutcome(orgId, customerId, { outcomeType: 'escalated' });
+  if (!error) return;
+  if (error.code !== '23505') {
+    console.warn('[collections-agent] could not file reply task:', error.message);
+    return;
   }
+  const { data: open } = await supabaseAdmin
+    .from('re_tasks').select('id, notes')
+    .eq('organization_id', orgId).eq('title', title).eq('source', 'ai').eq('status', 'open')
+    .limit(1).maybeSingle();
+  if (!open) return;
+  const { error: updateError } = await supabaseAdmin
+    .from('re_tasks')
+    .update({ notes: `${open.notes || ''}\n\n${note}`.slice(-4000) })
+    .eq('id', open.id).eq('organization_id', orgId);
+  if (updateError) console.warn('[collections-agent] could not add to reply task:', updateError.message);
 }
 
-// Called from whatsappBotService.handleInboundMessage for a buyer who has
-// at least one overdue installment, BEFORE the general 5-intent classifier.
-// Returns { handled: false } for anything that isn't one of these three
-// patterns, so the caller falls through to the mini-app intents as normal.
-async function parseReply(orgId, customer, text) {
-  const openSchedule = await findNearestOpenSchedule(orgId, customer.id);
+const quoted = (text) => `"${String(text || '').slice(0, 500)}"`;
 
-  if (WILL_PAY_RE.test(text) && openSchedule) {
-    const promisedDate = extractPromisedDate(text);
+// How this buyer can ask for a pause, said according to where a request of theirs stands.
+async function pauseAdvice(orgId, reservation) {
+  const { data: rows } = reservation
+    ? await supabaseAdmin
+        .from('re_hardship_requests').select('status')
+        .eq('organization_id', orgId).eq('reservation_id', reservation.id)
+    : { data: [] };
+  const statuses = (rows || []).map((r) => r.status);
+  if (statuses.includes('approved')) return 'A member of our team will contact you about your options.';
+  if (statuses.includes('pending')) return 'Your payment pause request is already with our team, and they will let you know the decision.';
+  return 'You can ask for a payment pause: open your buyer portal link and choose "Request payment pause". '
+    + 'If you do not have the link, our team will send it to you.';
+}
+
+// Called from whatsappBotService.handleInboundMessage before the general intent
+// classifier. Returns { handled: false } for a message that is not an answer about a
+// payment, so the mini-app intents take it as normal.
+async function parseReply(orgId, customer, text) {
+  const reply = classifyReply(text, lagosToday());
+  if (!reply.kind) return { handled: false };
+
+  const openSchedule = await findNearestOpenSchedule(orgId, customer.id);
+  const reservation = openSchedule?.reservation || null;
+
+  if (reply.kind === 'promise' && openSchedule) {
     await logPromise(orgId, {
       scheduleId: openSchedule.schedule.id,
-      promisedDate,
+      promisedDate: reply.date,
       spokeTo: customer.full_name,
-      notes: `Logged automatically from a WhatsApp reply: "${String(text).slice(0, 500)}"`,
+      notes: `Logged automatically from a WhatsApp reply: ${quoted(text)}`,
     });
-    await dealManager.logAction(orgId, AGENT_NAME, customer.id, 'promise_logged_from_reply', `promised ${promisedDate}`);
-    return { handled: true, reply: `Thank you ${customer.full_name}, we've noted that you'll pay by ${promisedDate}.` };
+    await dealManager.logAction(orgId, AGENT_NAME, customer.id, 'promise_logged_from_reply', `promised ${reply.date}`);
+    return { handled: true, reply: `Thank you ${customer.full_name}, we've noted that you'll pay by ${reply.date}.` };
   }
 
-  if (ALREADY_PAID_RE.test(text)) {
-    await fileVerificationTask(orgId, customer, openSchedule?.reservation, text);
+  if (reply.kind === 'already_paid') {
+    await fileReplyTask(orgId, reservation,
+      `Verify payment claimed by ${customer.full_name} (WhatsApp)`,
+      `Buyer says they have already paid: ${quoted(text)}. Check the bank statement / Paystack dashboard and record it if confirmed.`);
     await dealManager.logAction(orgId, AGENT_NAME, customer.id, 'verification_task_filed', 'filed');
     return { handled: true, reply: `Thanks ${customer.full_name}, we're checking our records and will confirm shortly.` };
   }
 
-  if (CANNOT_PAY_RE.test(text) && openSchedule?.reservation) {
-    await escalateToNextStage(orgId, openSchedule.reservation, customer.id);
-    await dealManager.logAction(orgId, AGENT_NAME, customer.id, 'escalated_from_reply', 'escalated');
-    return { handled: true, reply: `We understand, ${customer.full_name}. Your account has been flagged for a member of our team to follow up with you directly.` };
+  if (reply.kind === 'cannot_pay') {
+    await fileReplyTask(orgId, reservation,
+      `${customer.full_name} says they cannot pay (WhatsApp)`,
+      `Buyer's message: ${quoted(text)}. They were told how to ask for a payment pause. `
+        + 'Contact them; send their portal link if they need it.');
+    await dealManager.logAction(orgId, AGENT_NAME, customer.id, 'cannot_pay_task_filed', 'filed');
+    return { handled: true, reply: `We understand, ${customer.full_name}. ${await pauseAdvice(orgId, reservation)}` };
   }
 
-  return { handled: false };
+  // Unsure, or a dated commitment with nothing open to attach it to: a person reads it.
+  const why = reply.why || 'there is no open installment to attach it to';
+  await fileReplyTask(orgId, reservation,
+    `Reply to ${customer.full_name} about payment (WhatsApp)`,
+    `Buyer's message: ${quoted(text)}. No promise was recorded (${why}). `
+      + 'If they did commit to a date, record the promise from their payment page.');
+  await dealManager.logAction(orgId, AGENT_NAME, customer.id, 'reply_task_filed', 'filed');
+  return { handled: true, reply: `Thank you ${customer.full_name}, we've received your message and a member of our team will follow up with you.` };
 }
 
 module.exports = {
   run,
   parseReply,
   extractPromisedDate,
-  WILL_PAY_RE,
-  ALREADY_PAID_RE,
-  CANNOT_PAY_RE,
 };

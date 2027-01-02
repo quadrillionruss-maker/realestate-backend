@@ -252,6 +252,12 @@ async function run({ assert, test, testAsync, section, withFakeStore, atClock })
         alertRow('o4', 'outright', { status: 'overdue', due: YESTERDAY }),
         alertRow('p3', 'off_plan', { status: 'pending', due: IN_THREE }),
       ],
+      // The buyer and sale behind the one that may be texted: what is owed is read at send time.
+      re_customers: [{ id: 'cust-p3', organization_id: ORG, whatsapp_opt_out: false }],
+      re_reservations: [{
+        id: 'res-p3', organization_id: ORG, customer_id: 'cust-p3', status: 'reserved', property_type: 'off_plan',
+        re_installment_plans: [{ status: 'active', re_installment_schedule: [{ id: 'p3', due_date: IN_THREE, amount_due: 2_000_000, status: 'pending' }] }],
+      }],
     };
     let result;
     await withSenders(() => withFakeStore(tables, async () => { result = await alerts.remindUpcoming(ORG); }));

@@ -555,7 +555,8 @@ async function run({ assert, test, testAsync, section, withFakeStore, atClock })
     const { checkScheduledMessages } = require('../services/scheduledMessageService');
     const row = (id, customerId, extra = {}) => ({
       id, organization_id: ORG, customer_id: customerId, message: 'Reminder', status: 'pending',
-      scheduled_for: '2026-12-01T08:00:00Z', re_customers: tables0.re_customers.find((c) => c.id === customerId), ...extra,
+      // Written by a member of staff (so it is not re-checked as an automatic reminder).
+      scheduled_for: '2026-12-01T08:00:00Z', created_by: 'staff-1', re_customers: tables0.re_customers.find((c) => c.id === customerId), ...extra,
     });
     const tables0 = world({ whatsapp_automation_enabled: true });
     const tables = { ...tables0 };

@@ -7,14 +7,16 @@
 // key_metrics is entirely deterministic — computeKeyMetrics is a pure
 // function over the event list, never asked of the model, same rule every
 // other numeric figure in this feature expansion follows. summary_text is
-// the model's own prose, grounded in nothing but those events, with buyer
-// names tokenized the same way aiAssistantService.js already established
-// (createRefTokenizer/resolveRefsInText) — reused here, not reimplemented.
+// the model's own prose, grounded in nothing but those events. Buyers are
+// BUYER_N tokens, and every event line passes through the request's vault
+// (services/aiPrivacy.js) so a name, phone or email typed into a milestone
+// or note goes out as a code too.
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const timeline = require('./projectTimelineService');
 const aiUsage = require('./aiUsage');
-const { createRefTokenizer, resolveRefsInText } = require('./aiAssistantService');
+const aiPrivacy = require('./aiPrivacy');
+const { createRefTokenizer } = require('./aiAssistantService');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
@@ -137,7 +139,7 @@ async function requestNarrativeFromModel(projectName, metrics, eventLines) {
 // No model reachable — a factual readout of the metrics, same "the feature
 // degrades, it does not disappear" rule every other AI surface in this
 // product follows.
-function buildFallbackSummary(projectName, metrics) {
+function buildFallbackSummary(projectName, metrics, { aiOff = false } = {}) {
   const parts = [
     `${projectName} had ${metrics.total_buyers} buyer(s) and collected ₦${metrics.total_collected.toLocaleString('en-NG')} in total.`,
   ];
@@ -148,7 +150,9 @@ function buildFallbackSummary(projectName, metrics) {
   if (metrics.completion_days != null) {
     parts.push(`The project ran for approximately ${Math.round(metrics.completion_days / 30.44)} month(s) from first reservation to completion.`);
   }
-  parts.push('The AI model was unavailable, so this is a direct read of the recorded metrics rather than a written narrative.');
+  parts.push(aiOff
+    ? 'AI features are switched off for this workspace, so this is a direct read of the recorded metrics.'
+    : 'The AI model was unavailable, so this is a direct read of the recorded metrics rather than a written narrative.');
   return parts.join(' ');
 }
 
@@ -163,8 +167,10 @@ async function generateSummary(orgId, projectId) {
   // reads start to finish.
   const chronological = [...events].sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
   const metrics = computeKeyMetrics(chronological);
-  const tokenizer = createRefTokenizer();
-  const eventLines = chronological.map((e) => describeEventForModel(e, tokenizer));
+  const vault = await aiPrivacy.vaultOrNull(orgId, 'project-summary');
+  const tokenizer = vault || createRefTokenizer();
+  const described = chronological.map((e) => describeEventForModel(e, tokenizer));
+  const eventLines = vault ? described.map((line) => vault.scrub(line)) : described;
 
   let summaryText = null;
   let generatedBy = 'model';
@@ -173,8 +179,9 @@ async function generateSummary(orgId, projectId) {
   // #19 (C2-M5): the workspace's stored daily allowance (config/aiCaps.js), taken before the call.
   const quota = env.openai.apiKey ? await aiUsage.takeModelCall(orgId, 'project_summary') : null;
   if (env.openai.apiKey && !quota.allowed) lastError = new Error(`AI allowance: ${quota.reason}`);
+  if (env.openai.apiKey && quota.allowed && !vault) lastError = new Error('the buyer list could not be read, so nothing is sent to the model');
 
-  if (env.openai.apiKey && quota.allowed) {
+  if (env.openai.apiKey && quota.allowed && vault) {
     for (const delay of [0, 4_000]) {
       if (delay) await sleep(delay);
       try {
@@ -191,10 +198,10 @@ async function generateSummary(orgId, projectId) {
 
   if (lastError || !summaryText) {
     console.warn('[project-summary] falling back to a metrics readout:', lastError?.message);
-    summaryText = buildFallbackSummary(project.name, metrics);
+    summaryText = buildFallbackSummary(project.name, metrics, { aiOff: quota?.reason === 'ai_off' });
     generatedBy = 'fallback';
   } else {
-    summaryText = resolveRefsInText(summaryText, tokenizer.nameByRef);
+    summaryText = vault.restore(summaryText);
   }
 
   const { data, error } = await supabaseAdmin

@@ -18,6 +18,7 @@ const crypto = require('crypto');
 const env = require('../config/env');
 const { supabaseAdmin } = require('../middleware/orgContext');
 const aiUsage = require('./aiUsage');
+const aiPrivacy = require('./aiPrivacy');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = env.openai.briefModel;
@@ -61,8 +62,11 @@ function keywordSentiment(text) {
   return 'neutral';
 }
 
-async function classifySentiment(text) {
-  if (!env.openai.apiKey) return keywordSentiment(text);
+// A buyer's message goes out only through a vault (services/aiPrivacy.js), which
+// replaces names, phone numbers and emails with codes. Without one it is read by
+// keyword here and nothing is sent.
+async function classifySentiment(text, { vault = null } = {}) {
+  if (!env.openai.apiKey || !vault) return keywordSentiment(text);
 
   try {
     const response = await fetch(OPENAI_URL, {
@@ -77,7 +81,7 @@ async function classifySentiment(text) {
             content: 'You classify the emotional tone of a property buyer\'s message for a Nigerian real estate '
               + 'developer. Always call classify_sentiment exactly once.',
           },
-          { role: 'user', content: String(text || '').slice(0, 1000) },
+          { role: 'user', content: vault.scrub(String(text || '')).slice(0, 1000) },
         ],
         tools: [{ type: 'function', function: CLASSIFY_FUNCTION }],
         tool_choice: { type: 'function', function: { name: 'classify_sentiment' } },
@@ -111,12 +115,15 @@ async function classifyAndCache(text, { orgId = null } = {}) {
   // #19 (C2-M5): a cache miss costs a model call, counted against the workspace's stored
   // daily allowance (config/aiCaps.js). Past it, the keyword reading is used and NOT
   // cached, so the same text is read by the model once there is allowance again.
+  let vault = null;
   if (env.openai.apiKey) {
     const quota = await aiUsage.takeModelCall(orgId, 'sentiment');
     if (!quota.allowed) return keywordSentiment(text);
+    vault = await aiPrivacy.vaultOrNull(orgId, 'sentiment');
+    if (!vault) return keywordSentiment(text);
   }
 
-  const sentiment = await classifySentiment(text);
+  const sentiment = await classifySentiment(text, { vault });
 
   // Best-effort — a cache write failing must not stop the classification
   // itself from being used and stored on the buyer's own record.

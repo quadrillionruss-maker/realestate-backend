@@ -22,7 +22,9 @@ const sentimentService = require('./sentimentService');
 const pushService = require('./pushService');
 const featureUsage = require('./featureUsageService');
 const aiUsage = require('./aiUsage');
+const aiPrivacy = require('./aiPrivacy');
 const { nairaDecimals } = require('../utils/money');
+const { isWithdrawn } = require('../config/documentTypes');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 
@@ -178,8 +180,12 @@ async function gatherOrgState(orgId) {
   // buildFallbackBrief and the rest of this file need it and never talk to
   // a third party. refByCustomerId resolves the model's response back to a
   // real name afterwards — see requestBriefFromModel.
+  // The vault (services/aiPrivacy.js) owns the codes, so a buyer has the same one in the
+  // structured rows and in any free text about them. Null when the buyer list cannot be
+  // read: the brief is then written by rule, and nothing is sent.
+  const vault = await aiPrivacy.vaultOrNull(orgId, 're-brief');
   const refByCustomerId = new Map();
-  const nameByRef = new Map();
+  const nameByRef = vault ? vault.nameByRef : new Map();
   // TASK 2.5 — the other direction of refByCustomerId, so a buyer mentioned
   // in the brief's prose or listed as a risk/follow-up can be resolved back
   // to their real id and opened in a drawer. Built at the same point as
@@ -193,7 +199,9 @@ async function gatherOrgState(orgId) {
     if (!customer?.id) return null;
     let ref = refByCustomerId.get(customer.id);
     if (!ref) {
-      ref = `BUYER_${refByCustomerId.size + 1}`;
+      ref = vault
+        ? vault.refFor(customer.id, customer.full_name || 'Unknown buyer')
+        : `BUYER_${refByCustomerId.size + 1}`;
       refByCustomerId.set(customer.id, ref);
       nameByRef.set(ref, customer.full_name || 'Unknown buyer');
       idByRef.set(ref, customer.id);
@@ -281,7 +289,8 @@ async function gatherOrgState(orgId) {
       ...p,
       customer_ref: refByName.get(String(p.customer_name || '').toLowerCase()) || null,
     })),
-    pendingDocuments: (documents.data || []).map((d) => {
+    // A withdrawn document type cannot be issued, so it is not "waiting to be issued".
+    pendingDocuments: (documents.data || []).filter((d) => !isWithdrawn(d.doc_type)).map((d) => {
       const customer = d.re_reservations?.re_customers || null;
       return {
         id: d.id,
@@ -313,6 +322,8 @@ async function gatherOrgState(orgId) {
     overdueAmountByRef,
     overdueCountByRef,
     maxDaysLateByRef,
+    // Never sent: what replaces names, phones and emails on the way out and puts them back.
+    vault,
   };
 }
 
@@ -473,6 +484,8 @@ function buildFallbackBrief(state) {
         customer_id: c.customer_id,
         customer_phone: c.customer_phone,
         reservation_id: c.reservation_id,
+        // What the draft was written about: checked again before it is sent.
+        overdue_amount: c.amount,
         whatsapp_draft: draftFor(c),
         email_subject: c.stage.key === 'reminder'
           ? `Outstanding ${t.noun} — ${c.unit_number ? `Unit ${c.unit_number}` : t.theirUnit}`
@@ -590,41 +603,53 @@ function isRetryable(err) {
 
 // Everywhere a buyer's real name would have gone in the payload, the data
 // instead carries a customer_ref token (BUYER_1, BUYER_2…) — see
-// gatherOrgState. Buyer names, phone numbers and emails never leave this
-// server: OpenAI never receives them, only opaque per-buyer tokens, and
-// resolveRefs() maps the model's response back to real names once it
-// returns. This is why the schema asks for customer_ref rather than
-// customer_name, and why the system prompt tells the model to write that
-// same token directly into a drafted message where a name would go.
+// gatherOrgState. The name, phone and email columns are dropped, and the free
+// text staff or buyers typed (activity notes, "spoke to") goes through the
+// vault (services/aiPrivacy.js), which replaces the names, phone numbers and
+// email addresses it recognises with codes. It recognises the workspace's own
+// buyers and any phone or email; it cannot recognise a nickname or a person the
+// workspace has no record of. resolveRefs() puts the words back once the model
+// answers.
 function sanitizeStateForModel(state) {
   const stripPII = (row) => {
     const { customer_name, customer_phone, customer_email, ...rest } = row;
     return rest;
   };
-  return {
+  const scrub = (value) => (state.vault ? state.vault.scrubDeep(value) : value);
+  return scrub({
     today: state.today,
     overdue: state.overdue.map(stripPII),
     upcomingWeek: state.upcomingWeek.map(stripPII),
     pendingDocuments: state.pendingDocuments.map(stripPII),
-    promises: state.promises.map(stripPII),
-    recentActivities: (state.recentActivities || []).map(stripPII),
-  };
+    // "spoke to" is free text naming a person, often the buyer, sometimes someone the
+    // workspace has no record of. It is sent only when it is nothing but a buyer's code.
+    promises: state.promises.map((row) => {
+      const { spoke_to: spokeTo, ...rest } = stripPII(row);
+      const code = state.vault && spokeTo ? state.vault.scrub(spokeTo) : '';
+      return /^BUYER_\d+$/.test(code) ? { ...rest, spoke_to: code } : rest;
+    }),
+    // Without a vault there is nothing to scrub with, so the notes are not included at all.
+    recentActivities: (state.recentActivities || []).map(stripPII)
+      .map((row) => (state.vault ? row : { ...row, notes: null })),
+  });
 }
 
-// The other half of the boundary above: the model only ever knows a buyer as
-// BUYER_3, so it can only ever hand back BUYER_3 — in the structured
+// The other half of the boundary above: a buyer on record is sent as BUYER_3
+// (services/aiPrivacy.js says what it cannot catch), so the model hands back BUYER_3 — in the structured
 // customer_ref fields, and (per the system prompt) written directly into
 // whatsapp_draft/email_draft/email_subject/recommendation titles where a
 // name belongs. This resolves every one of those back to the real name
 // before the brief is stored or shown to anyone.
 function resolveRefs(
   brief, nameByRef, idByRef = new Map(), phoneByRef = new Map(),
-  overdueAmountByRef = new Map(), overdueCountByRef = new Map(), maxDaysLateByRef = new Map()
+  overdueAmountByRef = new Map(), overdueCountByRef = new Map(), maxDaysLateByRef = new Map(),
+  vault = null
 ) {
   const nameFor = (ref) => nameByRef.get(ref) || 'this buyer';
   const replaceRefs = (text) => {
     if (typeof text !== 'string') return text;
-    let out = text;
+    // The vault also knows the NAME_, PHONE_ and EMAIL_ codes.
+    let out = vault ? vault.restore(text) : text;
     for (const [ref, name] of nameByRef) out = out.replace(new RegExp(`\\b${ref}\\b`, 'g'), name);
     return out;
   };
@@ -643,6 +668,7 @@ function resolveRefs(
     missed_count: overdueCountByRef.get(customer_ref) || 0,
     days_late: maxDaysLateByRef.get(customer_ref) || 0,
     ...rest,
+    reason: replaceRefs(rest.reason),
   }));
 
   const follow_ups = (brief.follow_ups || []).map(({ customer_ref, ...rest }) => ({
@@ -650,6 +676,8 @@ function resolveRefs(
     customer_id: idByRef.get(customer_ref) || null,
     customer_phone: phoneByRef.get(customer_ref) || null,
     ...rest,
+    // What the draft was written about: checked again before it is sent.
+    overdue_amount: overdueAmountByRef.get(customer_ref) || 0,
     whatsapp_draft: replaceRefs(rest.whatsapp_draft),
     email_subject: replaceRefs(rest.email_subject),
     email_draft: replaceRefs(rest.email_draft),
@@ -664,6 +692,7 @@ function resolveRefs(
 }
 
 async function requestBriefFromModel(state) {
+  if (!state.vault) throw new Error('the buyer list could not be read, so nothing is sent to the model');
   const promptState = sanitizeStateForModel(state);
   const response = await fetch(OPENAI_URL, {
     method: 'POST',
@@ -696,8 +725,8 @@ async function requestBriefFromModel(state) {
             'stage) — never fewer, regardless of how minor some of them individually seem. Prioritisation belongs in ' +
             'the ORDER of the array and in `risks`/`recommendations`, never in leaving a buyer out of follow_ups ' +
             'entirely.\n\n' +
-            // Buyer names never reach this prompt (see sanitizeStateForModel) —
-            // each row carries customer_ref instead (e.g. BUYER_3). Without this
+            // Rows carry customer_ref instead of a name (e.g. BUYER_3) — see
+            // sanitizeStateForModel. Without this
             // paragraph the model either invents a name to fill the gap or
             // leaves drafts addressed to nobody; told what the token is FOR, it
             // uses it exactly like a name and the real one is substituted back
@@ -707,7 +736,9 @@ async function requestBriefFromModel(state) {
             'as given in the customer_ref field of your output. Where a buyer\'s name would naturally appear inside ' +
             'a drafted message (a greeting, a recommendation title), write their customer_ref token there instead, ' +
             'exactly as given — e.g. "Dear BUYER_3," — it will be replaced with their real name automatically ' +
-            'before anyone reads it. Never invent a name, and never leave a customer_ref field blank.\n\n' +
+            'before anyone reads it. Never invent a name, and never leave a customer_ref field blank. ' +
+            'Tokens such as NAME_1, PHONE_1 and EMAIL_1 in notes stand for other details that are withheld; ' +
+            'copy them exactly if you need to refer to them.\n\n' +
             // Without this the model writes one tone for everybody: the same
             // warm nudge to a buyer one week late and to one eight months in
             // arrears. Both are wrong, and expensively so.
@@ -777,7 +808,7 @@ async function requestBriefFromModel(state) {
 
   return resolveRefs(
     parsed, state.nameByRef, state.idByRef, state.phoneByRef,
-    state.overdueAmountByRef, state.overdueCountByRef, state.maxDaysLateByRef
+    state.overdueAmountByRef, state.overdueCountByRef, state.maxDaysLateByRef, state.vault
   );
 }
 
@@ -860,9 +891,12 @@ async function generateDailyBrief(orgId) {
     generatedBy = 'fallback';
   } else if (!quota.allowed) {
     brief = buildFallbackBrief(state);
-    brief.model_error = quota.reason === 'daily_cap'
-      ? "This workspace's AI allowance for today is used up."
-      : 'The AI allowance could not be checked.';
+    // Switched off is a choice, not an error: no "the model failed" line for it.
+    if (quota.reason !== 'ai_off') {
+      brief.model_error = quota.reason === 'daily_cap'
+        ? "This workspace's AI allowance for today is used up."
+        : 'The AI allowance could not be checked.';
+    }
     brief.fallback_reason = quota.reason;
     generatedBy = 'fallback';
   } else {

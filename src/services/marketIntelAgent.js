@@ -148,7 +148,11 @@ async function generateReport(orgId) {
   } else if (!(quota = await aiUsage.takeModelCall(orgId, 'market_intel')).allowed) {
     // #19 (C2-M5): the workspace's stored daily allowance (config/aiCaps.js).
     report = buildFallback();
-    report.model_error = quota.reason === 'daily_cap' ? "This workspace's AI allowance for today is used up." : 'The AI allowance could not be checked.';
+    if (quota.reason === 'ai_off') {
+      report.summary = 'AI features are switched off for this workspace, so no market signals were generated this week.';
+    } else {
+      report.model_error = quota.reason === 'daily_cap' ? "This workspace's AI allowance for today is used up." : 'The AI allowance could not be checked.';
+    }
     generatedBy = 'fallback';
   } else {
     try {

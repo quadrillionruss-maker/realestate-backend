@@ -271,7 +271,7 @@ async function recommendPlan(req) {
   // allowance used up (#19), or the model failing.
   const fallbackReason = generatedBy !== 'fallback' ? null
     : !env.openai.apiKey ? 'not_configured'
-      : quota && !quota.allowed && quota.reason === 'daily_cap' ? 'daily_cap' : 'model_error';
+      : quota && !quota.allowed && ['daily_cap', 'ai_off'].includes(quota.reason) ? quota.reason : 'model_error';
   return { ...data, fallback_reason: fallbackReason };
 }
 

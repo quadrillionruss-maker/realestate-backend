@@ -25,6 +25,7 @@ const { audit } = require('./auditService');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const { lagosDateOf, lagosDayStartInstant, addDays } = require('../utils/lagosTime');
 
+const aiSettings = require('./aiSettings');
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
 const PAGE = 1000;
 const CHUNK = 200;
@@ -467,6 +468,8 @@ async function narration(req, now = new Date()) {
   try {
     if (isOwnRecordsOnly(req.orgRole)) return off;   // the text is about the whole workspace
     if (!(await getSettings(req.orgId)).ai_narration) return off;
+    // The workspace's switch for all AI features comes first (services/aiSettings.js).
+    if (!(await aiSettings.isEnabled(req.orgId))) return off;
     if (!narrating.has(req.orgId)) {
       const run = (async () => {
         const { daily } = await snapshotOrg(req.orgId, { now });

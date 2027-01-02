@@ -103,7 +103,7 @@ async function sentTodayCount(orgId, customerId, now = new Date()) {
 }
 
 // Holds one message for the end of the window. Returns the row's id and when it goes.
-async function hold({ orgId, customerId, channel, subject = null, body, template = null, relatedType = null, relatedId = null, capped = false, now = new Date(), settings }) {
+async function hold({ orgId, customerId, channel, subject = null, body, template = null, relatedType = null, relatedId = null, capped = false, basis = null, now = new Date(), settings }) {
   const sendAt = quietEndsAt(now, settings);
   const { data, error } = await supabaseAdmin
     .from('re_scheduled_messages')
@@ -119,6 +119,8 @@ async function hold({ orgId, customerId, channel, subject = null, body, template
       related_id: relatedId,
       source: 'quiet_hours',
       capped: Boolean(capped),
+      // What the message was written about, checked again before it goes (reminderCheck.js).
+      ...(basis ? { basis } : {}),
     })
     .select('id')
     .single();
@@ -130,7 +132,7 @@ async function hold({ orgId, customerId, channel, subject = null, body, template
 //   { action: 'send', log }   go ahead; `log` goes on the re_notifications row
 //   { action: 'held', ... }   held for the end of the window
 //   { action: 'capped' }      over the daily cap; the caller logs a skip
-// `automation` is { capped, cleared }. cleared: the sweep sending a held message
+// `automation` is { capped, cleared, basis }. cleared: the sweep sending a held message
 // (already past the window — never held twice).
 async function guard({ orgId, customerId, channel, subject, body, template, relatedType, relatedId, automation, now = new Date() }) {
   if (!automation || !orgId || !customerId) return { action: 'send', log: {} };
@@ -147,7 +149,7 @@ async function guard({ orgId, customerId, channel, subject, body, template, rela
 
   if (!automation.cleared && isQuietAt(now, settings)) {
     const held = await hold({ orgId, customerId, channel, subject, body, template, relatedType, relatedId,
-      capped: automation.capped, now, settings });
+      capped: automation.capped, basis: automation.basis || null, now, settings });
     return { action: 'held', ...held };
   }
   if (automation.capped && (await sentTodayCount(orgId, customerId, now)) >= DAILY_CAP) {

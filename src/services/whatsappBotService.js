@@ -25,6 +25,7 @@ const { isOutright } = require('./saleKind');
 const collectionsAgent = require('./collectionsAgent');
 const sentimentService = require('./sentimentService');
 const aiUsage = require('./aiUsage');
+const aiPrivacy = require('./aiPrivacy');
 const { nairaDecimals } = require('../utils/money');
 
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
@@ -43,9 +44,9 @@ const asArray = (value) => (Array.isArray(value) ? value : value ? [value] : [])
 
 // ── Intent classification ───────────────────────────────────────────────────
 // OpenAI function calling, forced to call classify_intent — the model has no
-// choice but to return one of the five names, never free text. No buyer PII
-// leaves this call: only the raw message text, which the buyer themselves
-// just sent to this number.
+// choice but to return one of the five names, never free text. The message
+// goes out through a vault (services/aiPrivacy.js): names, phone numbers and
+// email addresses the buyer typed are replaced with codes.
 const CLASSIFY_FUNCTION = {
   name: 'classify_intent',
   description: "Classify a property buyer's WhatsApp message into exactly one intent.",
@@ -99,6 +100,8 @@ async function classifyIntent(text, { orgId = null } = {}) {
   // #19 (C2-M5): every inbound message would otherwise be a model call nobody bounds. The
   // workspace's stored daily allowance (config/aiCaps.js); past it, the keyword reading.
   if (!(await aiUsage.takeModelCall(orgId, 'whatsapp_intent')).allowed) return keywordIntent(text);
+  const vault = await aiPrivacy.vaultOrNull(orgId, 'whatsapp-bot');
+  if (!vault) return keywordIntent(text);
 
   try {
     const response = await fetch(OPENAI_URL, {
@@ -113,7 +116,7 @@ async function classifyIntent(text, { orgId = null } = {}) {
             content: "You classify a property buyer's WhatsApp message for a Nigerian real estate developer. "
               + 'Always call classify_intent exactly once. If genuinely unclear, choose speak_to_agent.',
           },
-          { role: 'user', content: String(text || '').slice(0, 1000) },
+          { role: 'user', content: vault.scrub(String(text || '')).slice(0, 1000) },
         ],
         tools: [{ type: 'function', function: CLASSIFY_FUNCTION }],
         tool_choice: { type: 'function', function: { name: 'classify_intent' } },

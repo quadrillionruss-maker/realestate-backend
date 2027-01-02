@@ -377,7 +377,7 @@ async function runSmallBatchBTests({ assert, test, testAsync, section, withFakeS
     const DOC = 'dddddddd-0000-4000-8000-000000000021';
     const CUST = 'cccccccc-0000-4000-8000-000000000021';
     const world = (d = {}, c = {}) => ({
-      re_documents: [{ id: DOC, organization_id: ORG_A, doc_type: 'deed_of_assignment', status: 'generated', signed_at: null, superseded_at: null, deleted_at: null, re_reservations: { customer_id: CUST }, ...d }],
+      re_documents: [{ id: DOC, organization_id: ORG_A, doc_type: 'subscriber_agreement', status: 'generated', signed_at: null, superseded_at: null, deleted_at: null, re_reservations: { customer_id: CUST }, ...d }],
       re_customers: [{ id: CUST, organization_id: ORG_A, portal_token_version: 4, erasure_partial_at: null, anonymised_at: null, deleted_at: null, ...c }],
     });
     const code = async (p) => { try { await p; return 'ok'; } catch (e) { return e.statusCode; } };
@@ -609,6 +609,7 @@ async function runAiAllowanceTests({ assert, testAsync, section, withFakeStore }
   const env = require('../config/env');
   const { supabaseAdmin } = require('../middleware/orgContext');
   const aiUsage = require('../services/aiUsage');
+  const aiSettings = require('../services/aiSettings');
   const { AI_DAILY_CAPS, AI_USAGE_KINDS } = require('../config/aiCaps');
   const calls = [];
   // On supabaseAdmin itself: it inherits rpc from supabaseRaw, but an earlier test may have
@@ -617,7 +618,11 @@ async function runAiAllowanceTests({ assert, testAsync, section, withFakeStore }
     calls.length = 0;
     const own = Object.getOwnPropertyDescriptor(supabaseAdmin, 'rpc');
     supabaseAdmin.rpc = async (name, args) => { calls.push({ name, args }); return answer(name, args); };
+    // The allowance is about the count, so the workspace has AI switched on here.
+    const realIsEnabled = aiSettings.isEnabled;
+    aiSettings.isEnabled = async () => true;
     try { return await fn(); } finally {
+      aiSettings.isEnabled = realIsEnabled;
       if (own) Object.defineProperty(supabaseAdmin, 'rpc', own); else delete supabaseAdmin.rpc;
     }
   };
@@ -741,7 +746,7 @@ async function runSigningTests({ assert, testAsync, section, withFakeStore }) {
   const tokenOf = (url) => url.split('#token=')[1];
   const world = (docExtra = {}, custExtra = {}) => ({
     re_documents: [{
-      id: DOC, organization_id: ORG_A, doc_type: 'deed_of_assignment', status: 'generated', storage_path: 'x/1.pdf',
+      id: DOC, organization_id: ORG_A, doc_type: 'subscriber_agreement', status: 'generated', storage_path: 'x/1.pdf',
       version: 1, signed_at: null, superseded_at: null, deleted_at: null,
       re_reservations: { id: 'r1', re_customers: { id: CUST, full_name: 'Ada Buyer', portal_token_version: 0 }, re_units: {}, re_installment_plans: [] },
       ...docExtra,

@@ -5,6 +5,8 @@
 // processes cannot both take the last call. It answers:
 //
 //   { allowed: true }                          make the call
+//   { allowed: false, reason: 'ai_off' }       the workspace has not switched AI features on
+//                                              (services/aiSettings.js); nothing is counted
 //   { allowed: false, reason: 'daily_cap' }    today's allowance for this kind is used up
 //   { allowed: false, reason: 'unavailable' }  the count could not be taken (a database
 //                                              error): fail closed, the rule-based answer
@@ -20,6 +22,7 @@
 const { supabaseAdmin } = require('../middleware/orgContext');
 const { lagosDateOf } = require('../utils/lagosTime');
 const { AI_DAILY_CAPS } = require('../config/aiCaps');
+const aiSettings = require('./aiSettings');
 
 let warnedMissing = false;
 
@@ -35,6 +38,7 @@ async function takeModelCall(orgId, kind, { now = new Date() } = {}) {
     return { allowed: false, reason: 'unavailable' };
   }
   if (!orgId) return { allowed: false, reason: 'unavailable' };
+  if (!(await aiSettings.isEnabled(orgId))) return { allowed: false, reason: 'ai_off' };
   try {
     const { data, error } = await supabaseAdmin.rpc('re_ai_usage_take', {
       p_org: orgId, p_kind: kind, p_day: lagosDateOf(now), p_limit: limit,

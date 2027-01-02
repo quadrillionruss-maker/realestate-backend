@@ -1183,8 +1183,8 @@ async function runQuietHoursTests({ assert, test, testAsync, section, atClock })
 
   test('C2-L1 who is automated: agents and overdue texts are capped; referral, construction and campaign sends count but are not capped; receipts, bot replies and the survey pass nothing', () => {
     const src = (f) => fs.readFileSync(path.join(__dirname, '..', 'services', f), 'utf8');
-    assert.match(src('dealManager.js'), /automation: \{ capped: true \}/);
-    assert.match(src('overdueAlerts.js'), /customerId: customer\.id,[\s\S]{0,200}automation: \{ capped: true \}/);
+    assert.match(src('dealManager.js'), /automation: \{ capped: true\b/);
+    assert.match(src('overdueAlerts.js'), /customerId: customer\.id,[\s\S]{0,200}automation: \{ capped: true\b/);
     assert.strictEqual((src('referralService.js').match(/automation: \{ capped: false \}/g) || []).length, 2);
     assert.match(src('constructionService.js'), /automation: \{ capped: false \}/);
     assert.strictEqual((src('campaignService.js').match(/automation: CAMPAIGN_AUTOMATION/g) || []).length, 3);

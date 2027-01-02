@@ -85,7 +85,7 @@ const {
 } = require('../services/documentService');
 const { INTENTS, keywordIntent } = require('../services/whatsappBotService');
 const {
-  extractPromisedDate, WILL_PAY_RE, ALREADY_PAID_RE, CANNOT_PAY_RE,
+  extractPromisedDate,
 } = require('../services/collectionsAgent');
 const { requestPause, computeHardshipRecommendation } = require('../services/hardshipService');
 const { scale: projectHealthScale, WARNING_THRESHOLD, CRITICAL_THRESHOLD } = require('../services/projectHealthService');
@@ -4607,18 +4607,16 @@ test('keywordIntent defaults to speak_to_agent for a genuinely unclear message',
 // writes the database, sends via notificationService, or calls OpenAI.
 section('SECTION 11 — v2 agents');
 
-test('collectionsAgent: WILL_PAY_RE / ALREADY_PAID_RE / CANNOT_PAY_RE match the phrasings they are meant to, and nothing else', () => {
-  assert.ok(WILL_PAY_RE.test('I will pay on Friday'));
-  assert.ok(WILL_PAY_RE.test("I'll pay by the 15th"));
-  assert.strictEqual(WILL_PAY_RE.test('what is my balance'), false);
-
-  assert.ok(ALREADY_PAID_RE.test('I have already paid this'));
-  assert.ok(ALREADY_PAID_RE.test('I paid yesterday'));
-  assert.strictEqual(ALREADY_PAID_RE.test('I will pay tomorrow'), false);
-
-  assert.ok(CANNOT_PAY_RE.test('I cannot pay this month'));
-  assert.ok(CANNOT_PAY_RE.test("I can't pay right now"));
-  assert.strictEqual(CANNOT_PAY_RE.test('I will pay Friday'), false);
+test('replyClassifier: the phrasings it is meant to read, and nothing else', () => {
+  const { classifyReply } = require('../services/replyClassifier');
+  const kind = (text) => classifyReply(text, '2026-01-01').kind;
+  assert.strictEqual(kind('I will pay on Friday'), 'promise');
+  assert.strictEqual(kind("I'll pay by the 15th"), 'promise');
+  assert.strictEqual(kind('what is my balance'), null);
+  assert.strictEqual(kind('I have already paid this'), 'already_paid');
+  assert.strictEqual(kind('I paid yesterday'), 'already_paid');
+  assert.strictEqual(kind('I cannot pay this month'), 'cannot_pay');
+  assert.strictEqual(kind("I can't pay right now"), 'cannot_pay');
 });
 
 test('collectionsAgent.extractPromisedDate recognises tomorrow, a weekday name, and an explicit date', () => {
@@ -4628,8 +4626,8 @@ test('collectionsAgent.extractPromisedDate recognises tomorrow, a weekday name, 
   assert.strictEqual(extractPromisedDate('I will pay by 15/03', '2026-01-01'), '2026-03-15');
 });
 
-test('collectionsAgent.extractPromisedDate defaults to a week out when no date is recognised', () => {
-  assert.strictEqual(extractPromisedDate('I will pay soon, please be patient', '2026-01-01'), '2026-01-08');
+test('collectionsAgent.extractPromisedDate gives no date rather than a guessed one', () => {
+  assert.strictEqual(extractPromisedDate('I will pay soon, please be patient', '2026-01-01'), null);
 });
 
 test('collectionsAgent.extractPromisedDate never resolves a weekday to today itself', () => {
@@ -12804,7 +12802,7 @@ async function runCronHardeningTests() {
     assert.strictEqual(pkg.scripts.test, 'node scripts/run-tests.js');
     assert.ok(!/&&/.test(pkg.scripts.test));
     const { SUITES } = require('../../scripts/run-tests');
-    assert.deepStrictEqual(SUITES.map(([name]) => name), ['syntax', 'logic', 'controls', 'portal-links', 'logo', 'pdf-names', 'pay-link', 'funnel', 'velocity', 'brand', 'plans', 'cron', 'guards', 'amounts', 'finance', 'schema-guard', 'function-privileges', 'schema']);
+    assert.deepStrictEqual(SUITES.map(([name]) => name), ['syntax', 'logic', 'controls', 'portal-links', 'logo', 'pdf-names', 'pay-link', 'buyer-safety', 'funnel', 'velocity', 'brand', 'plans', 'cron', 'guards', 'amounts', 'finance', 'schema-guard', 'function-privileges', 'schema']);
     for (const [, file] of SUITES) assert.ok(nodeFs.existsSync(path.join(__dirname, '..', '..', file)), file);
     assert.strictEqual(pkg.scripts['test:schema'], 'node src/test/schema.test.js', 'each suite is still runnable alone');
     assert.strictEqual(pkg.scripts['test:cron'], 'node src/test/cron.test.js');

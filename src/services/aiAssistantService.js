@@ -2,20 +2,15 @@
 // AI assistant feature expansion. "Archta Intelligence": a conversational
 // question-answering assistant over a workspace's own real data.
 //
-// ── Buyer privacy — the same boundary aiBrief.js already draws ───────────
-// aiBrief.js's own header is explicit: "Buyer names, phone numbers and
-// emails never leave this server: OpenAI never receives them, only opaque
-// per-buyer tokens" (customer_ref, e.g. BUYER_3), resolved back to real
-// names only once the model's response is back in this process. The
-// commissioning spec for this assistant asks it to "name specific buyers"
-// in its answers — that is about what the OWNER reads, not about what
-// OpenAI receives, so this file follows the exact same ref/resolve
-// convention aiBrief already established rather than inventing a second,
-// laxer one: every buyer anywhere in the context sent to the model is a
-// BUYER_N token; buildAnswer() below replaces every token in the model's
-// own reply with the real name before anyone sees it. Project and sales
-// rep names are not tokenized — aiBrief's own stripPII() does not touch
-// them either, since neither is a buyer's personal data.
+// ── Buyer privacy — the same boundary aiBrief.js draws ──────────────────
+// Buyers in the context are BUYER_N tokens, and everything else that goes
+// out — the typed question, earlier turns of the chat, saved project
+// summaries — passes through the request's vault (services/aiPrivacy.js),
+// which replaces the buyers' names and any phone number or email address
+// with codes. The real words are put back into the reply before anyone sees
+// it. The vault cannot recognise a nickname, a misspelling or a person the
+// workspace has no record of; see aiPrivacy.js. Project and sales rep names
+// are not buyers' personal data and are sent as they are.
 //
 // ── Context, not a raw database connection ───────────────────────────────
 // "Do not give the model raw unrestricted database access" — every number
@@ -34,6 +29,7 @@ const commissions = require('./commissionService');
 const escrow = require('./escrowService');
 const outcomes = require('./outcomeService');
 const aiUsage = require('./aiUsage');
+const aiPrivacy = require('./aiPrivacy');
 const recoveryPlaybook = require('./recoveryPlaybookService');
 const { nairaDecimals } = require('../utils/money');
 
@@ -319,7 +315,9 @@ const SYSTEM_PROMPT =
   'confidence reflects how much data actually supports the answer, not how confident your prose sounds — few ' +
   'records or a narrow date range means low or medium, never high. Do not wrap it in a code fence, do not label ' +
   'it, and do not mention this JSON block anywhere in the prose above it. If the answer is not grounded in ' +
-  'quantifiable data at all (a definitional question, a request for general advice), omit the block entirely.';
+  'quantifiable data at all (a definitional question, a request for general advice), omit the block entirely. ' +
+  'Tokens such as NAME_1, PHONE_1 and EMAIL_1 stand for personal details that are withheld; copy them exactly ' +
+  'if you need to refer to them.';
 
 // Below this many supporting records, a caveat is enforced regardless of
 // whether the model remembered to add one.
@@ -383,11 +381,12 @@ function isRetryable(err) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function requestAnswerFromModel(question, context, history) {
+// `context` arrives already scrubbed; the question and the earlier turns are scrubbed here.
+async function requestAnswerFromModel(question, context, history, vault) {
   const messages = [
     { role: 'system', content: SYSTEM_PROMPT },
-    ...history.slice(-MAX_CONVERSATION_HISTORY).map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '').slice(0, 2000) })),
-    { role: 'user', content: `CONTEXT DATA (JSON):\n${JSON.stringify(context)}\n\nQUESTION: ${question}` },
+    ...history.slice(-MAX_CONVERSATION_HISTORY).map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: vault.scrub(String(m.content || '')).slice(0, 2000) })),
+    { role: 'user', content: `CONTEXT DATA (JSON):\n${JSON.stringify(context)}\n\nQUESTION: ${vault.scrub(String(question || ''))}` },
   ];
 
   const response = await fetch(OPENAI_URL, {
@@ -411,7 +410,7 @@ async function requestAnswerFromModel(question, context, history) {
 // aiBrief's own fallback follows, answered from the exact same context
 // object the model would have read, just without the model's own prose
 // stitching it together.
-function buildFallbackAnswer(context) {
+function buildFallbackAnswer(context, { aiOff = false } = {}) {
   const lines = [
     `Collections this month: ${naira(context.collections.this_month)} (last month: ${naira(context.collections.last_month)}).`
       + (context.collections.this_month_of_which_in_escrow > 0
@@ -421,12 +420,15 @@ function buildFallbackAnswer(context) {
   if (context.buyers_needing_attention?.length) {
     lines.push(`Highest payment stress: ${context.buyers_needing_attention[0].customer_ref} (${context.buyers_needing_attention[0].payment_stress}).`);
   }
-  lines.push('The AI model was unavailable, so this is a direct read of the current numbers rather than a written answer — try asking again shortly for a fuller response.');
+  lines.push(aiOff
+    ? 'AI features are switched off for this workspace, so this is a direct read of the current numbers. The owner can switch them on in Settings.'
+    : 'The AI model was unavailable, so this is a direct read of the current numbers rather than a written answer — try asking again shortly for a fuller response.');
   return lines.join(' ');
 }
 
 async function askAssistant(orgId, userId, question, conversationHistory = []) {
-  const tokenizer = createRefTokenizer();
+  const vault = await aiPrivacy.vaultOrNull(orgId, 'ai-assistant');
+  const tokenizer = vault || createRefTokenizer();
   const category = detectQuestionCategory(question);
   // Lazy require — projectSummaryService itself requires this file (for
   // createRefTokenizer/resolveRefsInText), so a top-level require here
@@ -445,8 +447,11 @@ async function askAssistant(orgId, userId, question, conversationHistory = []) {
     // nothing relevant to add.
     projectSummaries.findMentionedProjectSummaries(orgId, question).catch(() => []),
   ]);
-  const context = { ...base, ...categoryContext, question_category: category };
-  if (mentionedProjects.length) context.completed_project_history = mentionedProjects;
+  const gathered = { ...base, ...categoryContext, question_category: category };
+  if (mentionedProjects.length) gathered.completed_project_history = mentionedProjects;
+  // One scrubbed copy: what is sent, what is stored with the answer, and what the
+  // fallback reads.
+  const context = vault ? vault.scrubDeep(gathered) : gathered;
 
   let answerText = null;
   let tokensUsed = null;
@@ -465,12 +470,15 @@ async function askAssistant(orgId, userId, question, conversationHistory = []) {
 
   if (env.openai.apiKey && !quota.allowed) {
     lastError = new Error(`AI allowance: ${quota.reason}`);
-    fallbackReason = quota.reason === 'daily_cap' ? 'daily_cap' : 'model_error';
+    fallbackReason = ['daily_cap', 'ai_off'].includes(quota.reason) ? quota.reason : 'model_error';
+  } else if (env.openai.apiKey && !vault) {
+    lastError = new Error('the buyer list could not be read, so nothing is sent to the model');
+    fallbackReason = 'model_error';
   } else if (env.openai.apiKey) {
     for (let attempt = 0; attempt < RETRY_DELAYS_MS.length; attempt += 1) {
       if (RETRY_DELAYS_MS[attempt]) await sleep(RETRY_DELAYS_MS[attempt]);
       try {
-        const result = await requestAnswerFromModel(question, context, conversationHistory);
+        const result = await requestAnswerFromModel(question, context, conversationHistory, vault);
         answerText = result.text;
         tokensUsed = result.tokensUsed;
         lastError = null;
@@ -488,7 +496,7 @@ async function askAssistant(orgId, userId, question, conversationHistory = []) {
 
   if (lastError || !answerText) {
     console.warn('[ai-assistant] falling back to a direct data readout:', lastError?.message);
-    answerText = buildFallbackAnswer(context);
+    answerText = buildFallbackAnswer(context, { aiOff: fallbackReason === 'ai_off' });
     generatedBy = 'fallback';
     if (!fallbackReason) fallbackReason = 'model_error';
   }
@@ -500,7 +508,9 @@ async function askAssistant(orgId, userId, question, conversationHistory = []) {
   // deterministic prose never contains one, so this naturally no-ops
   // (confidence stays null) for that path without a separate branch.
   const { answer: answerWithoutConfidence, confidence } = extractConfidenceBlock(answerText);
-  const resolvedAnswer = resolveRefsInText(answerWithoutConfidence, tokenizer.nameByRef);
+  const restore = (text) => (vault ? vault.restore(text) : resolveRefsInText(text, tokenizer.nameByRef));
+  const resolvedAnswer = restore(answerWithoutConfidence);
+  if (confidence?.caveat) confidence.caveat = restore(confidence.caveat);
 
   // RECOMMENDATION FEEDBACK — the inserted row's own id is returned to the
   // caller as conversation_id so a later POST /ai/feedback vote can be

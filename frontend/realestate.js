@@ -3085,6 +3085,8 @@
   // resolve for whoever is looking at this chat.
   var AI_NOT_CONFIGURED_MESSAGE = 'Archta Intelligence is not yet configured. Contact your administrator.';
   // #19: the workspace has used today's allowance of answers (counted on the server).
+  // The owner has not turned AI on (Settings): no retry will change that.
+  var AI_OFF_MESSAGE = 'AI features are off for this workspace. The owner can turn them on in Settings.';
   var AI_DAILY_LIMIT_MESSAGE = 'Archta Intelligence has answered as many questions as this workspace can ask today. It will answer again tomorrow.';
 
   var AI_ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>';
@@ -3301,6 +3303,8 @@
       // resolve on a retry.
       var fallbackMessage = result.fallback_reason === 'not_configured'
         ? AI_NOT_CONFIGURED_MESSAGE
+        : result.fallback_reason === 'ai_off'
+          ? AI_OFF_MESSAGE
         : result.fallback_reason === 'daily_cap'
           ? AI_DAILY_LIMIT_MESSAGE
           : AI_UNAVAILABLE_MESSAGE;

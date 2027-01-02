@@ -22,7 +22,8 @@ const notify = require('./notificationService');
 const { mapWithConcurrency } = require('../utils/concurrency');
 const outcomes = require('./outcomeService');
 const { isInstallmentPlan } = require('./saleKind');
-const { nairaDecimals } = require('../utils/money');
+const { nairaDecimals, toNaira } = require('../utils/money');
+const reminderCheck = require('./reminderCheck');
 
 // Termii calls, one per buyer — a developer with a couple hundred buyers
 // three days from due plus a couple hundred who just missed used to send
@@ -253,12 +254,18 @@ async function remindUpcoming(orgId) {
       ? `Unit ${reservation.re_units.unit_number}`
       : 'your unit';
 
+    // What is owed NOW on this installment (part-payments taken off), and whether the buyer
+    // has since been waived or paused, promised a date, opted out or had the sale cancelled.
+    const verdict = await reminderCheck.checkPayment(orgId, { customerId: customer.id, scheduleId: row.id });
+    if (!verdict.ok) return;
+    const owed = toNaira(verdict.owedKobo);
+
     // The deadline is stated the way the system applies it — "30 Jul 2026 by
     // 6pm" — so a buyer is never held to a cutoff nobody told them about.
     const body = kind === 'upcoming'
-      ? `${company}: a friendly reminder that ${naira(row.amount_due)} for ${where} is due `
+      ? `${company}: a friendly reminder that ${naira(owed)} for ${where} is due `
         + `${describeDue(row.due_date)}. Thank you.`
-      : `${company}: we have not yet received ${naira(row.amount_due)} for ${where}, which was due `
+      : `${company}: we have not yet received ${naira(owed)} for ${where}, which was due `
         + `${describeDue(row.due_date)}. If you have already paid, please ignore this message.`;
 
     const result = await notify.sendSms({
@@ -270,7 +277,7 @@ async function remindUpcoming(orgId) {
       relatedId: row.id,
       // Audit C2-L1: a reminder is an automated nudge — held in quiet hours, capped per day.
       customerId: customer.id,
-      automation: { capped: true },
+      automation: { capped: true, basis: { owed_kobo: verdict.owedKobo, due_date: row.due_date } },
     });
     if (result.status === 'sent') {
       sent += 1;

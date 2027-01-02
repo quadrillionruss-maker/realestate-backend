@@ -120,6 +120,10 @@ async function seedEvalWorkspace() {
     schedAlpha: crypto.randomUUID(), schedBravoPaid: crypto.randomUUID(), schedBravoOverdue: crypto.randomUUID(), schedCharlie: crypto.randomUUID(),
   };
 
+  // The made-up workspace has AI features on, or the run would only test the fallback.
+  await must(supabaseRaw.from('re_org_settings')
+    .upsert({ organization_id: EVAL_ORG_ID, ai_enabled: true }, { onConflict: 'organization_id' }));
+
   await must(supabaseRaw.from('re_projects').insert([
     { id: ids.projectA, organization_id: EVAL_ORG_ID, name: 'Eval Gardens Phase 1', status: 'active' },
     { id: ids.projectB, organization_id: EVAL_ORG_ID, name: 'Eval Heights', status: 'active' },

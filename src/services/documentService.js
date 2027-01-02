@@ -29,6 +29,9 @@ const projectTimeline = require('./projectTimelineService');
 // BALANCE — see that file's own header).
 const { contractValue } = require('./restructureService');
 const { nairaDecimals } = require('../utils/money');
+// The deed of assignment and the power of attorney are no longer issued or sent for
+// signature. Rows and files that already exist stay readable.
+const { isWithdrawn, withdrawnMessage } = require('../config/documentTypes');
 
 // AUDIT FIX (F8) — picks the plan actually still in force. A restructured
 // reservation carries more than one re_installment_plans row (the old one,
@@ -371,6 +374,7 @@ async function buildLegalDocumentHtml(orgId, doc, branding, { signed = false } =
 // whatever the link says (loadSigningContext), and the signature itself is a
 // conditional write, so two submissions at once cannot both sign.
 function issueSigningUrl(doc, customer = null) {
+  if (isWithdrawn(doc.doc_type)) return null; // no link for a type that is no longer issued
   if (!env.appUrl) return null; // no known frontend host to build a usable link against
   const token = jwt.sign(
     { did: doc.id, org: doc.organization_id, v: Number(customer?.portal_token_version || 0) },
@@ -415,6 +419,7 @@ async function loadSigningContext(token) {
   if (!SIGNABLE_DOC_TYPES.includes(doc.doc_type)) {
     throw signingRefusal('This document type does not support e-signature.', 400);
   }
+  if (isWithdrawn(doc.doc_type)) throw signingRefusal(withdrawnMessage(doc.doc_type), 410);
   // Read before anything else about the document: a signed or replaced version
   // says so plainly rather than "not valid".
   if (doc.signed_at || doc.status === 'signed') throw signingRefusal('This document has already been signed.', 409);
@@ -449,6 +454,7 @@ async function staffSigningLink(orgId, documentId) {
   if (error) throw error;
   if (!doc) return { notFound: true };
   if (!SIGNABLE_DOC_TYPES.includes(doc.doc_type)) throw signingRefusal('This document type does not support e-signature.', 400);
+  if (isWithdrawn(doc.doc_type)) throw signingRefusal(withdrawnMessage(doc.doc_type), 410);
   if (doc.signed_at || doc.status === 'signed') throw signingRefusal('This document has already been signed.', 409);
   if (doc.superseded_at || doc.status === 'superseded') throw signingRefusal('This version has been replaced; use the newest one.', 409);
   if (!SIGNABLE_STATUSES.includes(doc.status)) throw signingRefusal('Generate the document before sending it for signature.', 409);
@@ -556,7 +562,7 @@ function deliveryOutcome(result) {
 
 async function notifySigningLink(orgId, doc, signingUrl) {
   const delivery = { email: 'none', email_reason: null, whatsapp: 'none', whatsapp_reason: null };
-  if (!signingUrl) return delivery;
+  if (!signingUrl || isWithdrawn(doc.doc_type)) return delivery;
   const customer = doc.re_reservations?.re_customers;
   if (!customer) return delivery;
 
@@ -615,6 +621,7 @@ async function notifySigningLink(orgId, doc, signingUrl) {
 async function generateDocument(orgId, documentId, { pdfPool } = {}) {
   const doc = await loadDocumentContext(orgId, documentId);
   if (!doc) return { notFound: true };
+  if (isWithdrawn(doc.doc_type)) return { withdrawn: true, docType: doc.doc_type };
 
   // Receipts have their own template and their own idempotency (one per
   // payment), so they are rendered by receiptService. Required lazily: the two
@@ -770,7 +777,8 @@ async function sweepExpiredDocuments() {
 
   let filed = 0;
 
-  await mapWithConcurrency(data || [], SWEEP_CONCURRENCY, async (doc) => {
+  // No "regenerate it" task for a type that can no longer be generated.
+  await mapWithConcurrency((data || []).filter((d) => !isWithdrawn(d.doc_type)), SWEEP_CONCURRENCY, async (doc) => {
     const buyerName = doc.re_reservations?.re_customers?.full_name || 'a buyer';
     const unit = doc.re_reservations?.re_units;
     const unitLabel = unit?.unit_number

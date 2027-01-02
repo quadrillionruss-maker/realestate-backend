@@ -31,6 +31,7 @@ const quietHours = require('../services/quietHoursService');
 const automation = require('../services/whatsappAutomationService');
 const outrightSale = require('../services/outrightSaleService');
 const outrightConfig = require('../config/outrightSale');
+const aiSettings = require('../services/aiSettings');
 const router = express.Router();
 
 const SETTINGS_COLUMNS = `organization_id, company_name, logo_url, address, phone, website, registration_number,
@@ -425,6 +426,30 @@ router.put('/security', requirePermission('security.require2fa'), async (req, re
 // ── Quiet hours (audit C2-L1, migrations/133) ─────────────────────────────
 // The window in which no automated message reaches a buyer (held to its end instead).
 // Read with settings; changed with settings.write, like every other notification setting.
+// The switch for every AI feature (services/aiSettings.js), off by default. Only the
+// owner may change it: it decides whether workspace data is sent to a third party.
+router.get('/ai', requirePermission('settings.read'), async (req, res, next) => {
+  try {
+    res.json({ ai_enabled: await aiSettings.isEnabled(req.orgId) });
+  } catch (e) { next(e); }
+});
+
+router.put('/ai', requirePermission('settings.write'), async (req, res, next) => {
+  try {
+    const enabled = req.body?.ai_enabled;
+    if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'ai_enabled must be true or false.' });
+    const result = await aiSettings.setEnabled(req.orgId, enabled);
+    audit(req, {
+      action: 'ai_settings.updated',
+      entityType: 're_org_settings',
+      entityId: req.orgId,
+      summary: `AI features switched ${enabled ? 'on' : 'off'}`,
+      metadata: result,
+    });
+    res.json(result);
+  } catch (e) { next(e); }
+});
+
 router.get('/quiet-hours', requirePermission('settings.read'), async (req, res, next) => {
   try {
     const value = await quietHours.settingsFor(req.orgId);

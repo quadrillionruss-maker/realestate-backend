@@ -167,6 +167,13 @@ const REQUIRED_SCHEMA = [
     },
     functions: ['re_create_branch'],
   },
+  {
+    n: 138,
+    file: '138_ai_switch_and_queue_basis.sql',
+    tables: {},
+    columns: { re_org_settings: ['ai_enabled'], re_scheduled_messages: ['basis', 'cancel_reason'] },
+    functions: [],
+  },
 ];
 
 module.exports = { FIRST_CHECKED_MIGRATION, REQUIRED_SCHEMA };

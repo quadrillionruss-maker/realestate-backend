@@ -373,7 +373,9 @@ async function generateForecast(orgId) {
     generatedBy = 'fallback';
   } else if (!quota.allowed) {
     forecast = resolveRefs(buildFallbackForecast(state), state.nameByProjectRef);
-    forecast.model_error = quota.reason === 'daily_cap' ? "This workspace's AI allowance for today is used up." : 'The AI allowance could not be checked.';
+    if (quota.reason !== 'ai_off') {
+      forecast.model_error = quota.reason === 'daily_cap' ? "This workspace's AI allowance for today is used up." : 'The AI allowance could not be checked.';
+    }
     generatedBy = 'fallback';
   } else {
     try {
