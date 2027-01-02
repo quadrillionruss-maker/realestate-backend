@@ -1,0 +1,121 @@
+[
+  {
+    "name": "dashboard",
+    "bigW": 1600,
+    "bigH": 1075,
+    "smallW": 800,
+    "smallH": 538
+  },
+  {
+    "name": "at-risk",
+    "bigW": 1600,
+    "bigH": 1075,
+    "smallW": 800,
+    "smallH": 538
+  },
+  {
+    "name": "payments",
+    "bigW": 1600,
+    "bigH": 1075,
+    "smallW": 800,
+    "smallH": 538
+  },
+  {
+    "name": "customers",
+    "bigW": 1600,
+    "bigH": 1075,
+    "smallW": 800,
+    "smallH": 538
+  },
+  {
+    "name": "reservations",
+    "bigW": 1600,
+    "bigH": 1075,
+    "smallW": 800,
+    "smallH": 538
+  },
+  {
+    "name": "projects",
+    "bigW": 1600,
+    "bigH": 700,
+    "smallW": 800,
+    "smallH": 350
+  },
+  {
+    "name": "units",
+    "bigW": 1600,
+    "bigH": 1075,
+    "smallW": 800,
+    "smallH": 538
+  },
+  {
+    "name": "intelligence",
+    "bigW": 1600,
+    "bigH": 1075,
+    "smallW": 800,
+    "smallH": 538
+  },
+  {
+    "name": "reports",
+    "bigW": 1600,
+    "bigH": 800,
+    "smallW": 800,
+    "smallH": 400
+  },
+  {
+    "name": "tasks",
+    "bigW": 1600,
+    "bigH": 1075,
+    "smallW": 800,
+    "smallH": 538
+  },
+  {
+    "name": "schedule",
+    "bigW": 1600,
+    "bigH": 1075,
+    "smallW": 800,
+    "smallH": 538
+  },
+  {
+    "name": "m-dashboard",
+    "bigW": 780,
+    "bigH": 1300,
+    "smallW": 780,
+    "smallH": 1300
+  },
+  {
+    "name": "m-at-risk",
+    "bigW": 780,
+    "bigH": 1200,
+    "smallW": 780,
+    "smallH": 1200
+  },
+  {
+    "name": "m-schedule",
+    "bigW": 780,
+    "bigH": 1688,
+    "smallW": 780,
+    "smallH": 1688
+  },
+  {
+    "name": "dashboard-main",
+    "bigW": 1305,
+    "bigH": 788,
+    "smallW": 800,
+    "smallH": 483
+  },
+  {
+    "name": "m-schedule-panel",
+    "bigW": 780,
+    "bigH": 1450,
+    "smallW": 780,
+    "smallH": 1450
+  },
+  {
+    "name": "schedule-panel",
+    "bigW": 725,
+    "bigH": 1045,
+    "smallW": 725,
+    "smallH": 1045
+  }
+]
