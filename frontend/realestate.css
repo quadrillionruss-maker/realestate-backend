@@ -81,7 +81,7 @@
   --on-accent:    #fff;
 
   /* The one surface that stays dark — the sidebar and the gate's brand
-     panel, matched to sup.png's own deep navy so the login page and the
+     panel, matched to sup.webp's own deep navy so the login page and the
      app shell read as one product rather than two different dark blues. */
   --sidebar-bg:          #0B1F2E;
   --sidebar-line:        rgba(255, 255, 255, 0.08);
@@ -224,12 +224,12 @@ button { cursor: pointer; background: none; border: none; padding: 0; }
 /* THIRD rebuild of this panel. The first two hand-built the blueprint
    composition (guides, mark, coordinates, compasses, floor plan, scale
    bar, headline) as individually-positioned CSS/SVG pieces, chasing a
-   reference image element-by-element across several rounds. sup.png is
+   reference image element-by-element across several rounds. sup.webp is
    that composition already finished — headline and blurb baked into the
    pixels — so the panel is now just that one image, full-bleed. Nothing
    here is recreated in CSS or SVG.
 
-   background-size:cover: sup.png was re-exported at 1351x1164 (~1.16:1)
+   object-fit:cover: the art was re-exported at 1351x1164 (~1.16:1)
    specifically to match this panel's own on-screen ratio — .gate gives
    this section 1.15 of 2fr, and with height pinned to the full viewport
    that ratio is roughly (0.575 * window width) : window height, which
@@ -254,12 +254,25 @@ button { cursor: pointer; background: none; border: none; padding: 0; }
    gets; sticky is what lets the panel stay in view, at that same fixed
    size, while a taller form scrolls past it rather than stretching it. */
 .gate-brand {
-  background: var(--sidebar-bg) url('./sup.png') center / cover no-repeat;
+  background: var(--sidebar-bg);
   position: sticky;
   top: 0;
   height: 100vh;
   height: 100dvh;
 }
+
+/* Hidden until fully downloaded (.is-loaded), so it never paints in strips. */
+.gate-brand-art {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: left center;
+  opacity: 0;
+  transition: opacity .35s ease;
+}
+.gate-brand-art.is-loaded { opacity: 1; }
 
 /* Desktop hides this: the full brand panel is already on the left, and two
    wordmarks on one screen is a mistake. It exists for the mobile breakpoint,

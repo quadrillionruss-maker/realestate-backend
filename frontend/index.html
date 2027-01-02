@@ -69,11 +69,15 @@
        hand-built the blueprint (guides, mark, coordinates, compasses, floor
        plan, scale bar, headline) as positioned CSS/SVG pieces reproducing a
        reference image element-by-element. That reference now IS the panel —
-       sup.png is the complete composition (logo, headline, blurb and all,
+       sup.webp is the complete composition (logo, headline, blurb and all,
        baked into the pixels), so this section is just that one image,
-       full-bleed, with no DOM to recreate any part of it. See .gate-brand
-       in realestate.css for the background-image itself. -->
-  <section class="gate-brand" role="img" aria-label="Archta. Every plot, every naira, on record. Nothing about a sale lives anywhere else."></section>
+       full-bleed, with no DOM to recreate any part of it. It stays invisible
+       until it has arrived whole (wireGate), so a slow network shows plain
+       navy and never half a picture. loading="lazy" keeps phones, where the
+       panel is hidden, from downloading it. -->
+  <section class="gate-brand" role="img" aria-label="Archta. Every plot, every naira, on record. Nothing about a sale lives anywhere else.">
+    <img class="gate-brand-art" id="gate-brand-art" src="./sup.webp" alt="" width="1351" height="1164" loading="lazy">
+  </section>
 
   <section class="gate-form-wrap">
     <!-- Item 13 — no longer a stamp: the rotated rust box, its border and

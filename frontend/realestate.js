@@ -1463,6 +1463,11 @@
   }
 
   function wireGate() {
+    var art = el('gate-brand-art');
+    var showArt = function () { art.classList.add('is-loaded'); };
+    if (art.complete && art.naturalWidth) showArt();
+    else art.addEventListener('load', showArt);
+
     el('tab-login').addEventListener('click', function () { showGateForm('form-login'); });
     el('tab-register').addEventListener('click', function () { showGateForm('form-register'); });
     el('link-to-register').addEventListener('click', function () { showGateForm('form-register'); });
