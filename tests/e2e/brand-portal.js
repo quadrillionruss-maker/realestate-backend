@@ -32,7 +32,7 @@ const http = require('http');
 const zlib = require('zlib');
 const crypto = require('crypto');
 const { quiesce } = require('./support/quiesce'); // wait for background work before deleting (support/quiesce.js)
-const { approveIfPending } = require('./support/signupApproval');
+const { approveIfPending, ensureTeam } = require('./support/signupApproval');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
@@ -221,7 +221,7 @@ async function assertGone({ db, userIds, orgIds, emails }) {
     const owner2 = await register('owner2', 'Bravo Realty');
     for (const key of ['director', 'rep', 'collections', 'documentation']) await register(key, 'Member Co');
     for (const [who, name] of [[owner, 'Alpha Estates'], [owner2, 'Bravo Realty']]) {
-      const team = must(await api('POST', '/re/settings/team', { token: who.token, body: { name } }), `create workspace ${name}`);
+      const team = must(await ensureTeam(api, who.token, name), `create workspace ${name}`);
       if (team.token) who.token = team.token;
     }
     const orgOf = async (who) => {

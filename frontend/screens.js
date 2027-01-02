@@ -12154,6 +12154,14 @@
           : '<button class="btn-quiet" id="btn-make-team">Turn this into a team</button>',
       }) +
 
+      (team.is_team && team.team && R.can('settings.write')
+        ? card('Team name',
+            '<p class="muted mb-2">Your staff see this in the workspace list and on invitations. ' +
+              'The company name printed for buyers is on the Workspace tab.</p>' +
+            '<p><strong>' + esc(team.team.name) + '</strong></p>',
+            { actions: '<button class="btn-quiet" id="btn-rename-team">Rename</button>' })
+        : '') +
+
       card('Sales reps', table(
         [{ label: 'Rep' }, { label: 'Email', hideMobile: true }, { label: 'Commission', num: true }, { label: 'Status' }, { label: '' }],
         reps,
@@ -12176,6 +12184,28 @@
       ), { flush: true, actions: R.ctl('rep.write', '<button class="btn-quiet" id="btn-add-rep">Add a rep</button>') });
 
     wireLogoUpload(view, '/settings/logo');
+
+    // Bound before the awaits below, so the button works as soon as it is on screen.
+    var renameTeam = R.qs('#btn-rename-team', view);
+    if (renameTeam) {
+      renameTeam.addEventListener('click', function () {
+        R.modal({
+          title: 'Rename the team',
+          body:
+            '<div class="field"><label for="tm-rename">Team name</label>' +
+              '<input class="input" id="tm-rename" name="name" required maxlength="120" value="' + esc(team.team.name) + '"></div>',
+          submitLabel: 'Save name',
+          onSubmit: async function (form, close) {
+            await api.patch('/settings/team', R.values(form));
+            close();
+            await R.refreshWorkspaces();
+            toast('Team renamed.', 'ok');
+            R.reload();
+          },
+        });
+      });
+    }
+
     if (R.can('security.require2fa')) await securityCard(view);
 
     R.onClick(view, '[data-branch-perms]', async function (button) {

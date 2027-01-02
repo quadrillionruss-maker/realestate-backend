@@ -26,7 +26,7 @@ const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
 const { quiesce } = require('./support/quiesce'); // wait for background work before deleting (support/quiesce.js)
-const { approveIfPending } = require('./support/signupApproval');
+const { approveIfPending, ensureTeam } = require('./support/signupApproval');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
@@ -187,7 +187,7 @@ async function assertGone({ userIds, orgIds, emails, groupId }) {
       people[key] = { email, id, token: reg.token };
     };
     const makeTeam = async (ownerKey, name) => {
-      const team = must(await api('POST', '/re/settings/team', { token: people[ownerKey].token, body: { name } }), 'create workspace');
+      const team = must(await ensureTeam(api, people[ownerKey].token, name), 'create workspace');
       if (team.token) people[ownerKey].token = team.token;
       const me = must(await api('GET', '/auth/me', { token: people[ownerKey].token }), 'me');
       const id = (me.workspaces || []).find((w) => w.is_current)?.team_id || me.workspaces?.[0]?.team_id;

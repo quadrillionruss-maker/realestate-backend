@@ -8083,6 +8083,14 @@ function check(name, cond, detail) {
     const reblock = await failure(() => q(`insert into re_signup_blocks (email_hash, reason) values ($1,'again')`, [hash('rejectee-134@example.com')]));
     check('134: a lifted block stays as history and the address can be blocked again', !reblock, reblock && reblock.message);
 
+    // The approval then makes the workspace a team (signupService.makeTeam): the settings, the
+    // pilot plan and its ledger entry, written under the account's id, all move with it.
+    const [{ r: made }] = await asRole('service_role', () => q(`select re_convert_solo_to_team($1,'Applicant Co',null) as r`, [applicant]));
+    const under = async (t, org) => (await q(`select count(*)::int as n from ${t} where organization_id = $1`, [org]))[0].n;
+    check('134+111: an approved applicant converts to a team, and the pilot plan and its ledger move with it',
+      (await under('re_subscriptions', made.team_id)) === 1 && (await under('re_subscription_changes', made.team_id)) === 1
+        && (await under('re_subscriptions', applicant)) === 0 && (await under('re_subscription_changes', applicant)) === 0, JSON.stringify(made));
+
     for (const role of ['anon', 'authenticated']) {
       const call = await failure(() => asRole(role, () => q(`select re_decide_signup($1,'approved',null,null,null,'x')`, [rejectee])));
       check(`134: ${role} cannot call re_decide_signup`, call && /permission denied/i.test(call.message), call && call.message);

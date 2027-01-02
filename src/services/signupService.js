@@ -24,6 +24,7 @@ const env = require('../config/env');
 const { supabaseRaw } = require('../middleware/orgContext');
 const notify = require('./notificationService');
 const { normalizeEmail } = require('./authService');
+const { cleanedLine } = require('../utils/typedLine');
 
 const STATUSES = Object.freeze(['approved', 'pending', 'rejected', 'invited']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -278,6 +279,52 @@ async function summary() {
   return { available: true, pending: count || 0, notify: { configured: !problem, problem, undelivered } };
 }
 
+// ── A team by default ───────────────────────────────────────────────────────
+// An approved sign-up's workspace becomes a team at once (migrations/111, the same database
+// function Settings → "Turn this into a team" calls), so staff can be invited and branches
+// added without a conversion later. Done at APPROVAL, not at sign-up: middleware/signupGate.js
+// lets every team member through, so a team made at sign-up would skip the approval.
+// Never throws — the approval has already happened, and a solo workspace still works.
+async function makeTeam(userId) {
+  try {
+    const { data: person, error: pErr } = await supabaseRaw.from('users')
+      .select('company_name, full_name').eq('id', userId).maybeSingle();
+    if (pErr) throw pErr;
+    const { data: solo, error: sErr } = await supabaseRaw.from('re_org_settings')
+      .select('company_name, logo_url').eq('organization_id', userId).maybeSingle();
+    if (sErr) throw sErr;
+
+    const company = cleanedLine(person && person.company_name);
+    const fullName = cleanedLine(person && person.full_name);
+    const name = company || (fullName ? `${fullName}'s workspace` : 'My workspace');
+
+    const { data, error } = await supabaseRaw.rpc('re_convert_solo_to_team', {
+      p_user: userId, p_name: name, p_logo_url: (solo && solo.logo_url) || null,
+    });
+    if (error) {
+      if (/TEAM_ALREADY_EXISTS/.test(error.message || '')) return { created: false, reason: 'already in a team' };
+      throw error;
+    }
+
+    // The function writes the team's name onto the letterhead. A stand-in name must not end up
+    // on a buyer's receipt: the letterhead stays what the person gave, or empty.
+    const letterhead = (solo && solo.company_name) || company || null;
+    if (letterhead !== name) {
+      const { error: lErr } = await supabaseRaw.from('re_org_settings')
+        .update({ company_name: letterhead }).eq('organization_id', data.team_id);
+      if (lErr) console.warn('[signup] the letterhead name could not be restored:', lErr.message);
+    }
+    await logAdminAction('signup.team_created', {
+      targetOrgId: data.team_id, summary: `Approved workspace created as the team "${name}"`,
+      metadata: { user_id: userId },
+    });
+    return { created: true, team_id: data.team_id };
+  } catch (err) {
+    console.warn('[signup] the approved workspace could not be made a team:', err.message);
+    return { created: false, reason: err.message };
+  }
+}
+
 // ── Admin: the decision ─────────────────────────────────────────────────────
 function applicantEmail(decision) {
   const signIn = env.appUrl ? `Sign in at ${env.appUrl} to start setting it up.` : 'Sign in to Archta to start setting it up.';
@@ -325,12 +372,14 @@ async function decide({ userId, decision, reason, actor }) {
     throw error;
   }
 
+  const team = decision === 'approved' ? await makeTeam(userId) : null;
+
   // The applicant is told, if email can reach them. Under their own workspace, so it shows in
   // that workspace's activity like any other email it was sent. The reason is not included.
   const mail = applicantEmail(decision);
   let sent = { status: 'failed', reason: 'not attempted' };
   try {
-    sent = await notify.sendEmail({ orgId: userId, to: user.email, subject: mail.subject, text: mail.text, html: mail.html, template: `signup_${decision}` });
+    sent = await notify.sendEmail({ orgId: (team && team.team_id) || userId, to: user.email, subject: mail.subject, text: mail.text, html: mail.html, template: `signup_${decision}` });
   } catch (err) {
     sent = { status: 'failed', reason: err.message };
   }
@@ -343,6 +392,7 @@ async function decide({ userId, decision, reason, actor }) {
     user_id: userId,
     decision,
     plan_assigned: Boolean(data && data.plan_assigned),
+    ...(team ? { team_created: team.created, ...(team.created ? { team_id: team.team_id } : { team_reason: team.reason }) } : {}),
     applicant_email: sent.status,
     ...(sent.status === 'sent' ? {} : { applicant_email_reason: String(sent.reason || '') }),
   };

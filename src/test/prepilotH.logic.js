@@ -77,7 +77,107 @@ async function run(helpers) {
   runThrottleTests(helpers);
   await runDecisionTests(helpers);
   await runAdminRouteTests(helpers);
+  await runTeamByDefaultTests(helpers);
   runBrowserSourceTests(helpers);
+}
+
+// ── A team by default, and renaming it ────────────────────────────────────────
+async function runTeamByDefaultTests({ assert, testAsync, section }) {
+  section('An approved sign-up becomes a team; the owner can rename it');
+  const notify = require('../services/notificationService');
+  const signups = require('../services/signupService');
+  const U = '33333333-3333-4333-8333-333333333333';
+  const T = '44444444-4444-4444-8444-444444444444';
+
+  // The converter as migration 111 behaves towards the letterhead: it writes the team's name on it.
+  const fixture = ({ company = null, fullName = 'Ada Obi', letterhead = company, convert } = {}) => {
+    const args = [];
+    const db = fakeDb({
+      users: [{ id: U, email: 'ada@example.com', signup_status: 'pending', company_name: company, full_name: fullName }],
+      re_org_settings: [{ organization_id: U, company_name: letterhead, logo_url: null }],
+      re_signup_requests: [{ id: 'r1', user_id: U, email: 'ada@example.com', decision: null }],
+      re_admin_actions: [],
+    }, { rpc: {
+      re_decide_signup: (a) => ({ decision: a.p_decision, plan_assigned: a.p_decision === 'approved' }),
+      re_convert_solo_to_team: (a, t) => {
+        args.push(a);
+        if (convert) return convert(a, t);
+        t.re_org_settings.forEach((r) => { if (r.organization_id === U) { r.organization_id = T; r.company_name = a.p_name; } });
+        return { team_id: T, rows: 1, moved: {} };
+      },
+    } });
+    return { db, args };
+  };
+  const decide = async (db, decision = 'approved', reason) => {
+    const sent = [];
+    let result;
+    await patched(notify, { sendEmail: async (m) => { sent.push(m); return { status: 'sent' }; } },
+      () => withEnv({ db }, async () => { result = await signups.decide({ userId: U, decision, reason }); }));
+    return { result, sent };
+  };
+
+  await testAsync('approval makes the team, named after the company, and the applicant is emailed in it', async () => {
+    const { db, args } = fixture({ company: '  Obi   Homes ' });
+    const { result, sent } = await decide(db);
+    assert.deepStrictEqual([result.team_created, result.team_id, sent[0].orgId], [true, T, T]);
+    assert.deepStrictEqual([args[0].p_user, args[0].p_name], [U, 'Obi Homes']);
+    assert.deepStrictEqual(db.tables.re_admin_actions.map((a) => [a.action, a.target_org_id]), [['signup.team_created', T]]);
+  });
+
+  await testAsync('with no company name the team gets a stand-in, and the letterhead a buyer reads stays empty', async () => {
+    const named = fixture();
+    await decide(named.db);
+    assert.strictEqual(named.args[0].p_name, "Ada Obi's workspace");
+    assert.strictEqual(named.db.tables.re_org_settings[0].company_name, null);
+    const nameless = fixture({ fullName: null });
+    await decide(nameless.db);
+    assert.strictEqual(nameless.args[0].p_name, 'My workspace');
+  });
+
+  await testAsync('a rejection makes no team', async () => {
+    const { db, args } = fixture({ company: 'Obi Homes' });
+    const { result } = await decide(db, 'rejected', 'Looks like a reseller');
+    assert.strictEqual(args.length, 0);
+    assert.ok(!('team_created' in result));
+  });
+
+  await testAsync('if the team cannot be made the approval still stands, and the answer says so', async () => {
+    const { db } = fixture({ convert: () => { throw { message: 'deadlock detected' }; } });
+    const { result, sent } = await decide(db);
+    assert.deepStrictEqual([result.decision, result.team_created, result.team_reason], ['approved', false, 'deadlock detected']);
+    assert.strictEqual(sent[0].orgId, U);
+  });
+
+  const route = async (who, body) => {
+    const db = fakeDb({ teams: [{ id: T, name: 'Old Name' }], re_org_settings: [{ organization_id: T, company_name: 'Letterhead Ltd' }], re_audit_log: [] });
+    const app = errorApp('/settings', require('../routes/settings'), (a) => a.use((req, _res, next) => {
+      Object.assign(req, { orgId: who.team ? T : U, userId: U, orgRole: who.role,
+        user: { id: U, email: 'ada@example.com', role: who.role, team_id: who.team ? T : null, memberships: [] } });
+      next();
+    }));
+    const res = await serve(app, db, (send) => send('PATCH', '/settings/team', { body }));
+    return { res, db };
+  };
+
+  await testAsync('the owner renames the team; the letterhead is left alone and the change is audited', async () => {
+    const { res, db } = await route({ team: true, role: 'owner' }, { name: '  New   Name ' });
+    assert.deepStrictEqual([res.status, res.body.team.name], [200, 'New Name']);
+    assert.strictEqual(db.tables.teams[0].name, 'New Name');
+    assert.strictEqual(db.tables.re_org_settings[0].company_name, 'Letterhead Ltd');
+    assert.deepStrictEqual(db.tables.re_audit_log.map((a) => a.action), ['team.renamed']);
+  });
+
+  await testAsync('nobody else can, a solo workspace has no name to change, and a blank or unreadable name is refused', async () => {
+    for (const role of ['sales_director', 'branch_manager', 'sales_rep', 'collections', 'documentation']) {
+      const { res, db } = await route({ team: true, role }, { name: 'Taken Over' });
+      assert.deepStrictEqual([res.status, db.tables.teams[0].name], [403, 'Old Name'], role);
+    }
+    assert.strictEqual((await route({ team: false, role: 'owner' }, { name: 'X Ltd' })).res.status, 409);
+    for (const name of ['', '   ', '---', 'a\u202eb', 'x'.repeat(121)]) {
+      const { res, db } = await route({ team: true, role: 'owner' }, { name });
+      assert.deepStrictEqual([res.status, db.tables.teams[0].name], [400, 'Old Name'], JSON.stringify(name));
+    }
+  });
 }
 
 // ── The gate ───────────────────────────────────────────────────────────────────

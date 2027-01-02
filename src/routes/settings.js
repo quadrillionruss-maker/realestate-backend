@@ -16,6 +16,7 @@ const {
   memberChangeRefusal, branchToggleCatalog,
 } = require('../services/permissions');
 const groups = require('../services/groupService');
+const { workspaceName } = require('../utils/typedLine');
 const { uploadTeamLogo, isOwnPublicAssetUrl, removeReplacedPublicAssets, removeUnusedLogos } = require('../services/documentStorage');
 const brandLib = require('../utils/brand');
 const { resolvePortalBrand, isMissingBrandColumn } = require('../services/brandingService');
@@ -1228,6 +1229,37 @@ router.get('/team', requirePermission('team.read'), async (req, res, next) => {
         ...presenceFields(m.users?.id ? presence[m.users.id] : null),
       })),
     });
+  } catch (e) { next(e); }
+});
+
+// Renaming the team. The name is what staff see in the workspace switcher, on invitations and
+// on the group dashboard. The letterhead (re_org_settings.company_name, what a buyer reads) is a
+// separate field and is not touched.
+router.patch('/team', requirePermission('settings.write'), async (req, res, next) => {
+  try {
+    if (!req.user.team_id) {
+      return res.status(409).json({ error: 'Only a team workspace has a name. Turn this into a team first.' });
+    }
+    const name = workspaceName(req.body?.name, 'The team name');
+
+    const { data: before, error: readErr } = await supabaseAdmin
+      .from('teams').select('name').eq('id', req.orgId).maybeSingle();
+    if (readErr) throw readErr;
+    if (!before) return res.status(404).json({ error: 'Workspace not found.' });
+    if (before.name === name) return res.json({ team: { id: req.orgId, name } });
+
+    const { data: team, error } = await supabaseAdmin
+      .from('teams').update({ name }).eq('id', req.orgId).select('id, name').single();
+    if (error) throw error;
+
+    audit(req, {
+      action: 'team.renamed',
+      entityType: 'teams',
+      entityId: req.orgId,
+      summary: `Team renamed from "${before.name}" to "${name}"`,
+      metadata: { from: before.name, to: name },
+    });
+    res.json({ team });
   } catch (e) { next(e); }
 });
 

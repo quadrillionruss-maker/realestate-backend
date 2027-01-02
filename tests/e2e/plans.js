@@ -23,7 +23,7 @@ const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
 const { quiesce } = require('./support/quiesce'); // wait for background work before deleting (support/quiesce.js)
-const { approveIfPending } = require('./support/signupApproval');
+const { approveIfPending, ensureTeam } = require('./support/signupApproval');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
@@ -233,7 +233,7 @@ const ymd = (offsetDays) => new Date(Date.now() + 3600000 + offsetDays * 8640000
       people[key] = { email, id: reg.user?.id || JSON.parse(Buffer.from(reg.token.split('.')[1], 'base64url').toString()).sub, token: reg.token };
     };
     const makeTeam = async (k, name) => {
-      const team = must(await api('POST', '/re/settings/team', { token: people[k].token, body: { name } }), 'create workspace');
+      const team = must(await ensureTeam(api, people[k].token, name), 'create workspace');
       if (team.token) people[k].token = team.token;
       const m = must(await api('GET', '/auth/me', { token: people[k].token }), 'me');
       const id = (m.workspaces || []).find((w) => w.is_current)?.team_id || m.workspaces?.[0]?.team_id;

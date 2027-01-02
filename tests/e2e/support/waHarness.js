@@ -21,6 +21,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..', '..');
+const { ensureTeam } = require('./signupApproval');
 const projectRefs = require('../../../src/config/projectRefs'); // the ONE place the project refs are written (src/config/projectRefs.js)
 const { stagingChildEnv } = require('../../../src/config/stagingGuard'); // a staging server must not inherit production's keys (item 6)
 const PROD_REF = projectRefs.PRODUCTION_REF;
@@ -166,7 +167,7 @@ class Stack {
   // An owner with a team (so roles can be invited), and one account per role joined to it.
   async workspace(name, roles = []) {
     const owner = await this.register(`${name}-owner`);
-    const team = await this.call('POST', '/re/settings/team', { token: owner.token, body: { name: `${this.tag} ${name}` } });
+    const team = await ensureTeam(this.call.bind(this), owner.token, `${this.tag} ${name}`);
     if (team.status >= 300) throw new Error(`create team ${name}: HTTP ${team.status} ${JSON.stringify(team.body)}`);
     if (team.body?.token) owner.token = team.body.token;
     owner.role = 'owner'; owner.workspace = team.body?.team?.id || team.body?.id || null;

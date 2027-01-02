@@ -2045,6 +2045,7 @@
       RE.state.user = me;
       renderWorkspaceSwitcher(me);
       renderGroupLink(me);
+      renderWhoBlock(me);
     } catch (err) { /* the list is redrawn at the next sign-in; the action itself succeeded */ }
   }
 
@@ -2053,7 +2054,9 @@
   // reload() (which only re-renders #view, not the sidebar chrome around it).
   function renderWhoBlock(me) {
     el('who-name').textContent = me.full_name || me.email;
-    el('who-org').textContent = (me.company_name || (me.is_team ? 'Team workspace' : 'Solo workspace'))
+    // In a team, the team's own name; company_name is what this person typed at sign-up.
+    var current = (me.workspaces || []).filter(function (w) { return w.is_current; })[0];
+    el('who-org').textContent = ((current && current.name) || me.company_name || (me.is_team ? 'Team workspace' : 'Solo workspace'))
       + (me.role_label ? ' · ' + me.role_label : '');
 
     var badge = el('who-initials');

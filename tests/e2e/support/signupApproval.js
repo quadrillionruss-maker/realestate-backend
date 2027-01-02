@@ -25,4 +25,17 @@ async function approveIfPending(api, adminSecret, registered) {
   return true;
 }
 
-module.exports = { approveIfPending, userIdOf };
+// Approving a sign-up now makes the workspace a team (signupService.makeTeam), so "create a team
+// with this name" means renaming the one that is there. Where none is (a database without 134),
+// it is made as before. Same answer shape as POST /re/settings/team.
+async function ensureTeam(api, token, name) {
+  const now = await api('GET', '/re/settings/team', { token });
+  if (!(now && now.status === 200 && now.body && now.body.is_team)) {
+    return api('POST', '/re/settings/team', { token, body: { name } });
+  }
+  const renamed = await api('PATCH', '/re/settings/team', { token, body: { name } });
+  if (renamed.status !== 200) return renamed;
+  return { ...renamed, status: 201, body: { team: { ...now.body.team, name }, moved: {}, rows: 0, failed: [] } };
+}
+
+module.exports = { approveIfPending, ensureTeam, userIdOf };
