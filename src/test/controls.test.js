@@ -260,7 +260,7 @@ const EXEMPT = {
   '/settings/brand*': 'Portal brand tab is drawn only with brand.manage',
   '/settings/receipt-template': 'templates tab stops before this without settings.write',
   '/documents/templates/:x': 'templates tab stops before this without settings.write',
-  '/settings/team': 'turning a solo workspace into a team (only its owner can be solo)',
+  '/settings/team': 'turning a solo workspace into a team (only its owner can be solo); Rename is drawn only with settings.write',
   '/settings/team/:x/branch-permissions': 'button drawn only when the server says can_configure_branch_managers',
   '/attendance': 'cells are clickable only with attendance.manage',
   '/approvals/:x:x': 'Approvals screen: buttons drawn per request type from R.can',

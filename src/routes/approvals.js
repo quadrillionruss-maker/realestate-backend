@@ -36,7 +36,7 @@ router.get('/pending', requirePermission('approvals.view'), async (req, res, nex
     } else {
       rows = rows.map((r) => (r.request_type === 'contact_change' ? { ...r, payload: undefined } : r));
     }
-    res.json(rows);
+    res.json(await approvals.describeRows(req.orgId, rows));
   } catch (e) { next(e); }
 });
 

@@ -1,7 +1,8 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { can, requirePermission, ownIdsAmong } = require('../middleware/rbac');
+const { can, requirePermission, ownIdsAmong, isOwnRecordsOnly } = require('../middleware/rbac');
+const finance = require('../services/financeFigures');
 const { redactMoney } = require('../utils/moneyRedaction');
 const { requireRoom } = require('../middleware/entitlements');
 const entitlements = require('../services/entitlements');
@@ -38,6 +39,24 @@ function invalidUnitCount(value) {
   return !Number.isFinite(Number(value)) || Number(value) < 0;
 }
 
+// Collection progress per project, for somebody who sees the whole workspace's money: the same
+// figures (financeFigures) the reports total. A Sales Executive's book is only their own, so a
+// project total would be a different number under the same words; they get none. A failed read
+// leaves the cards without it.
+async function withCollections(req, projects) {
+  if (!projects.length || !can(req, 'financial.view') || isOwnRecordsOnly(req.orgRole)) return projects;
+  try {
+    const book = await finance.loadBook(req.orgId);
+    return projects.map((project) => {
+      const sum = finance.summarize(book, { projectId: project.id });
+      return { ...project, money: { contracted: sum.contracted, collected: sum.collected, overdue: sum.overdue } };
+    });
+  } catch (err) {
+    console.warn('[projects] could not attach collection figures:', err.message);
+    return projects;
+  }
+}
+
 router.get('/', requirePermission('inventory.read'), async (req, res, next) => {
   try {
     const { data, error } = await supabaseAdmin
@@ -57,7 +76,7 @@ router.get('/', requirePermission('inventory.read'), async (req, res, next) => {
       units_available: re_units.filter((u) => u.status === 'available').length,
     }));
 
-    res.json(projects);
+    res.json(await withCollections(req, projects));
   } catch (e) { next(e); }
 });
 

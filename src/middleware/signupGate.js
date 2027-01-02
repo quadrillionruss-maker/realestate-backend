@@ -7,7 +7,9 @@
 //
 //   pending   → 403 SIGNUP_PENDING, every workspace request
 //   rejected  → 403 SIGNUP_REJECTED, every workspace request
-//   approved, invited → through
+//   approved  → through
+//   invited   → through while they are on a team or hold a branch grant; once neither, their own
+//               workspace is an unapproved one, so they become pending again (signupService)
 //
 // Only the caller's OWN solo workspace is gated. A team member is working in that team's
 // workspace (the auth middleware never selects the solo one while a membership exists), and a
@@ -25,9 +27,22 @@ const REJECTED_MESSAGE = 'Your sign-up was not approved. If you think this is a 
 function signupGate(req, res, next) {
   if (req.user && req.user.team_id) return next();
   const status = (req.user && req.user.signup_status) || 'approved';
+  if (status === 'invited') {
+    return refreshSignup(req.user).then(() => (req.user.signup_status === 'pending'
+      ? res.status(403).json({ error: PENDING_MESSAGE, code: 'SIGNUP_PENDING' })
+      : next())).catch(next);
+  }
   if (status === 'pending') return res.status(403).json({ error: PENDING_MESSAGE, code: 'SIGNUP_PENDING' });
   if (status === 'rejected') return res.status(403).json({ error: REJECTED_MESSAGE, code: 'SIGNUP_REJECTED' });
   return next();
+}
+
+// An invited account working on its own: is it still somebody's staff? Sets signup_status to
+// 'pending' on req.user when it has just been sent back to the queue. Reads nothing for anyone else.
+async function refreshSignup(user) {
+  if (!user || user.team_id || user.signup_status !== 'invited') return;
+  const { reapplyIfStranded } = require('../services/signupService'); // lazily: the gate itself needs no database
+  if (await reapplyIfStranded(user)) user.signup_status = 'pending';
 }
 
 // What /auth/me reports about the CURRENT workspace (the same rule as the gate).
@@ -41,4 +56,4 @@ function signupStateFor(user) {
   };
 }
 
-module.exports = { signupGate, signupStateFor, PENDING_MESSAGE, REJECTED_MESSAGE };
+module.exports = { signupGate, signupStateFor, refreshSignup, PENDING_MESSAGE, REJECTED_MESSAGE };

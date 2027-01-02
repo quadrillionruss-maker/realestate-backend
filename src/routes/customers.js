@@ -127,6 +127,9 @@ async function buyerListPage(req) {
     projectBuyerIds = [...new Set((matches || []).map((r) => r.customer_id))];
   }
   const term = req.query.search ? sanitizeSearchTerm(req.query.search) : '';
+  // Sorted here, before paging: ordering one page in the browser would read as the whole list.
+  const [sortColumn, ascending] = req.query.sort === 'name' ? ['full_name', true]
+    : req.query.sort === 'oldest' ? ['created_at', true] : ['created_at', false];
 
   const base = (options) => {
     let q = supabaseAdmin.from('re_customers').select(LIST_COLUMNS, options).eq('organization_id', req.orgId);
@@ -134,7 +137,7 @@ async function buyerListPage(req) {
     if (projectBuyerIds) q = q.in('id', projectBuyerIds.length ? projectBuyerIds : [MATCHES_NOTHING]);
     if (term) q = q.or(`full_name.ilike.%${term}%,phone.ilike.%${term}%,email.ilike.%${term}%`);
     if (req.query.blacklisted === 'true') q = q.eq('blacklisted', true);
-    return q.order('created_at', { ascending: false }).order('id', { ascending: false });
+    return q.order(sortColumn, { ascending }).order('id', { ascending });
   };
 
   // The categories are needed for the filter, and to say whether anything has been assessed.

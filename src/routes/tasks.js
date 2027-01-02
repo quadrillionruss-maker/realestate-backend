@@ -22,6 +22,22 @@ async function ownReservationIdsFor(req) {
   return (data || []).map((r) => r.id);
 }
 
+// Who each task is with, by name. Only the people these tasks are already assigned to are read;
+// a failed read leaves the names out rather than the list.
+async function withAssigneeNames(tasks) {
+  const ids = [...new Set((tasks || []).map((t) => t.assigned_to).filter(Boolean))];
+  if (!ids.length) return tasks;
+  try {
+    const { data, error } = await supabaseAdmin.from('users').select('id, full_name, email').in('id', ids);
+    if (error) throw error;
+    const names = new Map((data || []).map((u) => [u.id, u.full_name || u.email]));
+    return tasks.map((t) => ({ ...t, assignee_name: names.get(t.assigned_to) || null }));
+  } catch (err) {
+    console.warn('[tasks] could not attach assignee names:', err.message);
+    return tasks;
+  }
+}
+
 // One list for both human and AI work. The `source` column is what lets the
 // dashboard say "4 of these were suggested by your AI" — and is the seam the
 // Deal Manager writes through later (docs/AI_WORKFORCE.md).
@@ -36,7 +52,7 @@ router.get('/', requirePermission('tasks.read'), async (req, res, next) => {
   try {
     let query = supabaseAdmin
       .from('re_tasks')
-      .select('*, re_reservations(id, re_customers(full_name, phone), re_units(unit_number, re_projects(name)))')
+      .select('*, re_reservations(id, re_customers(id, full_name, phone), re_units(unit_number, re_projects(name)))')
       .eq('organization_id', req.orgId)
       .order('created_at', { ascending: false });
 
@@ -67,7 +83,7 @@ router.get('/', requirePermission('tasks.read'), async (req, res, next) => {
 
     const { data, error } = await query;
     if (error) throw error;
-    res.json(data);
+    res.json(await withAssigneeNames(data));
   } catch (e) { next(e); }
 });
 

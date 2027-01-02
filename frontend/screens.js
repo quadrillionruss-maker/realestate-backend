@@ -311,6 +311,135 @@
     '</div>';
   }
 
+  // Several actions on one row fold into one "Actions" control that opens in place (a floating
+  // menu would be cut off by the table's own scrolling). One action stays a plain button.
+  function rowMenu(buttons) {
+    var shown = buttons.filter(Boolean);
+    if (shown.length < 2) return shown.join('');
+    return '<details class="row-menu"><summary class="btn-quiet">Actions ▾</summary>' +
+      '<div class="row-menu-list">' + shown.join('') + '</div></details>';
+  }
+
+  // ── Long pages: a jump bar, folding sections, and Reports' grouping ─────
+  // All three work on what the screen has already drawn, so a section a role cannot see is simply
+  // never listed. Which sections are folded is remembered on this device.
+  var FOLD_KEY = 'archta-folded';
+  function foldedSections() {
+    try { return JSON.parse(localStorage.getItem(FOLD_KEY)) || {}; } catch (e) { return {}; }
+  }
+
+  // A block on the page is a card, or a spacer holding one.
+  function cardOfBlock(block) {
+    if (block.classList.contains('card')) return block;
+    var only = block.children.length === 1 ? block.firstElementChild : null;
+    return only && only.classList.contains('card') ? only : null;
+  }
+  function titleOfBlock(block) {
+    var cardEl = cardOfBlock(block);
+    if (!cardEl) return '';
+    if (cardEl.dataset.foldTitle) return cardEl.dataset.foldTitle;
+    var title = cardEl.querySelector(':scope > .card-head > .card-title');
+    return title ? title.textContent.trim() : '';
+  }
+
+  function setFolded(cardEl, folded) {
+    var button = cardEl.querySelector(':scope > .card-head > .section-fold');
+    if (!button) return;
+    cardEl.classList.toggle('is-folded', folded);
+    button.textContent = folded ? '▸' : '▾';
+    button.setAttribute('aria-expanded', String(!folded));
+    button.setAttribute('aria-label', (folded ? 'Show ' : 'Hide ') + button.dataset.section);
+  }
+
+  function foldCards(screen, blocks) {
+    var remembered = foldedSections();
+    blocks.forEach(function (block) {
+      var cardEl = cardOfBlock(block);
+      var title = titleOfBlock(block);
+      if (!cardEl || !title) return;
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'section-fold';
+      button.dataset.section = title;
+      cardEl.querySelector(':scope > .card-head').appendChild(button);
+      setFolded(cardEl, !!remembered[screen + ':' + title]);
+      button.addEventListener('click', function () {
+        var folded = !cardEl.classList.contains('is-folded');
+        setFolded(cardEl, folded);
+        var now = foldedSections();
+        if (folded) now[screen + ':' + title] = 1; else delete now[screen + ':' + title];
+        try { localStorage.setItem(FOLD_KEY, JSON.stringify(now)); } catch (e) { /* not remembered */ }
+      });
+    });
+  }
+
+  // items: [{ label, target }] — placed before `before`. Nothing for a page with under three sections.
+  function jumpBar(items, before) {
+    if (items.length < 3) return;
+    var bar = document.createElement('nav');
+    bar.className = 'section-index';
+    bar.setAttribute('aria-label', 'On this page');
+    items.forEach(function (item) {
+      item.target.classList.add('section-anchor');
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'pill';
+      button.textContent = item.label;
+      button.addEventListener('click', function () {
+        var cardEl = cardOfBlock(item.target);
+        if (cardEl && cardEl.classList.contains('is-folded')) setFolded(cardEl, false);
+        item.target.scrollIntoView({ block: 'start' });
+      });
+      bar.appendChild(button);
+    });
+    before.parentNode.insertBefore(bar, before);
+  }
+
+  var REPORT_GROUPS = [
+    ['Sales performance', ['Sales rep leaderboard', 'By project', 'Referral network']],
+    ['Collections and cash', ['Collections, last 12 months', 'When buyers pay', 'VAT', 'Reconciliation']],
+    ['Buyers', ['Buyer satisfaction', 'Communication insights']],
+    ['Rentals', ['Rental portfolio', 'Renewals due in the next 90 days']],
+    ['Risk and legal', ['Recovery playbook', 'Legal cases', 'Financing requests']],
+    ['Outlook and profile', ['Completion outlook', 'Developer DNA']],
+    ['Build your own', ['Custom report builder']],
+  ];
+
+  // Puts Reports' cards under headings, in the order above. An untitled card belongs to the titled
+  // one before it (a list under its own heading). Totals at the top stay where they are.
+  function groupReports(view) {
+    var owners = {};
+    var current = null;
+    Array.prototype.slice.call(view.children).forEach(function (block) {
+      var title = titleOfBlock(block);
+      var group = title && REPORT_GROUPS.filter(function (g) { return g[1].indexOf(title) !== -1; })[0];
+      if (group) current = group[0];
+      else if (title || !cardOfBlock(block)) current = null;
+      if (current) (owners[current] = owners[current] || []).push(block);
+    });
+
+    var items = [];
+    var first = null;
+    var moved = [];
+    REPORT_GROUPS.forEach(function (group) {
+      var blocks = owners[group[0]];
+      if (!blocks) return;
+      var heading = document.createElement('h2');
+      heading.className = 'section-group-title';
+      heading.textContent = group[0];
+      view.appendChild(heading);
+      if (!first) first = heading;
+      blocks.forEach(function (block) {
+        block.classList.add('mt-2');
+        view.appendChild(block);
+        moved.push(block);
+      });
+      items.push({ label: group[0], target: heading });
+    });
+    if (first) jumpBar(items, first);
+    foldCards('reports', moved);
+  }
+
   // Design item 5 — a labelled group inside a form, replacing the plain
   // <div class="divider"> some modals used between unrelated field
   // clusters. Stacked sections get their 24px gap for free from
@@ -688,7 +817,7 @@
 
   function onboardingCardHtml(onboarding) {
     var nextStep = onboarding.steps.filter(function (s) { return !s.done; })[0];
-    return '<div class="card onboarding-card mb-2">' +
+    return '<div class="card onboarding-card mb-2" data-fold-title="Get set up">' +
       '<div class="card-head">' +
         '<span class="eyebrow">Get set up</span>' +
         '<span class="spacer"></span>' +
@@ -1114,6 +1243,9 @@
           bodyHtml: tasks.slice(0, 7).map(taskRow).join(''),
         });
 
+      var setup = view.querySelector('.onboarding-card');
+      if (setup) foldCards('dashboard', [setup]);
+
       R.qsa('[data-project]', view).forEach(function (pill) {
         pill.addEventListener('click', function () {
           projectFilter = pill.dataset.project || null;
@@ -1326,6 +1458,7 @@
         '<div class="record-amount">' + naira(c.overdue_amount) + '</div>' +
       '</div>' +
       (flags ? '<div class="record-flags">' + flags + '</div>' : '') +
+      riskFacts(c) +
       '<div class="record-actions">' +
         (phone ? '<a class="action-link" href="tel:' + esc(phone) + '" data-customer-id="' + esc(c.customer.id) + '" data-customer-name="' + esc(c.customer.full_name) + '">Call</a>' : '') +
         (whatsapp ? '<a class="action-link" target="_blank" rel="noopener" href="' + esc(whatsapp) + '">WhatsApp</a>' : '') +
@@ -1347,6 +1480,34 @@
       '</div>' +
     '</div>';
   }
+
+  // The four things worth knowing before dialling. Absent on a row that was not given them.
+  function riskFacts(c) {
+    if (c.total_outstanding === undefined) return '';
+    var fact = function (label, value) {
+      return '<div><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>';
+    };
+    var contact = c.last_contact
+      ? fmtDate(c.last_contact.at) + ' · ' + String(c.last_contact.type).replace(/_/g, ' ')
+      : 'None logged';
+    return '<dl class="record-facts">' +
+      fact('Total still owed', c.total_outstanding === null ? '—' : naira(c.total_outstanding)) +
+      fact('Next due', c.next_due ? fmtDate(c.next_due) : 'Nothing further scheduled') +
+      fact('Last payment', c.last_payment ? fmtDate(c.last_payment) : 'None recorded') +
+      fact('Last contact', contact) +
+    '</dl>';
+  }
+
+  // Same rows, a different first call. 'priority' is the server's own order.
+  var RISK_ORDERS = [
+    ['priority', 'Priority'],
+    ['amount', 'Largest overdue', function (a, b) { return Number(b.overdue_amount) - Number(a.overdue_amount); }],
+    ['late', 'Longest late', function (a, b) { return Number(b.days_late) - Number(a.days_late); }],
+    ['quiet', 'Longest without contact', function (a, b) {
+      var x = a.last_contact ? a.last_contact.at : '', y = b.last_contact ? b.last_contact.at : '';
+      return x < y ? -1 : x > y ? 1 : 0;
+    }],
+  ];
 
   function wireRiskRows(root) {
     R.qsa('[data-promise]', root).forEach(function (button) {
@@ -1458,7 +1619,7 @@
 
   function draftRow(draft, i) {
     return '<div class="draft">' +
-      '<div class="record-name"><span class="tag-ai">Auto</span>' + esc(draft.customer_name) + '</div>' +
+      '<div class="record-name"><span class="tag-ai" title="Drafted by Archta. Nothing is sent until you send it.">Draft</span>' + esc(draft.customer_name) + '</div>' +
       '<div class="draft-text" data-draft="' + i + '">' + esc(draft.whatsapp_draft) + '</div>' +
       (draft.email_draft ? '<div class="draft-text hidden" data-draft-email="' + i + '">' + esc(draft.email_draft) + '</div>' : '') +
       '<div class="btn-row">' +
@@ -1500,17 +1661,41 @@
     });
   }
 
+  // 'ai' covers everything Archta raises by itself, rule-based or written by a model, so it is
+  // named for that; anything else was typed by a person.
+  function taskOrigin(t) {
+    return t.source === 'ai'
+      ? '<span class="tag-ai" title="Raised by Archta from your records">System</span>'
+      : '<span class="tag-manual" title="Added by your team">Manual</span>';
+  }
+
+  // Urgency comes from the due date; a task carries no separate priority.
+  function taskUrgency(t) {
+    if (!t.due_date) return { rank: 3, html: '' };
+    var due = String(t.due_date).slice(0, 10), today = R.todayISO();
+    if (due < today) return { rank: 0, html: '<span class="late-tag danger">Overdue</span>' };
+    if (due === today) return { rank: 1, html: '<span class="late-tag">Due today</span>' };
+    return { rank: 2, html: '' };
+  }
+
   function taskRow(t) {
     var reservation = t.re_reservations;
     var customer = reservation && reservation.re_customers;
     var unit = reservation && reservation.re_units;
-    var meta = [customer && customer.full_name, unit && unit.unit_number ? 'Unit ' + unit.unit_number : '',
-      t.due_date ? 'due ' + fmtDate(t.due_date) : ''].filter(Boolean).map(esc).join(' · ');
+    var buyer = !customer ? ''
+      : customer.id && R.can('customers.read')
+        ? '<button type="button" class="link-btn" data-task-buyer="' + esc(customer.id) + '">' + esc(customer.full_name) + '</button>'
+        : esc(customer.full_name);
+    var meta = [buyer,
+      unit && unit.unit_number ? esc('Unit ' + unit.unit_number) : '',
+      unit && unit.re_projects && unit.re_projects.name ? esc(unit.re_projects.name) : '',
+      esc(t.due_date ? 'Due ' + fmtDate(t.due_date) : 'No due date'),
+      esc(t.assignee_name ? 'With ' + t.assignee_name : 'Unassigned')].filter(Boolean).join(' · ');
 
     return '<div class="task">' +
       '<div class="task-body">' +
-        '<div class="task-title">' + (t.source === 'ai' ? '<span class="tag-ai">Auto</span>' : '') + esc(t.title) + '</div>' +
-        (meta ? '<div class="task-meta">' + meta + '</div>' : '') +
+        '<div class="task-title">' + taskOrigin(t) + taskUrgency(t).html + ' ' + esc(t.title) + '</div>' +
+        '<div class="task-meta">' + meta + '</div>' +
       '</div>' +
       '<div class="btn-row">' +
         '<button class="btn-quiet" data-done="' + esc(t.id) + '">Done</button>' +
@@ -1520,6 +1705,9 @@
   }
 
   function wireTasks(root) {
+    R.qsa('[data-task-buyer]', root).forEach(function (link) {
+      link.addEventListener('click', function () { openCustomer(link.dataset.taskBuyer); });
+    });
     R.onClick(root, '[data-done]', async function (button) {
       await api.patch('/tasks/' + button.dataset.done + '/status', { status: 'done' });
       R.refreshCounts();
@@ -1548,12 +1736,27 @@
           stat('Total exposure', naira(exposure), { tone: 'clay' }) +
           stat('Broken promises', String(broken.length), { tone: broken.length ? 'clay' : null }) +
         '</div>' +
-        card(null, atRisk.length
+        (atRisk.length > 1
+          ? '<div class="filter-row" role="group" aria-label="Order">' + RISK_ORDERS.map(function (o) {
+              return '<button type="button" class="pill' + (o[0] === 'priority' ? ' is-on' : '') + '" data-risk-order="' + o[0] + '">' + o[1] + '</button>';
+            }).join('') + '</div>'
+          : '') +
+        '<div id="risk-list">' + card(null, atRisk.length
           ? atRisk.map(riskRow).join('')
           : R.emptyState('All clear — no overdue buyers today.', null, null, 'check-circle'),
-          { flush: true });
+          { flush: true }) + '</div>';
 
       wireRiskRows(view);
+      R.qsa('[data-risk-order]', view).forEach(function (pill) {
+        pill.addEventListener('click', function () {
+          var chosen = RISK_ORDERS.filter(function (o) { return o[0] === pill.dataset.riskOrder; })[0];
+          var sorted = chosen[2] ? atRisk.slice().sort(chosen[2]) : atRisk;
+          R.qsa('[data-risk-order]', view).forEach(function (other) { other.classList.toggle('is-on', other === pill); });
+          var list = R.el('risk-list');
+          list.innerHTML = card(null, sorted.map(riskRow).join(''), { flush: true });
+          wireRiskRows(list);
+        });
+      });
     },
   };
 
@@ -1562,6 +1765,13 @@
     render: async function (view, params, query) {
       var status = query.status || 'open';
       var tasks = await api('/tasks?status=' + encodeURIComponent(status));
+      // Open work reads most urgent first: overdue, then due today, then by date, undated last.
+      if (status === 'open') {
+        tasks = tasks.slice().sort(function (a, b) {
+          return taskUrgency(a).rank - taskUrgency(b).rank ||
+            String(a.due_date || '').localeCompare(String(b.due_date || ''));
+        });
+      }
 
       view.innerHTML =
         head('Tasks', 'One list for what you decided and what the AI suggested.',
@@ -1616,8 +1826,8 @@
 
   function doneTaskRow(t) {
     return '<div class="task"><div class="task-body">' +
-      '<div class="task-title muted">' + (t.source === 'ai' ? '<span class="tag-ai">Auto</span>' : '') + esc(t.title) + '</div>' +
-      '<div class="task-meta">' + esc(fmtDate(t.created_at)) + '</div>' +
+      '<div class="task-title muted">' + taskOrigin(t) + ' ' + esc(t.title) + '</div>' +
+      '<div class="task-meta">' + esc('Created ' + fmtDate(t.created_at) + (t.assignee_name ? ' · ' + t.assignee_name : '')) + '</div>' +
     '</div></div>';
   }
 
@@ -1647,7 +1857,7 @@
       var entries = results[0], projects = results[1];
 
       view.innerHTML =
-        head('Log Book', 'Incidents, visitors, decisions and updates — one place for what happened, not what to do next.',
+        head('Log Book', 'Incidents, visitors, decisions and updates your team writes down. Changes made in the app are recorded separately, in Settings → Activity log.',
           '<button class="btn primary" id="btn-new-log">New entry</button>') +
         '<div class="filter-row">' +
           '<select class="select" id="log-filter-project">' +
@@ -1662,12 +1872,37 @@
               return '<option value="' + t[0] + '"' + (entryType === t[0] ? ' selected' : '') + '>' + t[1] + '</option>';
             }).join('') +
           '</select>' +
+          (entries.length
+            ? '<input class="input filter-search" type="search" id="log-search" placeholder="Search these entries" aria-label="Search these entries">' +
+              '<label class="vel-date">From <input class="input" type="date" id="log-from"></label>' +
+              '<label class="vel-date">To <input class="input" type="date" id="log-to"></label>'
+            : '') +
         '</div>' +
-        card(null, entries.length
+        '<div id="log-list">' + card(null, entries.length
           ? entries.map(logEntryRow).join('')
-          : R.emptyState('No log entries', 'Nothing has been logged yet for this filter.',
+          : R.emptyState('No log entries', projectId || entryType
+              ? 'Nothing matches this filter.'
+              : 'Write down what happened on site or in the office, for example: “Surveyor visited Block C”, “Buyer asked to change unit”, “Fence damaged, contractor told”.',
               '<button class="btn primary" id="btn-empty-log">Add an entry</button>'),
-          { flush: true });
+          { flush: true }) + '</div>';
+
+      // Over the entries already loaded (the newest 500 for the two filters above).
+      function narrow() {
+        var words = R.el('log-search').value.trim().toLowerCase();
+        var from = R.el('log-from').value, to = R.el('log-to').value;
+        var shown = entries.filter(function (e) {
+          var day = e.created_at ? localDateStr(new Date(e.created_at)) : '';
+          if ((from && day < from) || (to && day > to)) return false;
+          return !words || [e.content, e.entry_type, e.users && (e.users.full_name || e.users.email), e.re_projects && e.re_projects.name]
+            .filter(Boolean).join(' ').toLowerCase().indexOf(words) !== -1;
+        });
+        R.el('log-list').innerHTML = card(null, shown.length
+          ? shown.map(logEntryRow).join('')
+          : R.emptyState('No entries match', 'Try other words or a wider date range.'), { flush: true });
+      }
+      if (entries.length) {
+        ['log-search', 'log-from', 'log-to'].forEach(function (id) { R.el(id).addEventListener('input', narrow); });
+      }
 
       function goto() {
         var next = [];
@@ -1802,6 +2037,18 @@
     },
   };
 
+  // Money received against what buyers have contracted to pay. Sent only to a role that sees the
+  // whole workspace's money.
+  function projectCollections(p) {
+    var m = p.money;
+    if (!m) return '';
+    if (!m.contracted) return '<p class="page-sub mt-2 mb-0">No sales recorded yet.</p>';
+    var pct = Math.min(100, Math.round((m.collected / m.contracted) * 100));
+    return '<div class="mt-2"><div class="meter"><i data-w="' + pct + '"></i></div>' +
+      '<div class="page-sub mt-1">' + esc(nairaShort(m.collected) + ' of ' + nairaShort(m.contracted) + ' collected (' + pct + '%)') +
+        (m.overdue ? ' · <span class="text-danger">' + esc(nairaShort(m.overdue) + ' overdue') + '</span>' : '') + '</div></div>';
+  }
+
   function projectCard(p) {
     var total = p.units_total || 0;
     var taken = (p.units_sold || 0) + (p.units_reserved || 0);
@@ -1819,8 +2066,10 @@
             '<span>' + (p.units_sold || 0) + ' sold</span>' +
             '<span>' + (p.units_reserved || 0) + ' reserved</span>' +
             '<span>' + (p.units_available || 0) + ' available</span>' +
+            '<span>' + R.plural(total, 'unit') + ' in all</span>' +
           '</div>' +
         '</div>' +
+        projectCollections(p) +
         R.ctl('project.edit', '<button class="btn-quiet mt-2" data-stop data-edit-project="' + esc(p.id) + '">Edit</button>') +
         R.ctl('project.construction', '<button class="btn-quiet mt-2" data-stop data-project-progress="' + esc(p.id) + '" data-project-name="' + esc(p.name) + '">Construction progress</button>') +
         R.ctl('project.contractors', '<button class="btn-quiet mt-2" data-stop data-project-contractors="' + esc(p.id) + '" data-project-name="' + esc(p.name) + '">Contractors</button>') +
@@ -2342,6 +2591,11 @@
       // A1, A2 … A10, A11 … A100, then B1 — not the plain alphabetical order
       // the API returns (order('unit_number') is a string sort in Postgres).
       units = sortUnitsNaturally(units);
+      var counts = { available: 0, reserved: 0, sold: 0 };
+      units.forEach(function (u) { if (counts[u.status] !== undefined) counts[u.status] += 1; });
+      var total = units.length;
+      var status = counts[query.status] !== undefined ? query.status : '';
+      if (status) units = units.filter(function (u) { return u.status === status; });
 
       if (!projects.length) {
         view.innerHTML = head('Units', 'Inventory across your developments.') +
@@ -2355,7 +2609,7 @@
       var canWrite = R.can('inventory.write');
 
       view.innerHTML =
-        head('Units', R.plural(units.length, 'unit') + ' in view',
+        head('Units', status ? units.length + ' of ' + R.plural(total, 'unit') + ' shown' : R.plural(total, 'unit') + ' in view',
           canWrite
             ? R.ctl('buyer.importData', '<button class="btn" id="btn-import-units">Import data</button>') +
               R.ctl('inventory.write', '<button class="btn" id="btn-bulk-units">Add many</button>' +
@@ -2368,11 +2622,17 @@
             return '<button class="pill' + (projectFilter === p.id ? ' is-on' : '') + '" data-project="' + esc(p.id) + '">' + esc(p.name) + '</button>';
           }).join('') +
         '</div>' +
+        '<div class="filter-row" role="group" aria-label="Status">' +
+          [['', 'Any status', total], ['available', 'Available', counts.available], ['reserved', 'Reserved', counts.reserved], ['sold', 'Sold', counts.sold]]
+            .map(function (s) {
+              return '<button class="pill' + (status === s[0] ? ' is-on' : '') + '" data-unit-status="' + s[0] + '">' + s[1] + ' (' + s[2] + ')</button>';
+            }).join('') +
+        '</div>' +
 
         card(null, table(
           [{ label: 'Unit' }, { label: 'Project', hideMobile: true }, { label: 'Type', hideMobile: true },
             { label: 'Size', num: true, hideMobile: true },
-            { label: 'Price', num: true }, { label: 'Status' }, { label: '' }],
+            { label: 'Price', num: true }, { label: 'Status' }, { label: '', sort: false }],
           units,
           function (u) {
             return '<tr>' +
@@ -2381,7 +2641,9 @@
               '<td class="muted hide-mobile">' + esc(u.unit_type || '—') + '</td>' +
               '<td class="num muted hide-mobile">' + (u.size_sqm ? esc(u.size_sqm) + ' m²' : '—') + '</td>' +
               '<td class="num">' + naira(u.list_price) + '</td>' +
-              '<td>' + badge(u.status) + '</td>' +
+              '<td>' + badge(u.status) +
+                (u.holder ? '<div class="page-sub"><button type="button" class="link-btn" data-holder="' + esc(u.holder.id) + '">' + esc(u.holder.full_name) + '</button></div>' : '') +
+              '</td>' +
               '<td class="right nowrap">' +
                 '<button class="btn-quiet" data-media="' + esc(u.id) + '" data-unit="' + esc(u.unit_number) + '">' +
                   (mediaCount(u) ? 'Media ' + mediaCount(u) : 'Media') +
@@ -2395,9 +2657,12 @@
               '</td>' +
             '</tr>';
           },
-          canWrite
+          status && !units.length && total
+            ? { emptyTitle: 'No units with this status.', emptyHint: 'Choose another status above.' }
+            : canWrite
             ? {
                 cards: true,
+                sortable: true,
                 emptyTitle: 'No units added yet.',
                 emptyHint: 'Add them one at a time, in bulk, or import a CSV.',
                 emptyAction: R.ctl('inventory.write', '<button class="btn primary" id="btn-empty-unit">Add unit</button>'),
@@ -2406,8 +2671,21 @@
             // A read-only role's own screen has no Add/Import buttons — telling
             // them how to add units their screen doesn't let them add is a
             // dead end, not a hint.
-            : { cards: true, emptyTitle: 'No units added yet.', emptyHint: 'Units will appear here once your team adds them.', emptyIcon: 'building' }
+            : { cards: true, sortable: true, emptyTitle: 'No units added yet.', emptyHint: 'Units will appear here once your team adds them.', emptyIcon: 'building' }
         ), { flush: true });
+
+      R.qsa('[data-unit-status]', view).forEach(function (pill) {
+        pill.addEventListener('click', function () {
+          var parts = [];
+          if (projectFilter) parts.push('project=' + projectFilter);
+          if (pill.dataset.unitStatus) parts.push('status=' + pill.dataset.unitStatus);
+          if (query.q) parts.push('q=' + encodeURIComponent(query.q));
+          R.go('#/units' + (parts.length ? '?' + parts.join('&') : ''));
+        });
+      });
+      R.qsa('[data-holder]', view).forEach(function (link) {
+        link.addEventListener('click', function () { openCustomer(link.dataset.holder); });
+      });
 
       R.qsa('[data-project]', view).forEach(function (pill) {
         pill.addEventListener('click', function () {
@@ -3295,6 +3573,7 @@
       var showStress = R.can('paymentStress.read');
       var stressFilter = showStress ? (query.stress || '') : '';
       var blacklistFilter = false;
+      var sort = '';
       var page = 1;
       // Audit C3-M4: the server sends one page of the columns this list draws, with
       // every filter (search, project, stress category, blacklisted) applied BEFORE
@@ -3305,6 +3584,7 @@
         if (projectFilter) qs.push('project_id=' + encodeURIComponent(projectFilter));
         if (stressFilter) qs.push('stress=' + encodeURIComponent(stressFilter));
         if (blacklistFilter) qs.push('blacklisted=true');
+        if (sort) qs.push('sort=' + sort);
         return '/customers?' + qs.join('&');
       }
       async function fetchList() {
@@ -3393,6 +3673,11 @@
             // can be blacklisted at any stress level, so this filters
             // independently of, not alongside, the category pills above.
             '<button class="pill' + (blacklistFilter ? ' is-on' : '') + '" data-blacklist-filter>Blacklisted</button>' +
+            '<select class="select filter-sort" id="buyer-sort" aria-label="Sort buyers">' +
+              [['', 'Newest first'], ['oldest', 'Oldest first'], ['name', 'Name A to Z']].map(function (s) {
+                return '<option value="' + s[0] + '"' + (sort === s[0] ? ' selected' : '') + '>' + s[1] + '</option>';
+              }).join('') +
+            '</select>' +
           '</div>' +
 
           // SECTION 4 — only shown once something IS selected, above the
@@ -3500,6 +3785,13 @@
 
         wireProjectFilterPills(view);
 
+        var sortSelect = R.qs('#buyer-sort', view);
+        if (sortSelect) sortSelect.addEventListener('change', function () {
+          sort = sortSelect.value;
+          page = 1;
+          reloadList();
+        });
+
         // SECTION 4 — every checkbox click just flips `selected` and
         // re-renders; the whole bar (and the header checkbox's own state)
         // is derived from that one object, so there is nowhere else for
@@ -3549,9 +3841,12 @@
 
         R.onClick(view, '#btn-bulk-portal', async function () {
           var ids2 = selectedIds();
+          var chosen = selectedCustomers();
+          var named = chosen.slice(0, 8).map(function (c) { return c.full_name + (c.email ? '' : ' (no email)'); }).join(', ') +
+            (chosen.length > 8 ? ' and ' + (chosen.length - 8) + ' more' : '');
           var confirmed = await R.confirm({
             title: 'Send portal link to ' + R.plural(ids2.length, 'buyer') + '?',
-            message: 'Emails a personal payment-account link to every selected buyer who has an email on file. Buyers with no email are skipped.',
+            message: 'Emails a personal payment-account link to every selected buyer who has an email on file. Buyers with no email are skipped. Selected: ' + named + '.',
             confirmLabel: 'Send',
           });
           if (!confirmed) return;
@@ -4896,9 +5191,9 @@
           }).join('') +
         '</div>' +
 
-        card(null, table(
+        '<div class="res-table">' + card(null, table(
           [{ label: 'Buyer' }, { label: 'Unit' }, { label: 'Plan', hideMobile: true }, { label: 'Value', num: true },
-            { label: 'Reserved', hideMobile: true }, { label: 'Status' }, { label: '' }],
+            { label: 'Reserved', hideMobile: true }, { label: 'Status' }, { label: '', sort: false }],
           reservations,
           function (r) {
             var unit = r.re_units || {};
@@ -4936,32 +5231,34 @@
                 (asArray(r.re_joint_sales).length ? ' <span class="badge joint-sale">Joint sale</span>' : '') +
                 ' <span data-escrow-slot="' + esc(r.id) + '"></span>' +
               '</td>' +
-              '<td class="right nowrap">' +
-                (rental
+              '<td class="right nowrap">' + rowMenu([
+                rental
                   ? R.ctl('reservation.renew', '<button class="btn-quiet" data-renew="' + esc(r.id) + '" data-buyer-name="' +
-                      esc((r.re_customers && r.re_customers.full_name) || '') + '">Renew tenancy</button> ')
+                      esc((r.re_customers && r.re_customers.full_name) || '') + '">Renew tenancy</button>')
                   : asArray(r.re_installment_plans).length && !outright
                     ? R.ctl('reservation.restructure', '<button class="btn-quiet" data-restructure="' + esc(r.id) + '" data-buyer-name="' +
-                      esc((r.re_customers && r.re_customers.full_name) || '') + '">Restructure</button> ')
-                    : '') +
+                      esc((r.re_customers && r.re_customers.full_name) || '') + '">Restructure</button>')
+                    : '',
                 // FEATURE — joint sales. DIRECTORS-tier, same as Restructure.
                 R.ctl('reservation.jointSale', '<button class="btn-quiet" data-joint-sale="' + esc(r.id) + '" data-buyer-name="' +
-                    esc((r.re_customers && r.re_customers.full_name) || '') + '">Joint sale</button> ') +
+                    esc((r.re_customers && r.re_customers.full_name) || '') + '">Joint sale</button>'),
                 R.ctl('reservation.status', '<button class="btn-quiet" data-res-menu="' + esc(r.id) + '" data-status="' + esc(r.status) +
-                  '" data-rental="' + (rental ? '1' : '') + '" data-buyer-name="' + esc((r.re_customers && r.re_customers.full_name) || '') + '">Change</button>') +
+                  '" data-rental="' + (rental ? '1' : '') + '" data-buyer-name="' + esc((r.re_customers && r.re_customers.full_name) || '') + '">Change</button>'),
+              ]) +
               '</td>' +
             '</tr>';
           },
           status
-            ? { cards: true, emptyTitle: 'No ' + status + ' reservations', emptyHint: 'A reservation ties a buyer to a unit and starts their payment schedule.' }
+            ? { cards: true, sortable: true, emptyTitle: 'No ' + status + ' reservations', emptyHint: 'A reservation ties a buyer to a unit and starts their payment schedule.' }
             : {
                 cards: true,
+                sortable: true,
                 emptyTitle: 'No reservations yet.',
                 emptyHint: R.may('reservation.create') ? 'A reservation ties a buyer to a unit and starts their payment schedule.' : 'Reservations your sales team creates appear here.',
                 emptyIcon: 'key',
                 emptyAction: R.ctl('reservation.create', '<button class="btn primary" id="btn-empty-res">New reservation</button>'),
               }
-        ), { flush: true });
+        ), { flush: true }) + '</div>';
 
       // "Held in escrow" (migrations/096): one summary request for every row
       // on screen, painted into each row's slot once it answers.
@@ -5169,7 +5466,7 @@
             // and folding it into "Failed" made a buyer list with a lot of
             // missing contact info read as a send that went badly wrong.
             { label: 'Skipped', num: true, hideMobile: true },
-            { label: 'Failed', num: true, hideMobile: true }, { label: '' }],
+            { label: 'Failed', num: true, hideMobile: true }, { label: '', sort: false }],
           list,
           function (c) {
             return '<tr>' +
@@ -5184,10 +5481,15 @@
                 (c.status !== 'sent'
                   ? R.ctl('campaign.send', '<button class="btn-quiet" data-send-campaign="' + esc(c.id) + '" data-name="' + esc(c.name) + '">Send</button>')
                   : '') +
+                (c.sent_count || c.failed_count || c.skipped_count
+                  ? '<button class="btn-quiet" data-campaign-results="' + esc(c.id) + '">Results</button>'
+                  : '') +
               '</td>' +
             '</tr>';
           },
           {
+            sortable: true,
+            cards: true,
             emptyTitle: 'No campaigns yet',
             emptyHint: 'Reach a slice of your buyer list — overdue, a project, or everyone — in one send.',
             emptyAction: R.ctl('campaign.write', '<button class="btn primary" id="btn-empty-campaign">New campaign</button>') || null,
@@ -5201,12 +5503,12 @@
       // network — this product is built around unreliable Nigerian
       // connections) could fire the send request twice before the first
       // one's response ever came back.
+      var byId = {};
+      list.forEach(function (c) { byId[c.id] = c; });
+      R.onClick(view, '[data-campaign-results]', function (node) { return campaignResultsModal(byId[node.dataset.campaignResults]); });
+
       R.onClick(view, '[data-send-campaign]', async function (node) {
-        var confirmed = await R.confirm({
-          title: 'Send campaign',
-          message: 'Send "' + node.dataset.name + '" now? This cannot be undone.',
-          confirmLabel: 'Send',
-        });
+        var confirmed = await reviewCampaign(byId[node.dataset.sendCampaign]);
         if (!confirmed) return;
         var result = await api.post('/campaigns/' + node.dataset.sendCampaign + '/send', {});
         toast('Sent to ' + result.sent_count + ' buyers' + (result.failed_count ? ', ' + result.failed_count + ' failed' : '') + '.', 'ok');
@@ -5218,6 +5520,71 @@
       });
     },
   };
+
+  // Read before sending: the channel, who gets it and how many today, the words, and who is left
+  // out. Resolves true only on the send button.
+  async function reviewCampaign(c) {
+    var audience = null;
+    try {
+      audience = await api.post('/campaigns/preview-audience', { target_filter: c.target_filter || {} });
+    } catch (err) {
+      // A role that may send but not preview still reviews the rest; the server checks on send.
+      if (err.status !== 403) throw err;
+    }
+    var channel = { email: 'Email', sms: 'SMS', whatsapp: 'WhatsApp' }[c.type] || c.type;
+    var left = c.type === 'whatsapp'
+      ? 'Only buyers whose WhatsApp consent is recorded receive it. Anyone who has opted out, or has no usable number, is skipped.'
+      : 'Buyers who have opted out, or have no ' + (c.type === 'sms' ? 'usable phone number' : 'email address') + ' on file, are skipped.';
+    var names = audience && audience.sample.length
+      ? audience.sample.slice(0, 8).map(function (s) { return s.full_name; }).join(', ') + (audience.count > 8 ? ' and ' + (audience.count - 8) + ' more' : '')
+      : '';
+    var row = function (label, html) { return '<div><dt>' + esc(label) + '</dt><dd>' + html + '</dd></div>'; };
+
+    return new Promise(function (resolve) {
+      R.modal({
+        // Escape, the backdrop and Cancel all end here; a send has already resolved true.
+        onClose: function () { resolve(false); },
+        title: 'Review before sending',
+        wide: true,
+        body:
+          '<dl class="review-list">' +
+            row('Campaign', esc(c.name)) +
+            row('Channel', esc(channel)) +
+            row('Audience', esc(campaignAudienceLabel(c.target_filter))) +
+            (audience ? row('Buyers now', esc(R.plural(audience.count, 'buyer')) + (names ? '<div class="page-sub">' + esc(names) + '</div>' : '')) : '') +
+            row('Message', '<div class="review-message">' + esc(c.message_body) + '</div>') +
+          '</dl>' +
+          '<p class="page-sub">' + esc(left) + '</p>' +
+          (audience && audience.over_limit
+            ? '<div class="notice info mb-2">That is more than ' + audience.max_recipients + ', the most one campaign can reach.</div>' : '') +
+          '<p class="muted mb-0">Sending cannot be undone.</p>',
+        submitLabel: audience ? 'Send to ' + R.plural(audience.count, 'buyer') : 'Send now',
+        onSubmit: function (form, close) { resolve(true); close(); },
+      });
+    });
+  }
+
+  async function campaignResultsModal(c) {
+    var result = await api('/campaigns/' + c.id + '/deliveries');
+    R.modal({
+      title: 'Results: ' + c.name,
+      wide: true,
+      body:
+        '<p class="page-sub">' + result.campaign.sent_count + ' sent · ' + (result.campaign.skipped_count || 0) + ' skipped · ' + result.campaign.failed_count + ' failed' +
+          (result.total > result.deliveries.length ? '. Showing the latest ' + result.deliveries.length + ' of ' + result.total + '.' : '') + '</p>' +
+        table([{ label: 'Buyer' }, { label: 'Result' }, { label: 'When', hideMobile: true }, { label: 'Reason' }],
+          result.deliveries,
+          function (d) {
+            return '<tr>' +
+              '<td class="cell-primary">' + esc((d.re_customers && d.re_customers.full_name) || '—') + '</td>' +
+              '<td>' + badge(d.status) + '</td>' +
+              '<td class="muted hide-mobile">' + esc(d.sent_at ? R.fmtDateTime(d.sent_at) : '—') + '</td>' +
+              '<td class="muted">' + esc(d.error_message || '—') + '</td>' +
+            '</tr>';
+          },
+          { sortable: true, emptyTitle: 'Nothing was recorded for this campaign.' }),
+    });
+  }
 
   async function newCampaignModal() {
     var projects = await api('/projects');
@@ -6410,7 +6777,7 @@
                   '<td class="cell-primary pay-buyer">' + esc(buyerName || '—') + '</td>' +
                   '<td class="muted hide-mobile">' + esc(unit.unit_number || '—') +
                     '<div class="cell-meta">' + esc((unit.re_projects && unit.re_projects.name) || '') + '</div></td>' +
-                  '<td class="muted hide-mobile">' + (row.reallocated_from_payment_id ? 'Moved credit' : esc(String(row.method).replace(/_/g, ' '))) + '</td>' +
+                  '<td class="muted hide-mobile">' + paymentOrigin(row) + '</td>' +
                   '<td class="num moss pay-amount"><span class="pay-amt">' + naira(row.amount) + '</span>' +
                     (row.voided_at ? '<div class="cell-meta">voided — ' + esc(row.void_reason || '') + '</div>' : '') +
                     // Said under the figure too: the Method column is hidden on a phone,
@@ -6490,14 +6857,22 @@
       var scheduleProjects = scheduleResults[1];
       var summary = scheduleResults[2];
       var buyers = groupScheduleByBuyer(schedule, summary.by_reservation);
-      var filtered = filterBuyersForTab(buyers, tab).sort(function (a, b) {
+      // Sorted before paging, so a choice orders every buyer and not just one page.
+      var byDue = function (a, b) {
         // Most urgent first: earliest still-open due date, buyers with
         // nothing open (shouldn't happen once filtered, but guarded anyway)
         // sort last.
         var ea = a.earliestOpenDue || '9999-99-99';
         var eb = b.earliestOpenDue || '9999-99-99';
         return ea < eb ? -1 : ea > eb ? 1 : 0;
-      });
+      };
+      var BUYER_ORDERS = [
+        ['due', 'Earliest due first', byDue],
+        ['remaining', 'Largest remaining first', function (a, b) { return b.remaining - a.remaining; }],
+        ['name', 'Name A to Z', function (a, b) { return String(a.customer.full_name || '').localeCompare(String(b.customer.full_name || '')); }],
+      ];
+      var buyerOrder = 'due';
+      var filtered = filterBuyersForTab(buyers, tab).sort(byDue);
       var schedulePage = 1;
 
       var totalOutstanding = filtered.reduce(function (sum, b) { return sum + b.remaining; }, 0);
@@ -6529,8 +6904,15 @@
               (summary.figures.unallocated_credit ? ' (' + naira(summary.figures.unallocated_credit) + ' unallocated credit not yet put on an installment)' : '') +
               '. Cancelled reservations are left out.') + '</p>' +
 
+          (filtered.length > 1
+            ? '<div class="filter-row"><select class="select filter-sort" id="sched-sort" aria-label="Sort buyers">' +
+                BUYER_ORDERS.map(function (o) {
+                  return '<option value="' + o[0] + '"' + (buyerOrder === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+                }).join('') + '</select></div>'
+            : '') +
+
           '<div class="sched-buyer-table">' + card(null, table(
-            [{ label: 'Buyer' }, { label: 'Unit' }, { label: 'Paid', hideMobile: true }, { label: 'Remaining', num: true }],
+            [{ label: 'Buyer' }, { label: 'Unit' }, { label: 'Paid', hideMobile: true }, { label: 'Oldest unpaid due' }, { label: 'Remaining', num: true }],
             p.slice,
             buyerRow,
             {
@@ -6549,6 +6931,14 @@
         });
 
         wireProjectFilterPills(view);
+
+        var orderSelect = R.qs('#sched-sort', view);
+        if (orderSelect) orderSelect.addEventListener('change', function () {
+          buyerOrder = orderSelect.value;
+          filtered.sort(BUYER_ORDERS.filter(function (o) { return o[0] === buyerOrder; })[0][2]);
+          schedulePage = 1;
+          renderSchedule();
+        });
 
         var prev = R.qs('[data-page-prev]', view);
         if (prev) prev.addEventListener('click', function () { schedulePage -= 1; renderSchedule(); });
@@ -6642,6 +7032,7 @@
       '<td class="muted">' + esc(b.unit.unit_number || '—') +
         '<div class="cell-meta">' + esc(b.project.name || '') + '</div></td>' +
       '<td class="muted hide-mobile">' + b.paidCount + ' of ' + b.numberOfInstallments + ' paid</td>' +
+      '<td class="muted sched-due">' + (b.earliestOpenDue ? esc(fmtDate(b.earliestOpenDue)) : '—') + '</td>' +
       '<td class="num">' + naira(b.remaining) +
         (b.credit ? '<div class="page-sub">credit ' + naira(b.credit) + '</div>' : '') +
         (b.unallocated ? '<div class="page-sub">' + naira(b.unallocated) + ' unallocated credit</div>' : '') +
@@ -6676,16 +7067,41 @@
         (b.customer.phone || b.customer.email
           ? '<p class="page-sub mb-2">' + esc([b.customer.phone, b.customer.email].filter(Boolean).join(' · ')) + '</p>'
           : '') +
-        '<div class="grid cols-2 mb-2">' +
+        // Stays in view while the installments scroll under it.
+        '<div class="drawer-sticky"><div class="grid cols-2">' +
           stat('Paid', b.paidCount + ' of ' + b.numberOfInstallments) +
           stat('Remaining', naira(b.remaining), { tone: b.remaining ? 'clay' : 'moss' }) +
-        '</div>' +
-        b.rows.map(function (s) { return scheduleActionRow(s, b.customer); }).join('');
+        '</div></div>' +
+        scheduleDrawerRows(b);
 
       wireScheduleRowActions(panel.body, load);
     }
 
     load();
+  }
+
+  // What is still to pay first; paid installments fold away underneath, open by themselves while
+  // one of them has a payment waiting to be reviewed.
+  function scheduleDrawerRows(b) {
+    var row = function (s) { return scheduleActionRow(s, b.customer); };
+    var paid = b.rows.filter(function (s) { return s.status === 'paid'; });
+    var open = b.rows.filter(function (s) { return s.status !== 'paid'; });
+    if (!paid.length || !open.length) return b.rows.map(row).join('');
+    var needsReview = paid.some(function (s) {
+      return asArray(s.flagged_payments).some(function (f) { return !f.reviewed_at; });
+    });
+    return open.map(row).join('') +
+      '<details class="paid-fold"' + (needsReview ? ' open' : '') + '><summary>' + esc(R.plural(paid.length, 'paid installment')) + '</summary>' +
+        paid.map(row).join('') + '</details>';
+  }
+
+  // Where a recorded payment came from. A Paystack link names its installment in a reference of
+  // Archta's own; anything else was typed in by a person, whatever method they chose.
+  function paymentOrigin(row) {
+    if (row.reallocated_from_payment_id) return 'Moved credit';
+    var method = String(row.method).replace(/_/g, ' ');
+    if (row.method === 'paystack' && /^REINST-[0-9a-f-]{36}-\d+$/i.test(String(row.paystack_reference || ''))) return 'Paystack link';
+    return esc(method) + '<div class="cell-meta">entered by staff</div>';
   }
 
   // One installment line inside the payment schedule drawer — same
@@ -7741,7 +8157,8 @@
             return '<a class="pill' + (query.status === s[0] ? ' is-on' : '') + '" href="' + esc(link({ status: s[0] })) + '">' + esc(s[1]) + '</a>';
           }).join('') +
           '<form id="escrow-custodian-form" class="escrow-custodian-filter">' +
-            '<input class="input" name="custodian" aria-label="Filter by custodian" placeholder="Custodian…" value="' + esc(query.custodian || '') + '">' +
+            '<label class="vel-date">Custodian <input class="input" name="custodian" placeholder="Name of lawyer or firm" value="' + esc(query.custodian || '') + '"></label>' +
+            '<button class="btn-quiet" type="submit">Filter</button>' +
           '</form>' +
         '</div>' +
         card(null, table(
@@ -7763,6 +8180,7 @@
             '</tr>';
           },
           {
+            cards: true,
             emptyTitle: 'No escrow holdings recorded.',
             emptyHint: 'When a buyer pays into a lawyer\'s or other custodian\'s account, record it here to track what is held and what has been released.',
           }
@@ -7905,17 +8323,19 @@
           // the same cell-primary/cell-meta idiom already used for
           // Project+Location and Tenant+Unit elsewhere on this screen set.
           [{ label: 'Document' }, { label: 'Unit', hideMobile: true }, { label: 'Status' },
-            { label: 'Generated', hideMobile: true }, { label: 'Expiry', hideMobile: true }, { label: '' }],
+            { label: 'Generated', hideMobile: true }, { label: 'Expiry', hideMobile: true }, { label: '', sort: false }],
           currentDocumentRows(documents),
           documentRow,
           {
             cards: true,
+            sortable: true,
             emptyTitle: 'No documents yet.',
             emptyHint: R.may('document.generate') ? 'Generate an allocation letter to get started.' : 'Documents for your buyers appear here once the office creates them.',
             emptyIcon: 'document',
             emptyAction: R.ctl('document.create', '<button class="btn primary" id="btn-empty-doc">New document</button>'),
           }
-        ), { flush: true });
+        ), { flush: true }) +
+        '<p class="page-sub mt-1">A document generated here records what was agreed with the buyer. On its own it is not proof of legal title or ownership.</p>';
 
       R.onClick(view, '[data-generate]', async function (button) {
         var result = await api.post('/documents/' + button.dataset.generate + '/generate');
@@ -9165,6 +9585,11 @@
     joint_sale: 'Joint sale', undo_action: 'Undo action',
   };
   var APPROVER_ROLE_LABELS = { owner: 'Owner', sales_director: 'Sales Director' };
+  // What approving does, said before it is done.
+  var APPROVE_EFFECTS = {
+    hardship: 'The buyer\'s remaining installment dates move back by the months requested and the buyer is told. Nothing owed is forgiven.',
+    financing: 'The financing request is marked approved. It changes no installment and moves no money.',
+  };
 
   /* ── Data-erasure requests (NDPR) ──────────────────────────────────────────
    * A buyer asks from the portal; the owner decides here, with a reason, reads
@@ -9275,6 +9700,7 @@
     var m = R.modal({
       title: 'Reject ' + (APPROVAL_TYPE_LABELS[row.request_type] || row.request_type).toLowerCase(),
       body:
+        '<p class="muted mb-2">Rejecting changes nothing on the buyer\'s record or schedule.</p>' +
         '<div class="field"><label for="ar-reason">Reason (optional)</label>' +
           '<textarea class="textarea" id="ar-reason" name="rejection_reason" rows="3" ' +
             'placeholder="Shared with the buyer where this flow tells them why."></textarea></div>',
@@ -9391,6 +9817,8 @@
         sub: f.data_sufficient
           ? f.reliability.coverage_percent + '% of buyers have enough history'
           : 'No confidence figure — need ' + f.data_points.buyers_required + ' buyers with ' + f.data_points.months_required + '+ months',
+        // What the word rates: the history behind the estimate, not whether anybody will pay.
+        notes: f.data_sufficient ? ['How much history there is, not a guarantee of payment'] : [],
       }) +
     '</div>';
   }
@@ -9507,7 +9935,7 @@
               ? '<span class="page-sub" title="Not enough history to estimate">—</span>'
               : esc(revMoney(r.projected_recovery)) + ' <span class="page-sub">(' + r.recovery_percent + '%)</span>') + '</td>' +
           '</tr>';
-        });
+        }, { sortable: true });
     }
     return card('Overdue exposure',
       '<p class="page-sub mb-2">Money already past due, shown on its own — it is not inside any month\'s scheduled figure. ' +
@@ -9748,7 +10176,8 @@
         revOutflowsCard(f) +
         revAccuracyCard(accuracy) +
         insightSections +
-        '<p class="page-sub mt-2">As of ' + esc(fmtDate(f.as_of)) + '. Estimates from your own payment history under fixed rules — not a promise of income. ' +
+        '<p class="page-sub mt-2">As of ' + esc(fmtDate(f.as_of)) + '. Estimates from your own payment history under fixed rules' +
+          (f.methodology_version ? ' (method ' + esc(f.methodology_version) + ')' : '') + ' — not a promise of income. ' +
           'Waived installments, voided payments and superseded plans are left out.</p>';
 
       R.applyDynamicStyles(view);
@@ -9880,16 +10309,22 @@
           }).join('') +
           '<select class="select inq-project-select" id="inq-project" aria-label="Project"><option value="">All projects</option>' +
             options(projects, 'id', 'name', projectId) + '</select>' +
+          (result.inquiries.length > 1
+            ? '<input class="input filter-search" type="search" id="inq-search" placeholder="Search by name, phone or project" aria-label="Search inquiries">' : '') +
         '</div>' +
-        '<p class="page-sub mb-2">Reservation, ' + esc(inquiryStageLabel('initial_payment')) + ' and ' + esc(inquiryStageLabel('completed')) +
-          ' are read from the reservation and its payments — they are never typed in here. ' +
-          'A reservation is linked to its inquiry when it is created.</p>' +
+        '<details class="explain mb-2"><summary>How stages are counted</summary>' +
+          '<p class="page-sub">Reservation, ' + esc(inquiryStageLabel('initial_payment')) + ' and ' + esc(inquiryStageLabel('completed')) +
+            ' are read from the reservation and its payments — they are never typed in here. ' +
+            'A reservation is linked to its inquiry when it is created.</p></details>' +
         card(null, table(
           [{ label: 'Person' }, { label: 'Interested in' }, { label: 'Source', hideMobile: true }, { label: 'Stage' },
-            { label: 'Assigned to', hideMobile: true }, { label: 'Last stage', hideMobile: true }, { label: '' }],
+            { label: 'Assigned to', hideMobile: true }, { label: 'Last stage', hideMobile: true }, { label: '', sort: false }],
           result.inquiries, inquiryRow,
           {
             cards: true,
+            sortable: result.total <= result.inquiries.length,
+            emptyAction: canWrite && R.hasFeature('inquiries') && status !== 'lost'
+              ? R.ctl('inquiry.write', '<button class="btn primary" type="button" id="btn-empty-inquiry">Log inquiry</button>') : undefined,
             emptyTitle: status === 'lost' ? 'No lost inquiries.' : 'No inquiries yet.',
             emptyHint: canWrite ? 'Log the next person who asks about a property, so the journey from first contact to sale can be measured.' : null,
           }
@@ -9902,8 +10337,16 @@
         location.hash = '#/inquiries?status=' + status + (projectSelect.value ? '&project_id=' + encodeURIComponent(projectSelect.value) : '');
       });
 
-      var logButton = R.el('btn-log-inquiry');
-      if (logButton) logButton.addEventListener('click', function () { logInquiryModal(projects); });
+      R.qsa('#btn-log-inquiry, #btn-empty-inquiry', view).forEach(function (logButton) {
+        logButton.addEventListener('click', function () { logInquiryModal(projects); });
+      });
+      var search = R.el('inq-search');
+      if (search) search.addEventListener('input', function () {
+        var words = search.value.trim().toLowerCase();
+        R.qsa('table.data tbody tr', view).forEach(function (row) {
+          row.hidden = !!words && row.textContent.toLowerCase().indexOf(words) === -1;
+        });
+      });
       var configButton = R.el('btn-funnel-config');
       if (configButton) configButton.addEventListener('click', function () { funnelConfigModal(); });
 
@@ -10216,14 +10659,18 @@
             ), { flush: true }) + '</div>'
           : '') +
         card(null, table(
-          [{ label: 'Type' }, { label: 'Requested' }, { label: 'Waiting on' }, { label: '' }],
+          [{ label: 'Type' }, { label: 'Buyer or unit' }, { label: 'Requested' }, { label: 'Waiting on' }, { label: '', sort: false }],
           pending,
           function (r) {
             var canDecide = R.can(APPROVAL_TYPE_PERMISSION[r.request_type]);
             return '<tr>' +
               '<td class="cell-primary">' + esc(APPROVAL_TYPE_LABELS[r.request_type] || r.request_type) +
                 contactChangeDetailHtml(r) + '</td>' +
-              '<td class="muted">' + esc(fmtDate(r.requested_at)) + '</td>' +
+              '<td>' + (r.record
+                ? esc(r.record.buyer) + (r.record.unit ? '<div class="page-sub">Unit ' + esc(r.record.unit) + '</div>' : '')
+                : '<span class="muted">—</span>') + '</td>' +
+              '<td class="muted">' + esc(fmtDate(r.requested_at)) +
+                (r.requester_name ? '<div class="page-sub">by ' + esc(r.requester_name) + '</div>' : '') + '</td>' +
               '<td>' + esc(APPROVER_ROLE_LABELS[r.current_approver_role] || r.current_approver_role) + '</td>' +
               '<td class="right">' + (canDecide
                 ? '<button class="btn-quiet" data-reject-approval="' + esc(r.id) + '">Reject</button>' +
@@ -10232,8 +10679,13 @@
               '</td>' +
             '</tr>';
           },
-          { emptyTitle: 'All clear — nothing is waiting on a decision right now.' }
-        ), { flush: true });
+          {
+            sortable: true, cards: true,
+            emptyTitle: 'All clear — nothing is waiting on a decision right now.',
+            emptyHint: 'Some actions wait here for a second person before they happen. A payment pause or a buyer’s change of phone or email waits for the Head of Sales or the owner; bank financing and data erasure wait for the owner.',
+          }
+        ), { flush: true }) +
+        '<p class="page-sub mt-1">Every decision is recorded with who made it and when, in Settings → Activity log.</p>';
 
       var pendingById = {};
       pending.forEach(function (r) { pendingById[r.id] = r; });
@@ -10244,7 +10696,7 @@
           title: 'Approve ' + (APPROVAL_TYPE_LABELS[row.request_type] || row.request_type).toLowerCase(),
           message: row.request_type === 'contact_change'
             ? 'The buyer\'s record is updated to the new details straight away. Only approve if you have confirmed the change with the buyer on the contact details already on file.'
-            : 'This carries out the underlying action immediately — same as approving it from its own screen.',
+            : (APPROVE_EFFECTS[row.request_type] || 'This carries out the underlying action immediately — same as approving it from its own screen.'),
           confirmLabel: 'Approve',
         });
         if (!ok) return;
@@ -10479,7 +10931,7 @@
         // always returns SOMETHING (a rule-based projection at minimum), so
         // null here only means the fetch itself hasn't resolved.
         (canForecast && forecast
-          ? card('AI sales forecast',
+          ? card('Completion outlook',
               '<div class="flex-row justify-between align-start gap-10 mb-2">' +
                 '<p class="page-sub">' + (forecast.generated_by === 'fallback' ? 'Rule-based projection' : 'AI-generated') +
                   ' · ' + esc(fmtDate(forecast.generated_at)) + (forecast.cached ? ' · cached' : '') + '</p>' +
@@ -10865,6 +11317,7 @@
       // actual bar. Same helper the CSS-computed-size convention already
       // uses everywhere else in the app.
       R.applyDynamicStyles(view);
+      groupReports(view);
 
       // Only rendered when canExport. reports.export is DIRECTORS in
       // permissions.js — the same group as reports.collections/reports.rental
@@ -11555,6 +12008,12 @@
 
     lockSettingsForms(view, ['#form-org', '#form-referrals']);
     wireCompanyLogo(view);
+    var settingCards = Array.prototype.filter.call(view.querySelectorAll('.card'), titleOfBlock);
+    if (settingCards.length) {
+      var holder = settingCards[0];
+      while (holder.parentNode !== view) holder = holder.parentNode;
+      jumpBar(settingCards.map(function (c) { return { label: titleOfBlock(c), target: c }; }), holder);
+    }
     guardedSubmit(R.qs('#form-org', view), async function (form) {
       await api.put('/settings', R.values(form));
       toast('Company details saved.', 'ok');
@@ -12146,13 +12605,21 @@
               : '') + '</td>' +
           '</tr>';
         },
-        { emptyTitle: 'Just you so far' }
+        { cards: true, emptyTitle: 'Just you so far' }
       ), {
         flush: true,
         actions: team.is_team
           ? R.ctl('team.invite', '<button class="btn-quiet" id="btn-invite">Invite someone</button>')
           : '<button class="btn-quiet" id="btn-make-team">Turn this into a team</button>',
       }) +
+
+      (team.is_team && team.team && R.can('settings.write')
+        ? card('Team name',
+            '<p class="muted mb-2">Your staff see this in the workspace list and on invitations. ' +
+              'The company name printed for buyers is on the Workspace tab.</p>' +
+            '<p><strong>' + esc(team.team.name) + '</strong></p>',
+            { actions: '<button class="btn-quiet" id="btn-rename-team">Rename</button>' })
+        : '') +
 
       card('Sales reps', table(
         [{ label: 'Rep' }, { label: 'Email', hideMobile: true }, { label: 'Commission', num: true }, { label: 'Status' }, { label: '' }],
@@ -12176,6 +12643,28 @@
       ), { flush: true, actions: R.ctl('rep.write', '<button class="btn-quiet" id="btn-add-rep">Add a rep</button>') });
 
     wireLogoUpload(view, '/settings/logo');
+
+    // Bound before the awaits below, so the button works as soon as it is on screen.
+    var renameTeam = R.qs('#btn-rename-team', view);
+    if (renameTeam) {
+      renameTeam.addEventListener('click', function () {
+        R.modal({
+          title: 'Rename the team',
+          body:
+            '<div class="field"><label for="tm-rename">Team name</label>' +
+              '<input class="input" id="tm-rename" name="name" required maxlength="120" value="' + esc(team.team.name) + '"></div>',
+          submitLabel: 'Save name',
+          onSubmit: async function (form, close) {
+            await api.patch('/settings/team', R.values(form));
+            close();
+            await R.refreshWorkspaces();
+            toast('Team renamed.', 'ok');
+            R.reload();
+          },
+        });
+      });
+    }
+
     if (R.can('security.require2fa')) await securityCard(view);
 
     R.onClick(view, '[data-branch-perms]', async function (button) {
@@ -13546,6 +14035,12 @@
         (d.agents ? velSection('Agents', velAgents(d)) : '') +
         velRecommendations(d) +
         velSection('What is counted', velAttribution(d));
+
+      var sections = Array.prototype.filter.call(view.children, titleOfBlock);
+      if (sections.length) {
+        jumpBar(sections.map(function (block) { return { label: titleOfBlock(block), target: block }; }), view.querySelector('.filter-row').nextSibling);
+        foldCards('velocity', sections);
+      }
 
       var go = function (from, to) { location.hash = '#/velocity?from=' + from + '&to=' + to; };
       R.onClick(view, '[data-preset]', function (b) {

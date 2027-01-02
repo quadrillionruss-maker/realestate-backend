@@ -1,7 +1,7 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { supabaseAdmin } = require('../middleware/orgContext');
-const { can, requirePermission } = require('../middleware/rbac');
+const { can, requirePermission, isOwnRecordsOnly } = require('../middleware/rbac');
 const { uploadMedia, MEDIA_TYPES, MAX_MEDIA_BYTES } = require('../services/documentStorage');
 const { audit } = require('../services/auditService');
 const { parseNaira } = require('../utils/amount');
@@ -88,6 +88,26 @@ const assertProjectInOrg = async (projectId, orgId) => {
   return Boolean(data);
 };
 
+// Who holds each reserved or sold unit. Not for a Sales Executive, who sees the whole inventory
+// but only their own buyers: a name here would be another rep's. A failed read leaves it out.
+async function attachHolders(req, units) {
+  if (!can(req, 'customers.read') || isOwnRecordsOnly(req.orgRole)) return;
+  const taken = units.filter((u) => u.status !== 'available').map((u) => u.id);
+  try {
+    const byUnit = new Map();
+    for (let i = 0; i < taken.length; i += 100) {
+      const { data, error } = await supabaseAdmin
+        .from('re_reservations').select('unit_id, status, re_customers(id, full_name)')
+        .eq('organization_id', req.orgId).neq('status', 'cancelled').in('unit_id', taken.slice(i, i + 100));
+      if (error) throw error;
+      for (const r of data || []) if (r.re_customers) byUnit.set(r.unit_id, r.re_customers);
+    }
+    for (const unit of units) if (byUnit.has(unit.id)) unit.holder = byUnit.get(unit.id);
+  } catch (err) {
+    console.warn('[units] could not attach who holds each unit:', err.message);
+  }
+}
+
 router.get('/', requirePermission('inventory.read'), async (req, res, next) => {
   try {
     // Unbounded until now. A developer running several projects over several
@@ -123,6 +143,7 @@ router.get('/', requirePermission('inventory.read'), async (req, res, next) => {
       for (const unit of data || []) unit.list_price = null;
     }
 
+    await attachHolders(req, data || []);
     res.json(data);
   } catch (e) { next(e); }
 });

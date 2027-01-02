@@ -686,19 +686,9 @@ async function detachBranch(userId, teamId) {
 // would have made by hand — the team, their owner membership, its settings — already linked to
 // the group, written by one database function so a failure leaves none of them.
 
-const LIMIT_TEXT = 120;
+const { typedLine } = require('../utils/typedLine');
 const BRANCH_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const NEEDS_137 = 'Creating, archiving and restoring branches needs migrations/137_group_branches.sql. Apply it, then try again.';
-
-// One typed line: spaces tidied, no control characters, not too long.
-function typedLine(value, label) {
-  const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
-  if (/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/.test(text)) {
-    throw fail(`${label} has characters that cannot be shown. Type it again.`, 400);
-  }
-  if (text.length > LIMIT_TEXT) throw fail(`${label} is too long — ${LIMIT_TEXT} characters at most.`, 400);
-  return text;
-}
 
 function readBranchInput(input = {}, ownerEmail = '') {
   const name = typedLine(input.name, 'The branch name');

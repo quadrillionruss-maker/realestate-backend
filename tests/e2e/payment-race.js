@@ -28,7 +28,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { quiesce } = require('./support/quiesce'); // wait for background work before deleting (support/quiesce.js)
-const { approveIfPending } = require('./support/signupApproval');
+const { approveIfPending, ensureTeam } = require('./support/signupApproval');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
@@ -116,7 +116,7 @@ function ok(r, what) {
     await approveIfPending(api, ADMIN_SECRET, reg);   // migrations/134: a new workspace waits for approval
     token = reg.token;
     userId = reg.user?.id || JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).sub;
-    const team = ok(await api('POST', '/re/settings/team', { token, body: { name: 'Race Workspace' } }), 'create workspace');
+    const team = ok(await ensureTeam(api, token, 'Race Workspace'), 'create workspace');
     if (team.token) token = team.token;
     const project = ok(await api('POST', '/re/projects', { token, body: { name: 'Race Estate' } }), 'create project');
     const projectId = project.id || project.project?.id;

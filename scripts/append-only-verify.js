@@ -320,6 +320,10 @@ async function runFlows() {
     await approveIfPending(api, adminSecret, reg);   // migrations/134: a new workspace waits for approval
     token = reg.token; userId = reg.user?.id || JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).sub;
     oldOrg = userId; org = userId;
+    // Approval makes a new workspace a team at once, so its rows are written under the team id.
+    const mine = await api('GET', '/re/settings/team', { token });
+    const alreadyTeam = Boolean(mine.status === 200 && mine.body && mine.body.is_team);
+    if (alreadyTeam) { org = mine.body.team.id; oldOrg = org; }
     const T = { token };
     const project = need(await api('POST', '/re/projects', { ...T, body: { name: 'Verify Estate' } }), 'project'); const projectId = project.id || project.project?.id;
     const mkUnit = async (n) => { const u = need(await api('POST', '/re/units', { ...T, body: { project_id: projectId, unit_number: n, list_price: 2000000 } }), 'unit'); return u.id || u.unit?.id; };
@@ -383,8 +387,10 @@ async function runFlows() {
     record(missing.length === 0, `a row exists in every one of the ${PROTECTED.length} protected workspace tables`, missing.length ? `missing: ${missing.join(', ')}` : `${Object.values(before).filter(Boolean).length} of ${orgTables.length} organization_id tables hold rows`);
 
     console.log('\n▶ 3. Convert the solo workspace to a team (migration 111)');
-    const team = await api('POST', '/re/settings/team', { ...T, body: { name: 'Verify Team' } });
-    if (team.status === 201) {
+    const team = alreadyTeam ? { status: 0 } : await api('POST', '/re/settings/team', { ...T, body: { name: 'Verify Team' } });
+    if (alreadyTeam) {
+      console.log('  · approval already made this workspace a team (migration 111 ran then): nothing to convert');
+    } else if (team.status === 201) {
       org = team.body.team.id;
       const after = await snapshot(org); const left = await snapshot(oldOrg);
       // The conversion writes its own 'team.created' audit entry, under the NEW id: that one extra row is expected.

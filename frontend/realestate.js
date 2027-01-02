@@ -751,6 +751,8 @@
     // instead of the table scrolling sideways. For tables whose remaining columns, once the
     // hideMobile ones are gone, still do not fit a phone. Tables with a bespoke card layout
     // (Payments → History, Escrow → Releases, Buyers) do not use it.
+    // opts.sortable: a column head orders the rows on screen (tablesort.js). Only for lists that are
+    // ALL on screen — on a paginated one it would order one page and read as the whole list.
     return '<div class="table-wrap' + (opts.cards ? ' table-cards' : '') + '"><table class="data"><thead><tr>' +
       columns.map(function (c) {
         var cls = [c.num ? 'num' : '', c.hideMobile ? 'hide-mobile' : ''].filter(Boolean).join(' ');
@@ -758,12 +760,51 @@
         // a column label needs to BE markup (a select-all checkbox) rather
         // than describe text. Off by default — every existing caller passes
         // a plain string label and keeps getting it escaped exactly as before.
-        return '<th' + (cls ? ' class="' + cls + '"' : '') + '>' + (c.raw ? c.label : esc(c.label)) + '</th>';
+        var label = c.raw ? c.label : esc(c.label);
+        if (opts.sortable && rows.length > 1 && c.label && !c.raw && c.sort !== false) {
+          label = '<button type="button" class="th-sort">' + label + '</button>';
+        }
+        return '<th' + (cls ? ' class="' + cls + '"' : '') + '>' + label + '</th>';
       }).join('') +
       '</tr></thead><tbody>' +
       rows.map(rowFn).join('') +
       '</tbody></table></div>';
   }
+
+  // One listener for every sortable table, now and later. A row marked data-versions-detail (or
+  // data-sort-follow) belongs to the row above it and moves with it.
+  function sortTableBy(button) {
+    var th = button.parentNode;
+    var tableEl = th.closest('table');
+    var body = tableEl && tableEl.tBodies[0];
+    if (!body) return;
+    var index = Array.prototype.indexOf.call(th.parentNode.children, th);
+    var direction = th.getAttribute('aria-sort') === 'ascending' ? 'descending' : 'ascending';
+
+    var groups = [];
+    Array.prototype.forEach.call(body.rows, function (row) {
+      var follows = row.hasAttribute('data-versions-detail') || row.hasAttribute('data-sort-follow');
+      if (follows && groups.length) groups[groups.length - 1].push(row);
+      else groups.push([row]);
+    });
+    var texts = groups.map(function (group) {
+      var cell = group[0].cells[index];
+      if (!cell) return '';
+      return cell.hasAttribute('data-sort') ? cell.getAttribute('data-sort') : cell.textContent;
+    });
+
+    window.TableSort.order(texts, direction).forEach(function (position) {
+      groups[position].forEach(function (row) { body.appendChild(row); });
+    });
+    Array.prototype.forEach.call(th.parentNode.children, function (other) { other.removeAttribute('aria-sort'); });
+    th.setAttribute('aria-sort', direction);
+  }
+
+  // Guarded: the offline tests load this file with no document.
+  if (typeof document !== 'undefined') document.addEventListener('click', function (event) {
+    var button = event.target && event.target.closest ? event.target.closest('.th-sort') : null;
+    if (button && window.TableSort) sortTableBy(button);
+  });
 
   // navigator.clipboard needs a secure context; on plain http (a phone on the
   // office wifi hitting a dev server) it is undefined, so fall back.
@@ -1158,6 +1199,34 @@
   // MOBILE-1 — the sidebar as a slide-in drawer (realestate.css, ≤820px).
   // Closed by the scrim (tap outside), the × in the drawer, Escape, or
   // navigating anywhere (renderRoute above).
+  // Wide screens: the sidebar folds to icons, and stays that way on this device. Each icon carries
+  // its label as a tooltip while folded.
+  var SIDEBAR_KEY = 'archta-sidebar';
+  function setSidebarNarrow(narrow) {
+    el('app').classList.toggle('is-narrow', narrow);
+    var button = el('btn-sidebar-collapse');
+    var label = narrow ? 'Expand sidebar' : 'Collapse sidebar';
+    button.textContent = narrow ? '›' : '‹';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.setAttribute('aria-pressed', String(narrow));
+    qsa('.nav-item', el('sidebar')).forEach(function (item) {
+      var copy = item.cloneNode(true);
+      qsa('.ico, .nav-count', copy).forEach(function (part) { part.parentNode.removeChild(part); });
+      if (narrow) item.title = copy.textContent.trim(); else item.removeAttribute('title');
+    });
+  }
+  function initSidebarCollapse() {
+    var narrow = false;
+    try { narrow = localStorage.getItem(SIDEBAR_KEY) === 'narrow'; } catch (e) { /* private mode */ }
+    setSidebarNarrow(narrow);
+    el('btn-sidebar-collapse').addEventListener('click', function () {
+      var next = !el('app').classList.contains('is-narrow');
+      setSidebarNarrow(next);
+      try { localStorage.setItem(SIDEBAR_KEY, next ? 'narrow' : 'wide'); } catch (e) { /* not remembered */ }
+    });
+  }
+
   function openSidebar() {
     var sidebar = el('sidebar');
     sidebar.classList.add('is-open');
@@ -2045,6 +2114,7 @@
       RE.state.user = me;
       renderWorkspaceSwitcher(me);
       renderGroupLink(me);
+      renderWhoBlock(me);
     } catch (err) { /* the list is redrawn at the next sign-in; the action itself succeeded */ }
   }
 
@@ -2053,7 +2123,9 @@
   // reload() (which only re-renders #view, not the sidebar chrome around it).
   function renderWhoBlock(me) {
     el('who-name').textContent = me.full_name || me.email;
-    el('who-org').textContent = (me.company_name || (me.is_team ? 'Team workspace' : 'Solo workspace'))
+    // In a team, the team's own name; company_name is what this person typed at sign-up.
+    var current = (me.workspaces || []).filter(function (w) { return w.is_current; })[0];
+    el('who-org').textContent = ((current && current.name) || me.company_name || (me.is_team ? 'Team workspace' : 'Solo workspace'))
       + (me.role_label ? ' · ' + me.role_label : '');
 
     var badge = el('who-initials');
@@ -2687,6 +2759,7 @@
 
     el('btn-menu').addEventListener('click', openSidebar);
     el('btn-sidebar-close').addEventListener('click', closeSidebar);
+    initSidebarCollapse();
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape' && el('sidebar').classList.contains('is-open')) closeSidebar();
     });

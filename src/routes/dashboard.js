@@ -237,6 +237,57 @@ router.get('/', requirePermission('dashboard.read'), async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// What a call needs beside the arrears: everything still owed, when the next installment falls
+// due, when money last arrived and when anyone last logged contact. The money comes from
+// financeFigures, the same book every other page totals. Never fails the list: a figure that
+// cannot be read is null.
+async function callContext(orgId, customerIds, projectId) {
+  const out = new Map(customerIds.map((id) => [id, {
+    total_outstanding: null, next_due: null, last_payment: null, last_contact: null,
+  }]));
+  if (!customerIds.length) return out;
+  try {
+    const book = await finance.loadBook(orgId);
+    const through = overdueThroughDate();
+    const byReservation = new Map();
+    const kobo = new Map();
+    for (const row of book.rows) {
+      const entry = out.get(row.customer_id);
+      if (!entry || (projectId && row.project_id !== projectId)) continue;
+      byReservation.set(row.reservation_id, entry);
+      kobo.set(row.customer_id, (kobo.get(row.customer_id) || 0) + row.outstanding);
+      for (const open of row.open_rows) {
+        if (open.due_date > through && (!entry.next_due || open.due_date < entry.next_due)) entry.next_due = open.due_date;
+      }
+    }
+    for (const [id, value] of kobo) out.get(id).total_outstanding = toNaira(value);
+    for (const cash of book.cash) {
+      const entry = byReservation.get(cash.reservation_id);
+      if (entry && cash.date && (!entry.last_payment || cash.date > entry.last_payment)) entry.last_payment = cash.date;
+    }
+  } catch (err) {
+    console.warn('[at-risk] could not attach balances:', err.message);
+  }
+  try {
+    for (let i = 0; i < customerIds.length; i += 100) {
+      const chunk = customerIds.slice(i, i + 100);
+      const activities = await simpleImport.fetchAllPages((from, to) => supabaseAdmin
+        .from('re_activities').select('id, customer_id, activity_type, created_at')
+        .eq('organization_id', orgId).is('deleted_at', null).in('customer_id', chunk)
+        .order('created_at', { ascending: false }).order('id').range(from, to));
+      for (const activity of activities) {
+        const entry = out.get(activity.customer_id);
+        if (entry && (!entry.last_contact || activity.created_at > entry.last_contact.at)) {
+          entry.last_contact = { at: activity.created_at, type: activity.activity_type };
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[at-risk] could not attach last contact:', err.message);
+  }
+  return out;
+}
+
 // At-risk customers: any overdue installment at all, worst first — see
 // escalationService.isAtRisk for why the threshold is 1, not 2.
 // This is the list a sales manager actually works through in the morning.
@@ -368,6 +419,8 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
       }
     }
 
+    const context = await callContext(req.orgId, atRisk.map((c) => c.customer.id), req.query.project_id || null);
+
     res.json(atRisk
       .map((c) => {
         const promise = c.schedule_ids.map((id) => promiseBySchedule.get(id)).find(Boolean) || null;
@@ -375,6 +428,7 @@ router.get('/at-risk', requirePermission('atRisk.read'), async (req, res, next) 
         const stress = stressByCustomer.get(c.customer.id);
         return {
           ...c,
+          ...context.get(c.customer.id),
           payment_stress: stress ? { category: stress.category, label: stress.label, as_of: stress.as_of } : null,
           days_late: Math.max(0, Math.round((Date.parse(today) - Date.parse(c.oldest_due)) / 86_400_000)),
           promise,

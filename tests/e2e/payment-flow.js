@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { quiesce } = require('./support/quiesce'); // wait for background work before deleting (support/quiesce.js)
-const { approveIfPending } = require('./support/signupApproval');
+const { approveIfPending, ensureTeam } = require('./support/signupApproval');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
@@ -144,7 +144,7 @@ function expectOk(r, what) {
     pass(`${email} (user ${userId})`);
 
     step('2. Create workspace, project, unit, customer, reservation (2 installments)');
-    const team = await api('POST', '/re/settings/team', { token: ctx.token, body: { name: 'E2E Workspace' } });
+    const team = await ensureTeam(api, ctx.token, 'E2E Workspace');
     expectOk(team, 'create workspace');
     if (team.body?.token) ctx.token = team.body.token;
     pass(`workspace "E2E Workspace" (HTTP ${team.status})`);

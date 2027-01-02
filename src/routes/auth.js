@@ -22,7 +22,7 @@ const invites = require('../services/inviteService');
 const { uploadUserAvatar, removeReplacedPublicAssets } = require('../services/documentStorage');
 const { ROLE_LABELS, actionsFor, normalizeRole } = require('../services/permissions');
 const { workspaceRequiresTwoFactor } = require('../middleware/twoFactor');
-const { signupStateFor } = require('../middleware/signupGate');
+const { signupStateFor, refreshSignup } = require('../middleware/signupGate');
 const signups = require('../services/signupService');
 const entitlements = require('../services/entitlements');
 const {
@@ -483,6 +483,7 @@ router.get('/me', authenticate, async (req, res, next) => {
     // since ownership is strictly the wider access (see getDashboard).
     const grantedBranches = groups.length ? [] : await getBranchesGrantedTo(req.user.id);
 
+    await refreshSignup(req.user);
     res.json({
       ...data,
       // The org scope the token resolves to, so the UI can label a team

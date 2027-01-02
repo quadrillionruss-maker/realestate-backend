@@ -38,6 +38,7 @@ const { chromium } = require(path.join(REPO, 'node_modules', 'playwright'));
 const dotenv = require(path.join(REPO, 'node_modules', 'dotenv'));
 const { createClient } = require(path.join(REPO, 'node_modules', '@supabase', 'supabase-js'));
 
+const { approveIfPending, ensureTeam } = require('../../tests/e2e/support/signupApproval');
 const projectRefs = require('../../src/config/projectRefs'); // the ONE place the project refs are written (src/config/projectRefs.js)
 const { stagingChildEnv } = require('../../src/config/stagingGuard'); // a staging server must not inherit production's keys (item 6)
 const PROD_REF = projectRefs.PRODUCTION_REF;
@@ -220,7 +221,8 @@ async function toWebp(encoderPage, pngBuffer, width, quality) {
     const reg = ok(await api('POST', '/auth/register', { body: { email, password, full_name: 'Demo Owner', company_name: 'Sample Estates', accepted_terms: true } }), 'register');
     let token = reg.token;
     userId = reg.user?.id || JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).sub;
-    const team = ok(await api('POST', '/re/settings/team', { token, body: { name: 'Demonstration Workspace' } }), 'create workspace');
+    await approveIfPending(api, ADMIN_SECRET, reg);   // migrations/134; approval also makes the team
+    const team = ok(await ensureTeam(api, token, 'Demonstration Workspace'), 'create workspace');
     if (team.token) token = team.token;
     const me = ok(await api('GET', '/auth/me', { token }), 'me');
     orgId = (me.workspaces || []).find((w) => w.current)?.id || me.workspaces?.[0]?.id || team.team?.id || team.id;

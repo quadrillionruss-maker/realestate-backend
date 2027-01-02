@@ -200,7 +200,50 @@ async function getById(orgId, id) {
   return data;
 }
 
+// Where each kind of request's buyer and unit are read from. A buyer-keyed request names the buyer
+// by id; the others go through their own row.
+const RECORD_SOURCES = {
+  re_customers: { select: 'id, full_name', read: (r) => ({ customer: r }) },
+  contact_change: { table: 're_customers', select: 'id, full_name', read: (r) => ({ customer: r }) },
+  re_reservations: { select: 'id, re_customers(id, full_name), re_units(unit_number)', read: (r) => ({ customer: r.re_customers, unit: r.re_units }) },
+  re_hardship_requests: { select: 'id, re_reservations(re_customers(id, full_name), re_units(unit_number))', read: (r) => ({ customer: r.re_reservations?.re_customers, unit: r.re_reservations?.re_units }) },
+  re_financing_requests: { select: 'id, re_reservations(re_customers(id, full_name), re_units(unit_number))', read: (r) => ({ customer: r.re_reservations?.re_customers, unit: r.re_reservations?.re_units }) },
+  re_installment_schedule: { select: 'id, re_installment_plans(re_reservations(re_customers(id, full_name), re_units(unit_number)))', read: (r) => ({ customer: r.re_installment_plans?.re_reservations?.re_customers, unit: r.re_installment_plans?.re_reservations?.re_units }) },
+};
+
+// The queue's "who asked, and about what": requester_name (null when the buyer asked from their
+// portal, or the person has gone) and record { buyer, unit }. Never fails the queue.
+async function describeRows(orgId, rows) {
+  const out = (rows || []).map((r) => ({ ...r, requester_name: null, record: null }));
+  try {
+    const ids = [...new Set(out.map((r) => r.requested_by).filter(Boolean))];
+    if (ids.length) {
+      const { data, error } = await supabaseAdmin.from('users').select('id, full_name, email').in('id', ids);
+      if (error) throw error;
+      const names = new Map((data || []).map((u) => [u.id, u.full_name || u.email]));
+      for (const row of out) row.requester_name = names.get(row.requested_by) || null;
+    }
+    for (const [entityType, source] of Object.entries(RECORD_SOURCES)) {
+      const wanted = out.filter((r) => r.entity_type === entityType);
+      if (!wanted.length) continue;
+      const { data, error } = await supabaseAdmin
+        .from(source.table || entityType).select(source.select)
+        .eq('organization_id', orgId).in('id', [...new Set(wanted.map((r) => r.entity_id))]);
+      if (error) throw error;
+      const byId = new Map((data || []).map((r) => [r.id, source.read(r)]));
+      for (const row of wanted) {
+        const found = byId.get(row.entity_id);
+        if (found?.customer) row.record = { buyer: found.customer.full_name, unit: found.unit?.unit_number || null };
+      }
+    }
+  } catch (err) {
+    console.warn('[approvals] could not describe the queue:', err.message);
+  }
+  return out;
+}
+
 module.exports = {
+  describeRows,
   REQUEST_TYPE_PERMISSION,
   APPROVER_ROLE_BY_TYPE,
   recordRequest,
